@@ -124,6 +124,44 @@ The API lock sample excludes the detail reads. The separate read
 intervals show overlap with outstanding client calls. They cannot establish
 simultaneous SQL execution.
 
+### Profile coverage and resource windows
+
+Only the full hosted wave rotates profile targets. Require 10,000 distinct
+viewers and 8,960 distinct targets in each of the teammate and opponent
+phases. Each roster member sees the next teammate in a seven-player cycle
+and the same slot on the opposing team. Each of the remaining 52 viewers
+per tournament sees one player from each side of an opening match. The
+zero-based viewer position selects the match modulo 32 and slot modulo 7.
+Detail supplies the seeds. Verify every pair against the first validated
+bracket. Preserve the same target on retries and check every returned
+profile identity. Mixed rounds reuse these pairs. The terminal wave still
+checks completed detail and summary together, then conditional summary
+and opponent profiles. Compare the changed profile workload separately
+from older runs with fewer distinct targets.
+
+For each dedicated and mixed profile phase, compare sampled HTTP 200
+responses by explicit profile events. `miss+build` saw a build after a
+miss, `miss+hit` saw a subsequent hit, and `direct hit` saw only a hit.
+These events do not prove lock ownership. Read p95 completed pool holds
+and SQL statement counts alongside sample sizes and unclassified totals.
+Fallback triggers bias the sample toward builds.
+
+Compare CPU windows with the matching phase's successful attempts/s for
+join, publish, lock, post-lock detail, both profile phases, mixed rounds and
+terminal reads. Use validated throughput and launch lag for each initial
+bracket step. Each CPU field gives a time-weighted mean, valid versus
+whole interval counts and covered seconds within the monotonic window.
+Exclude straddling intervals, missing counters, resets and changes to a
+process group's visible membership. A short phase can have no complete
+interval. Treat unavailable values as unknown. Observed zero is valid.
+Per-core busy includes steal, which is also shown separately. API,
+PostgreSQL and worker CPU cover visible processes only. Each 100% uses
+one core. Driver process CPU seconds include runner threads and overlap
+host CPU. Use the 250 ms driver loop timer's p95 and maximum delay to
+check generator pressure. Only callbacks inside the window count. A
+window without a callback reports lag unavailable. Never add overlapping
+CPU measurements.
+
 Before and after the lock wave the adapter compares three read-only
 assignment guards on the published and locked fixtures. Require 448 distinct
 members and agreement on conflict absence before lock and presence after

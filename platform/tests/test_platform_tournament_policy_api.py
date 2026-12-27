@@ -16,6 +16,7 @@ from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services.deadlock_automation import (
     advance_deadlock_tournament_automation,
 )
+from apps.platform_api.app.services.profile_read_models import delete_profile_read_model
 from apps.platform_api.app.services.tournament_catalog_read_models import (
     refresh_tournament_list_read_model,
 )
@@ -411,9 +412,15 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             await db.commit()
 
         card_url = f"/api/v1/tournaments/{slug}/profiles/{user_id}"
+        await delete_profile_read_model(user_id)
         self._assert_status(await outsider["client"].get(card_url), 403)
-        for viewer in (client, player_client):
-            card = self._assert_status(await viewer.get(card_url), 200)
+        for viewer, lookups in ((client, 0), (player_client, 1)):
+            with patch.object(
+                tournament_routes, "load_ready_user_profile",
+                wraps=tournament_routes.load_ready_user_profile,
+            ) as standalone_lookup:
+                card = self._assert_status(await viewer.get(card_url), 200)
+            self.assertEqual(standalone_lookup.await_count, lookups)
             self.assertTrue(card["gameplay_frozen"])
             self.assertEqual(card["deadlock_profile"]["rank"], "Phantom")
             self.assertEqual(card["profile"]["display_name"], "CurrentName")
@@ -454,6 +461,31 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             headers=same_origin_request_headers(client),
         ), 409)
         self.assertIsNone(await warning(player_client, 2))
+
+        # A vote without a snapshot (legacy fixture) and a snapshot without
+        # a yes vote must both leave the live row visible on a cold build.
+        for missing in ("vote", "snapshot"):
+            async with session_factory()() as db:
+                await db.execute(
+                    update(TournamentDeadlockReadyVote)
+                    .where(
+                        TournamentDeadlockReadyVote.round_id == round_id,
+                        TournamentDeadlockReadyVote.user_id == user_id,
+                    )
+                    .values(choice="no" if missing == "vote" else "yes")
+                )
+                if missing == "snapshot":
+                    await db.execute(
+                        update(TournamentDeadlockReadyRound)
+                        .where(TournamentDeadlockReadyRound.id == round_id)
+                        .values(profile_snapshot=None)
+                    )
+                await db.commit()
+            await delete_profile_read_model(user_id)
+            card = self._assert_status(await player_client.get(card_url), 200)
+            self.assertNotIn("gameplay_frozen", card)
+            self.assertEqual(card["deadlock_profile"]["rank"], "Oracle")
+            self.assertEqual(card["profile"]["discord_account"], "current_contact")
 
     async def test_tournament_banner_upload_is_manager_only_staged_and_deletable(self) -> None:
         organizer = await self._register_user("cover-organizer")

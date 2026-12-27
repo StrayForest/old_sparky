@@ -110,14 +110,19 @@ def user_is_tournament_banned(user: User) -> bool:
     return user.tournament_banned_at is not None
 
 
-def ensure_user_can_participate(user: User) -> None:
+def ensure_user_can_participate(user: User | None) -> User:
+    if user is None:
+        raise TournamentParticipationBanned(
+            "This account is not available for tournament participation."
+        )
     if user_is_tournament_banned(user):
         raise TournamentParticipationBanned(
             "This account is not eligible to participate in tournaments."
         )
+    return user
 
 
-_LOCK_PARTICIPATION_USER = (
+PARTICIPATION_USER_LOCK = (
     select(User)
     .where(User.id == bindparam("participation_user_id"))
     .with_for_update()
@@ -131,14 +136,9 @@ async def lock_user_for_participation(
     user_id: str,
 ) -> User:
     user = await db_session.scalar(
-        _LOCK_PARTICIPATION_USER, {"participation_user_id": user_id}
+        PARTICIPATION_USER_LOCK, {"participation_user_id": user_id}
     )
-    if user is None:
-        raise TournamentParticipationBanned(
-            "This account is not available for tournament participation."
-        )
-    ensure_user_can_participate(user)
-    return user
+    return ensure_user_can_participate(user)
 
 
 async def tournament_ban_preview(

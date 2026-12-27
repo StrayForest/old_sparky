@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 import logging
 
-from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import ColumnElement, Select, bindparam, delete, func, lambda_stmt, select
+from sqlalchemy.dialects.postgresql import Insert, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from python_packages.platform_infra.db import session_factory
@@ -67,7 +67,7 @@ _PROJECTION_COLUMNS = (
 
 def _projection_source(
     *,
-    tournament_id: str | None = None,
+    tournament_id: str | ColumnElement[str] | None = None,
     organizer_user_id: str | None = None,
 ):
     participant_count = (
@@ -146,23 +146,16 @@ def _projection_source(
         .outerjoin(PlayerProfile, PlayerProfile.user_id == Tournament.organizer_user_id)
     )
     if tournament_id is not None:
-        source = source.where(Tournament.id == str(tournament_id))
+        source = source.where(Tournament.id == tournament_id)
     if organizer_user_id is not None:
         source = source.where(Tournament.organizer_user_id == str(organizer_user_id))
     return source
 
 
-async def _upsert_projection(
-    db_session: AsyncSession,
-    *,
-    tournament_id: str | None = None,
-    organizer_user_id: str | None = None,
-) -> int:
-    source = _projection_source(
-        tournament_id=tournament_id,
-        organizer_user_id=organizer_user_id,
-    )
-    statement = insert(TournamentListReadModel).from_select(
+def _projection_upsert(source: Select) -> Insert:
+    # A Core target keeps the SELECT's parameter out of ORM bulk-insert
+    # mapping, which only accepts attributes of the destination model.
+    statement = insert(TournamentListReadModel.__table__).from_select(
         list(_PROJECTION_COLUMNS),
         source,
     )
@@ -172,14 +165,35 @@ async def _upsert_projection(
         for column in _PROJECTION_COLUMNS
         if column != "id"
     }
-    statement = statement.on_conflict_do_update(
+    return statement.on_conflict_do_update(
         index_elements=[TournamentListReadModel.id],
         set_=update_values,
         # A post-commit refresh can race with a newer mutation. A committed
         # source timestamp prevents the older snapshot from replacing it.
         where=excluded.updated_at >= TournamentListReadModel.updated_at,
     )
-    result = await db_session.execute(statement)
+
+
+# PostgreSQL ON CONFLICT has no native compiler cache key. This fixed shape
+# lets the engine cache its SQL while each execution supplies its own ID.
+_CARD_UPSERT = lambda_stmt(
+    lambda: _projection_upsert(
+        _projection_source(tournament_id=bindparam("catalog_tournament_id", type_=Tournament.id.type))
+    )
+)
+
+
+async def _upsert_projection(
+    db_session: AsyncSession,
+    *,
+    tournament_id: str | None = None,
+    organizer_user_id: str | None = None,
+) -> int:
+    if tournament_id is not None and organizer_user_id is None:
+        result = await db_session.execute(_CARD_UPSERT, {"catalog_tournament_id": str(tournament_id)})
+    else:
+        source = _projection_source(tournament_id=tournament_id, organizer_user_id=organizer_user_id)
+        result = await db_session.execute(_projection_upsert(source))
     return int(result.rowcount or 0)
 
 

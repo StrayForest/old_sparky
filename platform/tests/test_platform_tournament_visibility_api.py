@@ -338,6 +338,33 @@ class PlatformTournamentVisibilityApiTests(PlatformIsolatedAsyncioTestCase):
             "workspace_view": "bracket",
         }
 
+        # Compare the public wire representation to the same authenticated
+        # read with the previous Ready Check projection forced on.
+        summary_path = f"/api/v1/tournaments/{public_tournament['slug']}/workspace"
+        summary_params = {**workspace_params, "include_current_user": False}
+        base_preflight = tournament_routes.workspace_base_preflight
+
+        async def with_ready(*args, **kwargs):
+            self.assertFalse(kwargs["include_ready_check"])
+            kwargs["include_ready_check"] = True
+            return await base_preflight(*args, **kwargs)
+
+        with patch.object(tournament_routes, "workspace_base_preflight", side_effect=with_ready) as full:
+            previous = await organizer["client"].get(summary_path, params=summary_params)
+        full.assert_awaited_once()
+        current = await organizer["client"].get(summary_path, params=summary_params)
+        expected = self._assert_status(previous, 200)
+        actual = self._assert_status(current, 200)
+        expected.pop("server_time")
+        actual.pop("server_time")
+        self.assertEqual(actual, expected)
+        self.assertIsNone(actual["ready_check"])
+        self.assertEqual(current.headers["etag"], previous.headers["etag"])
+        conditional = await organizer["client"].get(
+            summary_path, params=summary_params, headers={"If-None-Match": previous.headers["etag"]},
+        )
+        self.assertEqual(conditional.status_code, 304)
+
         default_public_workspace = self._assert_status(
             await outsider["client"].get(
                 f"/api/v1/tournaments/{public_tournament['slug']}/workspace",

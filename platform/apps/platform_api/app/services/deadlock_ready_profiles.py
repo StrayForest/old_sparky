@@ -198,7 +198,12 @@ def _ready_user_profile_statement() -> Select:
 
 # Reuse the query structure only. Each authorized card read still checks the
 # current source round, vote and snapshot in PostgreSQL.
-_READY_USER_PROFILE_STATEMENT = _ready_user_profile_statement()
+READY_USER_PROFILE_STATEMENT = _ready_user_profile_statement()
+
+
+def ready_user_profile_params(tournament_id: str, user_id: str) -> dict[str, str]:
+    """Keep the vote and JSONB lookup bound to the same player."""
+    return {"tournament_id": tournament_id, "snapshot_key": user_id, "user_id": user_id}
 
 
 async def load_ready_user_profile(
@@ -209,6 +214,6 @@ async def load_ready_user_profile(
 ) -> dict[str, Any] | None:
     """Fetch one gameplay record. The caller still owns visibility and field selection."""
     return await db_session.scalar(
-        _READY_USER_PROFILE_STATEMENT,
-        {"tournament_id": tournament_id, "snapshot_key": user_id, "user_id": user_id},
+        READY_USER_PROFILE_STATEMENT,
+        ready_user_profile_params(tournament_id, user_id),
     )

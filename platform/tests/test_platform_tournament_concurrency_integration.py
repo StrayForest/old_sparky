@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from unittest.mock import patch
 
@@ -18,11 +18,13 @@ from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services import tournament_workflow, tournament_write_serialization
 from apps.platform_api.app.services.tournament_workflow import transition_locked_tournament_status
 from apps.platform_api.app.services import tournament_profile_access
+from python_packages.platform_domain.tournaments import TournamentWorkflowError
 from python_packages.platform_infra.config import get_settings
 from python_packages.platform_infra.csrf import csrf_cookie_name
-from python_packages.platform_infra.db import dispose_engine, session_factory
+from python_packages.platform_infra.db import dispose_engine, engine, session_factory
 from python_packages.platform_infra.models import (
     AuditLog,
+    DeadlockProfile,
     Tournament,
     TournamentDeadlockAssignmentRun,
     TournamentDeadlockCaptainRound,
@@ -437,6 +439,123 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
         self.assertEqual(close_response.status_code, 200, close_response.text)
         self.assertEqual(join_response.status_code, 409, join_response.text)
         self.assertEqual(await self._participant_count(slug), 0)
+        with self.subTest("private admission reads rank after waiting for the actor"):
+            await self._check_ranked_join_after_actor_wait(organizer, player)
+
+    async def _check_ranked_join_after_actor_wait(self, organizer: dict, player: dict) -> None:
+        slug, tournament_id = await self._seed_tournament(
+            organizer_user_id=organizer["user_id"], suffix="actor-wait",
+            visibility="invite_only", max_participants=2,
+        )
+        user_id = player["user_id"]
+        code = uuid4().hex[:24].upper()
+        async with session_factory()() as db:
+            tournament = await db.get(Tournament, tournament_id)
+            tournament.allowed_ranks = ["Oracle"]
+            db.add(TournamentInvite(tournament_id=tournament_id, code=code))
+            await db.merge(DeadlockProfile(
+                user_id=user_id, rank="Oracle", subrank=3, playtime="1001-1500",
+                roles=["Carry"], pool=["Abrams"],
+            ))
+            await db.commit()
+
+        legacy_code = f"{code[:12]}-{code[12:]}".lower()
+
+        async def join(invite: str = legacy_code) -> httpx.Response:
+            return await player["client"].post(
+                f"/api/v1/tournaments/{slug}/join",
+                json={"entry_type": "solo", "invite_code": invite},
+                headers={
+                    **same_origin_request_headers(player["client"]),
+                    "Idempotency-Key": "private-actor-wait",
+                },
+            )
+
+        # A supplied body may exceed the stored VARCHAR(24) length. Never
+        # truncate an extra character into a successful legacy code match.
+        self._assert_status(await join(code + "X"), 403)
+        async with session_factory()() as blocker:
+            await blocker.get(User, user_id, with_for_update=True)
+            profile = await blocker.get(DeadlockProfile, user_id)
+            profile.rank = "Phantom"
+            await blocker.flush()
+            task = asyncio.create_task(join())
+            try:
+                # Observe the actual row-lock wait before committing the new
+                # rank, so a pre-lock rank snapshot would wrongly admit it.
+                async with asyncio.timeout(5):
+                    while not await blocker.scalar(text("""
+                        SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                    """)):
+                        if task.done():
+                            self.fail(f"join never waited for actor: {(await task).status_code}")
+                        await asyncio.sleep(0.01)
+                    await blocker.commit()
+                    rejected = await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.assertIn("outside", self._assert_status(rejected, 409)["detail"])
+            self.assertEqual(await self._participant_count(slug), 0)
+            profile.rank = "Oracle"
+            await blocker.commit()
+
+        stages = []
+
+        def capture(_conn, _cursor, statement, *_args):
+            sql = " ".join(statement.lower().split())
+            if "from platform.users" in sql and "for update" in sql:
+                stages.append("preflight+actor" if "existing_participant_status" in sql else "actor")
+            elif "from platform.tournament_invites" in sql and "revoked_at" in sql:
+                stages.append("invite+rank" if "deadlock_profiles.rank" in sql else "invite")
+            elif sql.startswith("select platform.deadlock_profiles.rank"):
+                stages.append("rank")
+            elif "insert into platform.tournament_participants " in sql:
+                fused = "update platform.tournament_participant_slots" in sql
+                stages.append("insert+slot" if fused else "insert")
+            elif sql.startswith("update platform.tournament_participant_slots"):
+                stages.append("slot")
+
+        sync_engine = engine().sync_engine
+        event.listen(sync_engine, "before_cursor_execute", capture)
+        try:
+            joined = self._assert_status(await join(), 201)
+            self.assertEqual(stages, ["preflight+actor", "invite+rank", "insert+slot"])
+            stages.clear()
+            self.assertEqual(self._assert_status(await join(), 201), joined)
+            self.assertEqual(stages, ["preflight+actor"])
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", capture)
+            await tournament_profile_access.delete_tournament_profile_access_state(slug)
+
+        async with session_factory()() as db:
+            tournament = await db.get(Tournament, tournament_id, with_for_update=True)
+            self.assertEqual(tournament.profile_access_generation, 1)
+            self.assertEqual(await db.scalar(
+                select(TournamentInvite.use_count).where(TournamentInvite.tournament_id == tournament_id)
+            ), 0)
+            self.assertEqual(await db.scalar(
+                select(TournamentParticipantSlot.slot_number)
+                .where(TournamentParticipantSlot.participant_id == joined["id"])
+            ), 1)
+            # A duplicate direct insert must leave the second slot unlocked,
+            # even before the writer rolls back.
+            with self.assertRaisesRegex(TournamentWorkflowError, "already registered"):
+                await tournament_routes.create_participant(
+                    db, tournament=tournament, user=await db.get(User, user_id),
+                    entry_type="solo", team_name=None,
+                )
+            async with session_factory()() as probe:
+                self.assertEqual(await probe.scalar(
+                    select(TournamentParticipantSlot.slot_number)
+                    .where(
+                        TournamentParticipantSlot.tournament_id == tournament_id,
+                        TournamentParticipantSlot.participant_id.is_(None),
+                    )
+                    .with_for_update(nowait=True)
+                ), 2)
 
     async def test_join_profile_access_cache_uses_db_generation_cas_and_leave_rejects_stale_delta(
         self,
@@ -523,7 +642,7 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
             ):
                 joined = await keyed_join()
             self.assertEqual(joined.status_code, 201, joined.text)
-            user_lock.assert_awaited_once()
+            user_lock.assert_not_awaited()
             preflight.assert_awaited_once()
             full_builder.assert_not_awaited()
             self.assertEqual(self._assert_status(await keyed_join(), 201), joined.json())

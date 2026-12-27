@@ -27,6 +27,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     tuple_,
     union,
 )
@@ -99,6 +100,7 @@ from apps.platform_api.app.services.tournament_participant_policy import (
     enforce_tournament_participant_policy,
 )
 from apps.platform_api.app.services.tournament_participation_ban import (
+    PARTICIPATION_USER_LOCK,
     TournamentParticipationBanned,
     ensure_user_can_participate,
     lock_user_for_participation,
@@ -218,6 +220,7 @@ from apps.platform_api.app.services.tournament_read_models import (
     refresh_tournament_read_models,
 )
 from apps.platform_api.app.services.profile_read_models import (
+    TournamentProfileCard,
     get_or_build_profile_read_model,
     profile_read_model_cached_revision,
     profile_read_model_key,
@@ -237,9 +240,9 @@ from apps.platform_api.app.services.tournament_teams import (
 from apps.platform_api.app.services.tournament_versions import tournament_state_version
 from apps.platform_api.app.services.tournament_participant_capacity import (
     PARTICIPANT_SLOT_MATERIALIZATION_LIMIT,
-    claim_participant_slot,
     claim_slot_for_existing_participant,
     has_free_participant_slot,
+    insert_participant_with_capacity,
     release_participant_slot,
 )
 from python_packages.platform_domain.deadlock import (
@@ -327,7 +330,6 @@ from python_packages.platform_infra.models import (
     TournamentTeam,
     TournamentTeamMember,
     User,
-    new_uuid,
 )
 from python_packages.platform_infra.security import (
     ReadyVoteAuthSnapshot,
@@ -608,6 +610,7 @@ class ReadyCheckStateCacheEntry:
 @dataclass(frozen=True, slots=True)
 class ParticipantJoinPreflight:
     tournament: Tournament
+    locked_user: User | None
     existing_participant_status: str | None
     has_free_participant_slot: bool
     has_locked_deadlock_roster: bool
@@ -1996,11 +1999,6 @@ async def participant_count_for_tournament(db_session: AsyncSession, tournament_
         or 0
     )
 
-async def deadlock_rank_for_user(db_session: AsyncSession, user_id: str) -> str | None:
-    return await db_session.scalar(
-        select(DeadlockProfile.rank).where(DeadlockProfile.user_id == user_id)
-    )
-
 
 def auth_session_can_create_public_tournaments(auth_session) -> bool:
     return auth_session_has_admin_role(auth_session) or (
@@ -2079,14 +2077,26 @@ def ensure_tournament_schedule_is_future(
             )
 
 
+_JOIN_RANK = select(DeadlockProfile.rank).where(
+    DeadlockProfile.user_id == bindparam("rank_user_id", type_=String(36))
+)
+_JOIN_INVITE = select(TournamentInvite.revoked_at, TournamentInvite.expires_at).where(
+    TournamentInvite.tournament_id == bindparam("invite_tournament_id", type_=String(36)),
+    # Never cast the supplied code to the column length and truncate a suffix.
+    TournamentInvite.code == bindparam("invite_code", type_=String()),
+)
+_JOIN_INVITE_WITH_RANK = _JOIN_INVITE.add_columns(_JOIN_RANK.scalar_subquery().label("player_rank"))
+
+
 async def ensure_participant_join_limits(
     db_session: AsyncSession,
     *,
     tournament: Tournament,
     user_id: str,
 ) -> None:
-    player_rank = await db_session.scalar(
-        select(DeadlockProfile.rank).where(DeadlockProfile.user_id == user_id)
+    player_rank = (
+        await db_session.scalar(_JOIN_RANK, {"rank_user_id": user_id})
+        if tournament.allowed_ranks else None
     )
     if tournament.max_participants is not None and not await has_free_participant_slot(
         db_session,
@@ -2126,11 +2136,15 @@ def ensure_participant_join_limits_from_values(
 
 
 def _build_join_preflight_stmt() -> Select:
+    # Tournament is already locked in the route dependency. Lock only the
+    # actor inside the subquery so a missing account differs from a missing
+    # tournament. Rank and invite validity need a fresh post-wait snapshot.
+    actor = aliased(User, PARTICIPATION_USER_LOCK.subquery())
     existing_status = (
         select(TournamentParticipant.status)
         .where(
             TournamentParticipant.tournament_id == Tournament.id,
-            TournamentParticipant.user_id == bindparam("join_user_id", type_=String(36)),
+            TournamentParticipant.user_id == bindparam("participation_user_id", type_=String(36)),
         )
         .scalar_subquery()
     )
@@ -2173,10 +2187,13 @@ def _build_join_preflight_stmt() -> Select:
     return (
         select(
             Tournament,
+            actor,
             existing_status.label("existing_participant_status"),
             free_slot.label("has_free_participant_slot"),
             locked_roster.label("has_locked_deadlock_roster"),
         )
+        .select_from(Tournament)
+        .outerjoin(actor, true())
         .where(Tournament.slug == bindparam("join_slug", type_=String(140)))
         .execution_options(populate_existing=True)
     )
@@ -2194,13 +2211,14 @@ async def participant_join_preflight(
     row = (
         await db_session.execute(
             _JOIN_PREFLIGHT_STATEMENT,
-            {"join_slug": slug, "join_user_id": user_id},
+            {"join_slug": slug, "participation_user_id": user_id},
         )
     ).first()
     if row is None:
         return None
     return ParticipantJoinPreflight(
         tournament=row[0],
+        locked_user=row[1],
         existing_participant_status=row.existing_participant_status,
         has_free_participant_slot=bool(row.has_free_participant_slot),
         has_locked_deadlock_roster=bool(row.has_locked_deadlock_roster),
@@ -3305,26 +3323,6 @@ async def create_participant(
     )
 
 
-# PostgreSQL's ON CONFLICT Insert opts out of SQLAlchemy's compiler cache.
-# Use a typed, cacheable statement and keep ORM identity-map handling. Leave
-# both timestamps to PostgreSQL and return the complete row in this round trip.
-_INSERT_PARTICIPANT = select(TournamentParticipant).from_statement(
-    text(
-        """INSERT INTO platform.tournament_participants
-            (id, tournament_id, user_id, entry_type, status, team_name)
-        VALUES (:id, :tournament_id, :user_id, :entry_type, :status, :team_name)
-        ON CONFLICT ON CONSTRAINT uq_tournament_participants_tournament_user
-        DO NOTHING
-        RETURNING id, tournament_id, user_id, entry_type, status, team_name,
-                  moderation_note, moderated_at, moderated_by_user_id, created_at, updated_at
-        """
-    ).bindparams(*(
-        bindparam(name, type_=TournamentParticipant.__table__.c[name].type)
-        for name in ("id", "tournament_id", "user_id", "entry_type", "status", "team_name")
-    ))
-)
-
-
 async def _insert_participant_for_locked_user(
     db_session: AsyncSession,
     *,
@@ -3335,28 +3333,10 @@ async def _insert_participant_for_locked_user(
 ) -> TournamentParticipant:
     """Insert a validated solo entry with Tournament then User still locked."""
     ensure_user_can_participate(user)
-    participant = await db_session.scalar(
-        _INSERT_PARTICIPANT,
-        {
-            "id": new_uuid(),
-            "tournament_id": tournament.id,
-            "user_id": user.id,
-            "entry_type": entry_type,
-            "status": "registered",
-            "team_name": team_name,
-        },
+    return await insert_participant_with_capacity(
+        db_session, tournament=tournament, user_id=user.id,
+        entry_type=entry_type, team_name=team_name,
     )
-    if participant is None:
-        raise TournamentWorkflowError(
-            "This user is already registered in the tournament."
-        )
-    await claim_participant_slot(
-        db_session,
-        tournament_id=tournament.id,
-        max_participants=tournament.max_participants,
-        participant_id=participant.id,
-    )
-    return participant
 
 
 async def generate_unique_invite_code(db_session: AsyncSession) -> str:
@@ -7395,7 +7375,7 @@ async def join_tournament(
     if preflight is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
     try:
-        locked_user = await lock_user_for_participation(db_session, user_id=auth_session.user.id)
+        locked_user = ensure_user_can_participate(preflight.locked_user)
     except TournamentParticipationBanned as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     if preflight.existing_participant_status is not None and participant_status_is_inactive(
@@ -7446,32 +7426,32 @@ async def join_tournament(
         )
     # The route dependency holds Tournament across preflight and reservation.
     # Check time-sensitive invite validity and user rank after any lock wait.
-    if tournament.visibility == "invite_only":
-        supplied_invite = normalize_invite_code(payload.invite_code or "")
-        supplied_invite_is_valid = False
+    needs_invite = (
+        tournament.visibility == "invite_only" and tournament.organizer_user_id != locked_user.id
+    )
+    player_rank = None
+    if needs_invite:
+        supplied_invite = normalize_invite_code(payload.invite_code)
+        invite = None
         if supplied_invite:
-            invite = await db_session.scalar(
-                select(TournamentInvite).where(
-                    TournamentInvite.tournament_id == tournament.id,
-                    TournamentInvite.code == supplied_invite,
-                )
-            )
-            now = datetime.now(UTC)
-            supplied_invite_is_valid = bool(
-                invite is not None
-                and invite.revoked_at is None
-                and (invite.expires_at is None or invite.expires_at > now)
-            )
-        has_invite_access = (
-            tournament.organizer_user_id == auth_session.user.id
-            or supplied_invite_is_valid
-        )
-        if not has_invite_access:
+            params = {"invite_tournament_id": tournament.id, "invite_code": supplied_invite}
+            statement = _JOIN_INVITE
+            if tournament.allowed_ranks:
+                params["rank_user_id"] = locked_user.id
+                statement = _JOIN_INVITE_WITH_RANK
+            invite = (await db_session.execute(statement, params)).one_or_none()
+        if (
+            invite is None
+            or invite.revoked_at is not None
+            or (invite.expires_at is not None and invite.expires_at <= datetime.now(UTC))
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="A valid invite code is required to join this private tournament.",
             )
-    elif tournament.visibility != "public":
+        if tournament.allowed_ranks:
+            player_rank = invite.player_rank
+    elif tournament.visibility not in {"public", "invite_only"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Self-service join is unavailable for this tournament visibility.",
@@ -7495,12 +7475,11 @@ async def join_tournament(
             detail="This user is already registered in the tournament.",
         )
     team_name = normalized_team_name(payload.entry_type, payload.team_name)
+    if tournament.allowed_ranks and not needs_invite:
+        player_rank = await db_session.scalar(_JOIN_RANK, {"rank_user_id": locked_user.id})
     ensure_participant_join_limits_from_values(
         tournament=tournament,
-        player_rank=(
-            await deadlock_rank_for_user(db_session, locked_user.id)
-            if tournament.allowed_ranks else None
-        ),
+        player_rank=player_rank,
         has_free_participant_slot=preflight.has_free_participant_slot,
     )
     try:
@@ -7740,6 +7719,7 @@ async def get_tournament_scoped_profile(
         profile_payload = await get_or_build_profile_read_model(
             user_id,
             pipeline_miss=pipeline.redis_available and pipeline.profile_raw is None,
+            tournament_id=state.tournament_id if db_session is not None else None,
         )
     else:
         record_profile_read_model_event(
@@ -7749,7 +7729,9 @@ async def get_tournament_scoped_profile(
         )
     if profile_payload is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
-    if db_session is not None:
+    if isinstance(profile_payload, TournamentProfileCard):
+        profile_payload = profile_payload.payload
+    elif db_session is not None:
         frozen = await load_ready_user_profile(
             db_session, tournament_id=state.tournament_id, user_id=user_id
         )
@@ -7973,6 +7955,7 @@ async def _render_tournament_workspace(
                         await release_db_connection(db_session)
                         return serialized_response
 
+    workflow_requested = workspace_view in {"detail", "bracket"}
     workspace_base_snapshot: WorkspaceBasePreflight | None = None
     if workspace_base_preflight_candidate:
         with measure_workspace_stage("workspace_tournament_base"):
@@ -7980,7 +7963,7 @@ async def _render_tournament_workspace(
                 db_session,
                 slug=slug,
                 user_id=auth_session.user.id,
-                include_ready_check=workspace_view != "bracket_board",
+                include_ready_check=workflow_requested,
             )
         if workspace_base_snapshot is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
@@ -8215,7 +8198,7 @@ async def _render_tournament_workspace(
             )
         )
     )
-    include_workflow = is_solo_format and workspace_view in {"detail", "bracket"}
+    include_workflow = is_solo_format and workflow_requested
     with measure_workspace_stage("workspace_ready_check"):
         if include_workflow and current_user_is_organizer:
             assignment_latest_run, assignment_published_run = await deadlock_auto_assignment_state_runs_for_tournament(

@@ -754,6 +754,10 @@ class ProductionQaContractTests(unittest.TestCase):
                 self.assertEqual((adapter.scale_users, adapter.concurrency), (10_000, 128))
                 self.assertFalse(adapter.keep_data)
                 self.assertEqual(adapter.request_origin, adapter.origin)
+                self.assertIsNone(qa.lifecycle_profile_plan)
+                self.assertIsNone(qa.system_sampler.observe_cpu)
+                self.assertIsNotNone(adapter.system_sampler.observe_cpu)
+                self._check_hosted_profile_plan(adapter.lifecycle_profile_plan)
 
                 self.assertIn('"--keep-alive", "5"', inspect.getsource(hosted_load.run))
                 asyncio.run(self._check_hosted_http(adapter))
@@ -807,6 +811,7 @@ class ProductionQaContractTests(unittest.TestCase):
             self.assertIn("mean CPU 0.00% (intervals=1)", summary)
             self.assertIn("peak RSS 1.00 MiB (samples=2)", summary)
             self.assertIn("PostgreSQL samples 2/3, peak connections 3, peak lock waiters 0", summary)
+            self._check_hosted_cpu()
 
         with self.subTest("private log diagnostics isolate phases and 503s with a bounded numeric sample"):
             server = hosted_load.ServerSamples()
@@ -852,8 +857,111 @@ class ProductionQaContractTests(unittest.TestCase):
             self.assertNotIn("private", summary)
             self.assertIn("coverage incomplete", server.lock_summary(1))
 
+            server.begin("teammate_profile_reads", profile_events=True)
+            success = row.replace(b"503", b"200").replace(b"sql_count=0", b"sql_count=3")
+            server.drain(BytesIO(b"".join(
+                success.rstrip() + b" pool_connection_hold_count=2 profile_read_model_metrics=" + events + b"\n"
+                for events in (
+                    b"profile_read_model_hit",
+                    b"profile_read_model_miss|profile_read_model_hit",
+                    b"profile_read_model_miss|profile_read_model_db_fallback|profile_read_model_build",
+                    b"profile_read_model_hit",
+                )
+            )))
+            self.assertIn("3/0/0/1", server.finish())
+            for label in ("direct hit", "miss+hit", "miss+build"):
+                self.assertIn(f"{label} n=1 2.00/3.00", server.profile_summary())
+            server.begin("teammate_profile_reads", profile_events=True)
+            server.drain(BytesIO(success))
+            server.finish()
+            self.assertIn("direct hit n=0 unavailable", server.profile_summary())
+            self.assertIn("unclassified 1", server.profile_summary())
+            self.assertNotIn("private", server.profile_summary())
+            server.begin("teammate_profile_reads", profile_events=True)
+            malformed = server.parse(success.decode())
+            malformed.update(pool_connection_hold_count=1, profile_read_model_metrics=42)
+            invalid = [malformed, {**malformed, "profile_read_model_metrics": None}]
+            with patch.object(server, "parse", side_effect=invalid):
+                server.drain(BytesIO(success * 2))
+            self.assertIn("2/0/0/0", server.finish())
+            self.assertIn("unclassified 2", server.profile_summary())
+
+    def _check_hosted_profile_plan(self, plan):
+        from python_packages.platform_domain.tournaments import build_seeded_opening_round_matches
+        from tools.platform_external_tournament_lifecycle import Tournament
+
+        targets, details, expected = [], {}, {}
+        for index in range(20):
+            slug = f"cup-{index}"
+            users = [f"{slug}-{number}" for number in range(500)]
+            roster = {str(seed): users[(seed - 1) * 7:seed * 7] for seed in range(1, 65)}
+            opening = [
+                {"team_a_id": match.home_label, "team_b_id": match.away_label}
+                for match in build_seeded_opening_round_matches(list(roster))
+            ]
+            external = Tournament(
+                {}, [SimpleNamespace(user_id=user) for user in users], roster=roster, rounds=[opening],
+            )
+            external._profile_targets()
+            expected.update(external.targets)
+            details[slug] = {"bracket": {"teams": [
+                {"id": team, "seed": int(team), "members": [{"user_id": u} for u in members]}
+                for team, members in roster.items()
+            ]}}
+            targets.extend({"tournament": {"slug": slug}, "user": {"id": user}} for user in users)
+        plan.rotate(targets, details)
+        self.assertEqual(len(targets), 10_000)
+        self.assertEqual({
+            item["user"]["id"]: (item["teammate_id"], item["opponent_id"]) for item in targets
+        }, expected)
+        for key in ("teammate_id", "opponent_id"):
+            self.assertEqual(len({item[key] for item in targets}), 8_960)
+            self.assertTrue(all(item[key] != item["user"]["id"] for item in targets))
+        plan.verify(slug, opening)
+        with self.assertRaises(RuntimeError):
+            plan.verify(slug, opening[::-1])
+        with self.assertRaises(RuntimeError):
+            plan.rotate(targets[:-1], details)
+
+    def _check_hosted_cpu(self):
+        from tools.platform_production_qa import PROCESS_CLK_TCK
+
+        cpu = hosted_load.CpuWindows()
+
+        def capture(now, ticks, *, start=1, steal=0):
+            cpu.observe(now, {"cpu0": (now * 100, now * 40)}, {"cpu0": steal}, [
+                {"pid": 50001, "start_time_ticks": start, "utime": ticks, "stime": 0,
+                 "cmdline": "gunicorn apps.platform_api.app.main:app private", "comm": "gunicorn"},
+                {"pid": 50002, "start_time_ticks": 1, "utime": 0, "stime": 0,
+                 "cmdline": "postgres", "comm": "postgres"},
+            ])
+
+        capture(0, 0)
+        capture(1, 3 * PROCESS_CLK_TCK, steal=10)
+        capture(2, 5 * PROCESS_CLK_TCK, steal=15)
+        capture(3, 0, steal=1)  # ticks reset
+        capture(4, 8 * PROCESS_CLK_TCK, start=2)  # reused PID
+        capture(5, 9 * PROCESS_CLK_TCK, start=2)
+        text = cpu.summary(0.1, 4.9)
+        self.assertIn("cpu0 busy 60.00% (3/3, 3.00s)", text)
+        self.assertIn("cpu0 steal 5.00% (1/3, 1.00s)", text)
+        self.assertIn("API 200.00% (1/3, 1.00s)", text)
+        self.assertIn("PostgreSQL 0.00% (3/3, 3.00s)", text)
+        self.assertIn("worker unavailable", text)
+        self.assertNotIn("private", text)
+        self.assertNotIn("50001", text)
+        self.assertIn("API unavailable", cpu.summary(2, 4))
+        self.assertIn("cores unavailable", cpu.summary(2.1, 3.9))
+
     async def _check_hosted_steps(self, adapter):
         self.assertEqual(sum(row[2] for row in hosted_load.BRACKET_STEPS), 10_000)
+        diagnostics = []
+        with patch.object(asyncio.get_running_loop(), "call_later") as schedule:
+            with self.assertRaises(RuntimeError), hosted_load.CpuWindows().window("short", diagnostics):
+                raise RuntimeError("interrupted")
+            schedule.assert_called_once()
+            schedule.return_value.cancel.assert_called_once()
+        self.assertIn("loop lag p95/max ms unavailable (n=0)", diagnostics[0])
         now = 100.0
         step = hosted_load.BracketStep(10)
 
@@ -975,6 +1083,10 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(sorted(launches), list(range(10_000)))
         self.assertEqual(launches[:3], [0, 500, 1000])
         self.assertEqual(markers, [f"initial_step_{i}" for i in range(12)])
+        self.assertEqual(sum(
+            line.startswith("initial_step_") and "Driver CPU" in line for line in adapter.diagnostics
+        ), 12)
+        self.assertIn("loop lag p95/max ms", " ".join(adapter.diagnostics))
         self.assertIn("backoff target 5/s", " ".join(adapter.diagnostics))
         self.assertNotIn("measure target 60/s", " ".join(adapter.diagnostics))
         self.assertIn("Skipped target 60/s for 840 reads", " ".join(adapter.diagnostics))
@@ -1090,6 +1202,8 @@ class ProductionQaContractTests(unittest.TestCase):
                 await hosted_load.compare_guards(identifiers, diagnostics, after_lock=True)
             self.assertTrue(comparisons.await_args.kwargs["after_lock"])
         smoke = hosted_load.build_qa(hosted_load.SMOKE, Path(tempfile.gettempdir()), hosted_load.ServerSamples())
+        self.assertIsNone(smoke.lifecycle_profile_plan)
+        self.assertIsNone(smoke.system_sampler.observe_cpu)
         with (
             patch.object(hosted_load, "compare_guards", new_callable=AsyncMock) as compare,
             patch.object(hosted_load, "compare_activations", new_callable=AsyncMock) as activations,
@@ -1098,8 +1212,15 @@ class ProductionQaContractTests(unittest.TestCase):
             adapter.tournament_ids = identifiers
             for qa in (smoke, adapter):
                 with patch.object(qa.system_sampler, "sample", new=AsyncMock()):
-                    for phase in ("assignment_publish", "assignment_lock", "post_assignment_detail_read"):
+                    for phase in (
+                        "mass_join", "assignment_publish", "assignment_lock", "post_assignment_detail_read",
+                        "teammate_profile_reads", "opponent_profile_reads", "mixed_bracket_profile_reads_round_6",
+                        "completed_state_read_storm",
+                    ):
                         await qa.run_lifecycle_phase(phase, AsyncMock())
+                        self.assertEqual(any(
+                            line.startswith(phase + " window ") for line in qa.diagnostics
+                        ), qa is adapter)
             self.assertEqual([call.kwargs["after_lock"] for call in compare.await_args_list], [False, True])
             activations.assert_awaited_once_with(identifiers, adapter.diagnostics)
         await self._check_hosted_activations(identifiers)

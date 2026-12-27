@@ -433,7 +433,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.body, payload)
         self.assertEqual(sessions.call_count, 1)
         refresh_access.assert_awaited_once()
-        get_or_build.assert_awaited_once_with("target-1", pipeline_miss=False)
+        get_or_build.assert_awaited_once_with("target-1", pipeline_miss=False, tournament_id=None)
 
     async def test_access_semantics_are_checked_before_profile_build(self) -> None:
         cases = (
@@ -626,6 +626,138 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
                 {"tournament_id": tournament_id, "snapshot_key": user_id, "user_id": user_id},
             )
         self.assertEqual(session.scalar.await_count, 3)
+        await self._check_scoped_build_and_waiter(row, model)
+        await self._check_scoped_build_fallbacks(row, model)
+
+    async def _check_scoped_build_and_waiter(
+        self, row: _Row, model: profile_read_models.ProfileReadModel,
+    ) -> None:
+        redis = _SingleflightRedis()
+        key = profile_read_models.profile_read_model_key("user-1")
+        frozen = {**vars(row[1]), "rank": "Phantom", "dream_slots": ["private"]}
+        other = {**frozen, "rank": "Ascendant"}
+        scoped_row = _Row(
+            (*row, frozen), avatar_variants=[], banner_variants=[], frozen_profile=frozen,
+        )
+        builder = AsyncMock()
+        builder.__aenter__.return_value = builder
+        waiting = asyncio.Event()
+        wait_for_fill = profile_read_models._wait_for_profile_read_model
+        write = profile_read_models.write_profile_read_model
+
+        async def execute(*_):
+            await waiting.wait()
+            return SimpleNamespace(one_or_none=lambda: scoped_row)
+
+        async def wait(*args):
+            waiting.set()
+            return await wait_for_fill(*args)
+
+        async def write_live(user_id, **kwargs):
+            builder.__aexit__.assert_awaited_once()
+            self.assertEqual(kwargs, {"revision": model.revision, "payload": model.payload})
+            return await write(user_id, **kwargs)
+
+        async def pipeline(*, slug, **_):
+            return TournamentProfilePipelineResult(
+                access_raw=self._ready_access_raw().replace(b"tournament-1", slug.encode()),
+                requester_is_viewer=True, target_is_roster_member=True,
+                profile_raw=redis.store.get(key), redis_available=True, pipeline_ms=0.3,
+            )
+
+        async def card(slug, session):
+            return await tournament_routes.get_tournament_scoped_profile(
+                slug, "user-1", self._profile_request(), self._auth_session(), session,
+            )
+
+        builder.execute.side_effect = execute
+        owner, waiter, warm = AsyncMock(), AsyncMock(), AsyncMock()
+        waiter.scalar.return_value = other
+        warm.scalar.return_value = None
+        with (
+            patch.object(tournament_routes, "read_tournament_profile_pipeline", pipeline),
+            patch.object(profile_read_models, "redis_client", return_value=redis),
+            patch.object(profile_read_models, "session_factory", return_value=lambda: builder),
+            patch.object(profile_read_models, "_wait_for_profile_read_model", wait),
+            patch.object(profile_read_models, "write_profile_read_model", write_live),
+        ):
+            first, second = await asyncio.wait_for(asyncio.gather(
+                card("cup-a", owner), card("cup-b", waiter),
+            ), timeout=2)
+            third = await card("cup-c", warm)
+            rechecked = await profile_read_models.get_or_build_profile_read_model(
+                "user-1", tournament_id="cup-d", pipeline_miss=True,
+            )
+
+        builder.execute.assert_awaited_once()
+        statement, binds = builder.execute.await_args.args
+        self.assertIsNotNone(statement._generate_cache_key())
+        self.assertEqual(binds, {
+            "profile_user_id": "user-1", "tournament_id": "cup-a",
+            "snapshot_key": "user-1", "user_id": "user-1",
+        })
+        owner.scalar.assert_not_awaited()
+        for session, cup in ((waiter, "cup-b"), (warm, "cup-c")):
+            session.scalar.assert_awaited_once_with(
+                deadlock_ready_profiles.READY_USER_PROFILE_STATEMENT,
+                {"tournament_id": cup, "snapshot_key": "user-1", "user_id": "user-1"},
+            )
+            session.close.assert_awaited_once()
+        for response, snapshot in ((first, frozen), (second, other)):
+            self.assertEqual(response.body, profile_read_models.tournament_profile_payload(
+                model.payload, user_id="user-1", frozen=snapshot,
+            ))
+            self.assertNotIn(b"dream_slots", response.body)
+        self.assertEqual(third.body, model.payload)
+        self.assertEqual(rechecked, model.payload)
+        self.assertEqual(profile_read_models.profile_read_model_payload(redis.store[key]), model.payload)
+
+    async def _check_scoped_build_fallbacks(
+        self, row: _Row, model: profile_read_models.ProfileReadModel,
+    ) -> None:
+        key = profile_read_models.profile_read_model_key("user-1")
+        redis = _SingleflightRedis()
+        builder = AsyncMock()
+        builder.__aenter__.return_value = builder
+        live = _Row((*row, None), avatar_variants=[], banner_variants=[], frozen_profile=None)
+        newer = profile_read_models._encode_envelope(revision=model.revision + 1, payload=b"newer")
+
+        async def concurrent_fill(*_):
+            redis.store[key] = newer
+            return SimpleNamespace(one_or_none=lambda: live)
+
+        read = profile_read_models.get_or_build_profile_read_model
+        with (
+            patch.object(profile_read_models, "redis_client", return_value=redis),
+            patch.object(profile_read_models, "session_factory", return_value=lambda: builder),
+        ):
+            redis.store[key] = b"invalid-revision\n{}"
+            builder.execute.side_effect = concurrent_fill
+            with patch.object(redis, "get", wraps=redis.get) as get:
+                result = await read("user-1", tournament_id="cup-a")
+                self.assertEqual(get.await_args_list, [call(key), call(key)])
+            self.assertEqual(result, profile_read_models.TournamentProfileCard(model.payload))
+            self.assertEqual(redis.store[key], newer)
+            builder.execute.assert_awaited_once()
+
+            builder.execute.side_effect = None
+            builder.execute.return_value = SimpleNamespace(one_or_none=lambda: live)
+            with patch.object(redis, "get", side_effect=MaxConnectionsError()):
+                self.assertEqual(await read("user-1", tournament_id="cup-b"), result)
+            self.assertEqual(builder.execute.await_count, 2)
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                await read("user-2", tournament_id="cup-b")
+            self.assertNotIn(profile_read_models.profile_read_model_key("user-2"), redis.store)
+
+            builder.execute.reset_mock()
+            builder.execute.return_value = SimpleNamespace(one_or_none=lambda: None)
+            del redis.store[key]
+            self.assertIsNone(await read("user-1", tournament_id="cup-a"))
+            self.assertIsNone(await read("user-1", tournament_id="cup-b"))
+            builder.execute.assert_awaited_once()
+            self.assertEqual(redis.set_calls[-1][2:], (
+                profile_read_models.PROFILE_READ_MODEL_NEGATIVE_TTL_SECONDS, True,
+            ))
 
     async def test_auth_avatar_projection_selects_one_ready_variant_without_json_aggregate(self) -> None:
         row = _Row(

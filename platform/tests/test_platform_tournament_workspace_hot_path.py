@@ -17,6 +17,7 @@ from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.services import (
     bracket_transport,
     player_commitments,
+    tournament_participant_capacity as capacity,
     tournament_workspace_access as workspace_access,
 )
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
@@ -200,9 +201,39 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         sql = " ".join(str(query.compile(dialect=postgresql.dialect())).split())
         self.assertIn("tournament_participants.status", sql)
         self.assertIn("tournament_participant_slots.participant_id IS NULL", sql)
+        self.assertIn("LEFT OUTER JOIN (SELECT platform.users.id", sql)
+        self.assertEqual(sql.count("FROM platform.users"), 1)
+        self.assertIn("FOR UPDATE) AS", sql)
+        self.assertIn("anon_1.tournament_banned_at", sql.split("LEFT OUTER JOIN")[0])
+        self.assertTrue(query.get_execution_options()["populate_existing"])
         self.assertNotIn("deadlock_profiles", sql)
+        self.assertNotIn("tournament_invites", sql)
+        session.execute.assert_awaited_once()
+        self.assertEqual(session.execute.await_args.args[1], {"join_slug": "scope", "participation_user_id": "viewer"})
+        ranked_invite = str(tournament_routes._JOIN_INVITE_WITH_RANK.compile(dialect=postgresql.dialect()))
+        self.assertIn("tournament_invites.revoked_at", ranked_invite)
+        self.assertIn("tournament_invites.expires_at", ranked_invite)
+        self.assertIn("deadlock_profiles.rank", ranked_invite)
+        self.assertNotIn("use_count", ranked_invite)
+        self.assertNotIn("deadlock_profiles", str(tournament_routes._JOIN_INVITE))
+        for preflight, expected in (
+            (None, 404),
+            (SimpleNamespace(locked_user=None), 403),
+            (SimpleNamespace(locked_user=SimpleNamespace(tournament_banned_at=datetime.now(timezone.utc))), 403),
+        ):
+            with (
+                patch.object(tournament_routes, "participant_join_preflight", return_value=preflight),
+                self.assertRaises(HTTPException) as error,
+            ):
+                await tournament_routes.join_tournament(
+                    slug="scope", payload=None, request=None,
+                    auth_session=SimpleNamespace(user=SimpleNamespace(id="viewer")),
+                    db_session=session,
+                )
+            self.assertEqual(error.exception.status_code, expected)
+        session.execute.assert_awaited_once()
 
-        await tournament_routes.claim_participant_slot(
+        await capacity.claim_participant_slot(
             session, tournament_id="scope", max_participants=500, participant_id="viewer",
         )
         session.scalar.assert_awaited_once()
@@ -257,48 +288,73 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
     async def _check_participant_statements(self) -> None:
         session = AsyncMock()
         previous = None
-        for key in ("first", "second"):
+        for key, limit in (("first", 1), ("second", 1024)):
             user = SimpleNamespace(id=f"user-{key}", tournament_banned_at=None)
-            tournament = SimpleNamespace(id=f"cup-{key}", max_participants=500)
+            tournament = SimpleNamespace(id=f"cup-{key}", max_participants=limit)
             participant = SimpleNamespace(id=f"member-{key}")
-            session.scalar.side_effect = [user, participant, object()]
-            with patch.object(tournament_routes, "new_uuid", return_value=participant.id):
+            session.scalar.return_value = user
+            session.execute.return_value = SimpleNamespace(one_or_none=lambda: (participant, "slot"))
+            with patch.object(capacity, "new_uuid", return_value=participant.id):
                 result = await tournament_routes.create_participant(
                     session, tournament=tournament, user=user, entry_type="solo", team_name=None,
                 )
             self.assertIs(result, participant)
-            lock, insert, claim = [call.args for call in session.scalar.await_args_list]
+            session.scalar.assert_awaited_once()
+            session.execute.assert_awaited_once()
+            lock, insert = session.scalar.await_args.args, session.execute.await_args.args
             self.assertEqual(lock[1], {"participation_user_id": user.id})
             self.assertIn("FOR UPDATE", str(lock[0].compile(dialect=postgresql.dialect())))
             self.assertTrue(lock[0].get_execution_options()["populate_existing"])
+            self.assertIsInstance(insert[1]["slot_updated_at"], datetime)
             self.assertEqual(insert[1], {
                 "id": participant.id, "tournament_id": tournament.id, "user_id": user.id,
                 "entry_type": "solo", "team_name": None, "status": "registered",
+                "slot_updated_at": ANY,
             })
             sql = " ".join(str(insert[0].compile(dialect=postgresql.dialect())).split())
             self.assertIn("ON CONFLICT ON CONSTRAINT uq_tournament_participants_tournament_user DO NOTHING", sql)
             self.assertEqual(
-                sql.split("RETURNING ")[1].split(", "),
+                sql.split("RETURNING ")[1].split(" )", 1)[0].split(", "),
                 list(tournament_routes.TournamentParticipant.__table__.c.keys()),
             )
-            self.assertEqual(claim[1]["slot_tournament_id"], tournament.id)
-            self.assertEqual(claim[1]["slot_participant_id"], participant.id)
-            self.assertIsNone(claim[1]["slot_claimed_at"])
-            self.assertIsNotNone(claim[1]["slot_updated_at"])
-            current = (lock[0], insert[0], claim[0])
+            self.assertIn("FROM inserted CROSS JOIN LATERAL", sql)
+            self.assertIn("tournament_id = inserted.tournament_id AND participant_id IS NULL", sql)
+            self.assertIn("ORDER BY slot_number ASC LIMIT 1 FOR UPDATE SKIP LOCKED", sql)
+            self.assertIn("SET participant_id = inserted.id, claimed_at = NULL", sql)
+            self.assertIn("FROM inserted LEFT JOIN claimed", sql)
+            current = (lock[0], insert[0])
             if previous is not None:
                 for before, after in zip(previous, current, strict=True):
                     self.assertIs(before, after)
             previous = current
             session.scalar.reset_mock()
+            session.execute.reset_mock()
 
-        # A conflicting insert returns no row and must never consume a slot.
-        session.scalar.side_effect = [user, None]
-        with self.assertRaisesRegex(tournament_routes.TournamentWorkflowError, "already registered"):
-            await tournament_routes.create_participant(
+        for row, error in ((None, "already registered"), ((participant, None), "participant limit")):
+            session.execute.return_value = SimpleNamespace(one_or_none=Mock(return_value=row))
+            with self.assertRaisesRegex(tournament_routes.TournamentWorkflowError, error):
+                await tournament_routes.create_participant(
+                    session, tournament=tournament, user=user, entry_type="solo", team_name=None,
+                )
+            session.scalar.assert_awaited_once()
+            session.execute.assert_awaited_once()
+            session.reset_mock()
+
+        # Sparse tournaments can reuse free rows or allocate the next slot.
+        for limit in (None, 1025):
+            tournament.max_participants = limit
+            session.scalar.side_effect = [user, participant, object()]
+            result = await tournament_routes.create_participant(
                 session, tournament=tournament, user=user, entry_type="solo", team_name=None,
             )
-        self.assertEqual(session.scalar.await_count, 2)
+            self.assertIs(result, participant)
+            self.assertEqual(session.scalar.await_count, 2 if limit is None else 3)
+            session.execute.assert_not_awaited()
+            if limit:
+                claim = session.scalar.await_args.args[1]
+                self.assertEqual(claim["slot_participant_id"], participant.id)
+                self.assertEqual(claim["slot_tournament_id"], tournament.id)
+            session.reset_mock()
 
     def test_active_participant_workspace_does_not_echo_invite_code(self) -> None:
         active_participant = SimpleNamespace(status="registered")
@@ -659,7 +715,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         base_lookup.assert_awaited_once()
         self.assertEqual(
             base_lookup.await_args.kwargs,
-            {"slug": "night-cup", "user_id": "user-1", "include_ready_check": True},
+            {"slug": "night-cup", "user_id": "user-1", "include_ready_check": False},
         )
 
     async def test_workspace_deferred_membership_uses_snapshot_and_denies_inactive_private_member(self) -> None:
@@ -739,7 +795,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                 return_value=tournament_routes._get_public_workspace_snapshot_cache("night-cup"),
             ),
         ):
-            for view in ("detail", "bracket_board"):
+            for view in ("detail", "bracket", "bracket_summary", "bracket_board"):
                 with self.subTest(view=view):
                     base_lookup.reset_mock()
                     with self.assertRaises(HTTPException) as raised:
@@ -760,7 +816,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                         ANY,
                         slug="night-cup",
                         user_id="user-1",
-                        include_ready_check=view == "detail",
+                        include_ready_check=view in {"detail", "bracket"},
                     )
 
         await self._check_workspace_invite_retry(tournament, request, auth_session)

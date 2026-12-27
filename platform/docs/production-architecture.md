@@ -10,29 +10,31 @@
 - Secrets, TLS, staging, runtimes, backups and reports live under `/opt/oldsparky/platform/shared`, outside immutable releases.
 - Nginx is the only public origin listener. Application/data services bind loopback.
 - PostgreSQL is authoritative for durable state; Redis owns bounded ephemeral state, locks, cache and Celery transport; R2 is not a database.
-- Tournament revocation and participant-capacity decisions are serialized in
-  PostgreSQL: invite revocation and self-service join/leave or organizer
-  participant mutations lock the tournament row before lifecycle/capacity
-  checks, and slot claims use `FOR UPDATE SKIP LOCKED` only for the bounded
-  queue. Read-only invite lookup/bearer access performs no durable claim,
-  use-count or membership write. Inactive restoration retains the same
-  lifecycle lock before reactivation. Registration uses
-  `INSERT ... ON CONFLICT DO NOTHING RETURNING` to load the new participant
-  and its timestamps in one statement. The user lock, insert and slot claim
-  reuse statement shapes with per-call bindings. A typed SQL insert maps
-  the returned columns to the ORM participant and lets PostgreSQL set the
-  timestamps. A conflict returns no row. Only a
-  successful insert proceeds to the slot claim in the same transaction.
-  A self-join reads existing membership and capacity once under the
-  tournament lock, locks and checks the user, and reads rank only for
-  rank-limited tournaments after any wait. The free-slot claim uses one
-  ordered `UPDATE ... RETURNING` with `FOR UPDATE SKIP LOCKED` on its
-  candidate row. A failed claim rolls back the participant and any
-  idempotency reservation together. A retry can reuse the same key.
-  The unique participant key and slot table remain authoritative. The slot table
-  keeps a bounded free-slot inventory and allocates sparse slot rows on demand
-  above the inventory window, so a large advertised capacity never materializes
-  millions of rows.
+- Invite revocation, self-service join and leave, organizer participant
+  changes and inactive restoration lock the tournament before lifecycle and
+  capacity checks. Read-only invite lookup and bearer access make no durable
+  claim, use-count or membership write.
+- The self-join route dependency takes the tournament lock in a separate
+  statement. Under that lock a reusable preflight reads membership, capacity
+  and locked-roster state. It left joins a single `SELECT ... FOR UPDATE`
+  on the requesting user and refreshes the mapped account after any wait.
+  A missing tournament returns `404`. A missing or banned user or inactive
+  membership returns `403` before idempotency replay.
+  For a new private join by a non-owner, a fresh query after the user and
+  idempotency waits reads invite revocation and expiry together with rank
+  if required. The handler checks expiry against UTC time after receiving
+  the row. Public and owner joins read rank only when ranks are restricted.
+- Registration uses a typed `INSERT ... ON CONFLICT DO NOTHING RETURNING`
+  to map the participant and database timestamps. For capacities from 1 to
+  1,024 the same statement claims a slot. A `CROSS JOIN LATERAL` depends on
+  the inserted row's tournament ID and selects the first free slot in slot
+  number order with `FOR UPDATE SKIP LOCKED`. A duplicate returns no row and
+  locks no slot. A left join to the claim result distinguishes an insert
+  with no available slot. That failure rolls back the participant, the
+  `AFTER INSERT` trigger's profile access generation change and the
+  idempotency reservation together, so a retry can reuse the key.
+  Larger tournaments allocate sparse slots on demand. Unlimited tournaments
+  skip slot claims. The unique participant key and slot table enforce admission.
 - Global participation-ban mutations use the same PostgreSQL boundary. A ban
   snapshots the target user's active participation impact, locks only affected
   tournament rows in ascending ID order, then locks the user row and recomputes
@@ -143,11 +145,19 @@ The catalog list path reads the rebuildable PostgreSQL
 `tournament_list_read_models` projection. Its rows contain the card fields,
 organizer metadata, participant count and locked-roster flag, so the hot read
 does not join profiles or aggregate participant/assignment rows. PostgreSQL
-remains the source of truth. Committed tournament, participant, workflow,
-profile and media mutations run best-effort post-commit refresh hooks; the
-Alembic backfill and bounded repair service provide recovery if a hook is
-interrupted. The read query applies indexed filters, keyset predicates and
-`LIMIT + 1` to derive `has_more` without an exact total count.
+remains the source of truth. The read query applies indexed filters,
+keyset predicates and `LIMIT + 1` to derive `has_more` without an exact
+total count.
+
+Tournament, participant, workflow, profile and media mutations refresh
+catalog cards in separate best-effort transactions after commit. For a
+single card, SQLAlchemy caches the compiled `INSERT ... SELECT ... ON CONFLICT`
+statement and binds the tournament ID on each execution. PostgreSQL reads
+current source rows and timestamps. An older source `updated_at` cannot
+replace a newer card. A missing tournament contributes no rows and the
+foreign key cascades deletion. Organizer-wide refreshes use the same fields
+and timestamp guard. The Alembic backfill and bounded repair service can
+restore the projection after an interrupted refresh.
 
 Match writers check manager access before taking the tournament row lock,
 refresh the ORM state under that lock and recheck access. An indexed lookup
@@ -172,6 +182,10 @@ summary of the same tournament at the next revision. A legacy match response,
 an unusable summary or a conflict triggers one summary GET. The board keeps a
 newer revision if that read is stale. It never resubmits a score to recover
 a missing graph.
+
+Workspace base queries for `bracket_summary` and `bracket_board` omit the
+Ready Check round, vote counter shards and viewer choice. The `detail` and
+`bracket` views retain those fields. Each view keeps its access checks.
 
 After a match mutation the API refreshes the catalog card. The next
 authorized viewer read builds only the requested bracket summary, full
@@ -264,19 +278,26 @@ roster membership, and profile bytes in one round trip. Access requires a
 matching PostgreSQL generation or a fresh database snapshot. After access
 checks, an empty profile key from a successful pipeline saves one Redis
 `GET` before the single-flight lock. The lock owner still checks the key
-again to catch concurrent fills. A remaining miss executes one reusable
-profile query with the requested user ID bound per call. Profile writes
-remain revision-guarded. An unavailable pipeline falls back to the database
-for access and retains the initial profile cache check.
+again to catch concurrent fills. An unavailable pipeline falls back to the
+database for access and retains the initial profile cache check.
 
-After authorization, even a cache hit requires a PostgreSQL lookup for
-the requested member's frozen fields and yes vote. The API reuses the
-SQLAlchemy statement, binding the tournament ID and the same player ID
-for the snapshot key and vote on every read. The published or locked
-assignment identifies the source Ready Check. Before publication the lookup
-uses the latest round. The API overlays only the [tournament card](product-reference.md#tournament-contract)
-fields on the outgoing response. Shared profile bytes stay live and never
-contain a tournament's snapshot or private assignment inputs.
+After authorization, a cold builder reads the live profile, media and one
+member's frozen gameplay in a single PostgreSQL statement. This also applies
+when the bounded lock wait expires or Redis is unavailable. A positive cache
+hit, including a waiter or lock recheck, runs the same gameplay lookup on
+its own. Both paths bind the tournament ID and the same player ID for the
+snapshot key and yes vote. A published or locked assignment identifies the
+source Ready Check. Before publication the lookup uses the latest round.
+The scalar lookup preserves the live profile if there is no yes vote, round,
+snapshot or entry for that player.
+
+The builder releases its database connection before writing live bytes to
+the user cache. A newer cached revision wins the write. The builder still
+answers from its own database read. A missing live profile returns 404 and
+uses the short negative cache only if the key is absent. Only the outgoing
+[tournament card](product-reference.md#tournament-contract) overlays frozen
+gameplay on current contact and media fields. Shared bytes never contain
+tournament snapshots or private assignment inputs.
 
 Migration `20261223_0058` groups inserted or deleted roster members by
 tournament using PostgreSQL statement transition tables. Each statement

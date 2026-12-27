@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import bindparam, func, select, update
+from sqlalchemy import bindparam, column, func, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,88 @@ from python_packages.platform_infra.models import (
 # a tournament with the API's upper-bound capacity never expands into millions
 # of database rows.
 PARTICIPANT_SLOT_MATERIALIZATION_LIMIT = 1024
+
+
+# PostgreSQL ON CONFLICT inserts opt out of SQLAlchemy's compiler cache.
+# Both typed statements return a complete mapped participant, including
+# database-generated timestamps, without rereading the participant table.
+_INSERT_SQL = """
+    INSERT INTO platform.tournament_participants
+        (id, tournament_id, user_id, entry_type, status, team_name)
+    VALUES (:id, :tournament_id, :user_id, :entry_type, :status, :team_name)
+    ON CONFLICT ON CONSTRAINT uq_tournament_participants_tournament_user
+    DO NOTHING
+    RETURNING id, tournament_id, user_id, entry_type, status, team_name,
+              moderation_note, moderated_at, moderated_by_user_id, created_at, updated_at
+"""
+_PARTICIPANT_BINDS = tuple(
+    bindparam(name, type_=TournamentParticipant.__table__.c[name].type)
+    for name in ("id", "tournament_id", "user_id", "entry_type", "status", "team_name")
+)
+_INSERT_PARTICIPANT = select(TournamentParticipant).from_statement(
+    text(_INSERT_SQL).bindparams(*_PARTICIPANT_BINDS)
+)
+_INSERT_WITH_SLOT = select(TournamentParticipant, column("claimed_slot_id")).from_statement(
+    text(f"""
+        WITH inserted AS ({_INSERT_SQL}), claimed AS (
+            UPDATE platform.tournament_participant_slots AS slot
+            SET participant_id = inserted.id, claimed_at = NULL, updated_at = :slot_updated_at
+            FROM inserted CROSS JOIN LATERAL (
+                SELECT id FROM platform.tournament_participant_slots
+                WHERE tournament_id = inserted.tournament_id AND participant_id IS NULL
+                ORDER BY slot_number ASC LIMIT 1 FOR UPDATE SKIP LOCKED
+            ) AS candidate
+            WHERE slot.id = candidate.id
+            RETURNING slot.id AS claimed_slot_id, slot.participant_id
+        )
+        SELECT inserted.*, claimed.claimed_slot_id
+        FROM inserted LEFT JOIN claimed ON claimed.participant_id = inserted.id
+    """).bindparams(
+        *_PARTICIPANT_BINDS,
+        bindparam("slot_updated_at", type_=TournamentParticipantSlot.updated_at.type),
+    )
+)
+
+
+async def insert_participant_with_capacity(
+    db_session: AsyncSession,
+    *,
+    tournament: Tournament,
+    user_id: str,
+    entry_type: str,
+    team_name: str | None,
+) -> TournamentParticipant:
+    """Insert under the caller's Tournament and User locks. Roll back on failure."""
+    params = {
+        "id": new_uuid(),
+        "tournament_id": tournament.id,
+        "user_id": user_id,
+        "entry_type": entry_type,
+        "status": "registered",
+        "team_name": team_name,
+    }
+    capacity = tournament.max_participants
+    if capacity is not None and 1 <= capacity <= PARTICIPANT_SLOT_MATERIALIZATION_LIMIT:
+        # LATERAL depends on INSERT RETURNING. A duplicate cannot even lock a
+        # candidate. A slot miss returns the new participant with a NULL slot.
+        row = (await db_session.execute(
+            _INSERT_WITH_SLOT, {**params, "slot_updated_at": datetime.now(UTC)}
+        )).one_or_none()
+        if row is not None:
+            participant, slot_id = row
+            if slot_id is None:
+                raise TournamentWorkflowError("Tournament participant limit has been reached.")
+            return participant
+    else:
+        participant = await db_session.scalar(_INSERT_PARTICIPANT, params)
+        if participant is not None:
+            if capacity is not None:
+                await claim_participant_slot(
+                    db_session, tournament_id=tournament.id, max_participants=capacity,
+                    participant_id=participant.id,
+                )
+            return participant
+    raise TournamentWorkflowError("This user is already registered in the tournament.")
 
 
 async def has_free_participant_slot(

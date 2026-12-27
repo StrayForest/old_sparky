@@ -116,6 +116,67 @@ SMOKE = Shape(2, 28, 4, 8)
 FULL = Shape(20, 500, 64, 128)
 
 
+class ProfilePlan:
+    """Match the external lifecycle's opening-pair rotation without extra GETs."""
+
+    def __init__(self):
+        self.openings = {}
+
+    def rotate(self, targets, details):
+        from python_packages.platform_domain.tournaments import bracket_seed_positions
+
+        by_slug = {}
+        for item in targets:
+            by_slug.setdefault(item["tournament"]["slug"], []).append(item)
+        if len(by_slug) != FULL.tournaments or set(by_slug) != set(details):
+            raise RuntimeError("Unexpected profile tournament set")
+        positions = bracket_seed_positions(FULL.teams)
+        for slug, viewers in by_slug.items():
+            teams = details[slug]["bracket"]["teams"]
+            if [team["seed"] for team in teams] != list(range(1, FULL.teams + 1)):
+                raise RuntimeError("Unexpected profile seed order")
+            ordered = [teams[seed - 1]["id"] for seed in positions]
+            pairs = list(zip(ordered[::2], ordered[1::2], strict=True))
+            self.openings[slug] = pairs
+            roster = {team["id"]: [member["user_id"] for member in team["members"]] for team in teams}
+            members = {user for team in roster.values() for user in team}
+            if (
+                len(viewers) != FULL.players or len(roster) != FULL.teams
+                or any(len(team) != 7 for team in roster.values())
+                or len(members) != FULL.teams * 7
+                or not members <= {item["user"]["id"] for item in viewers}
+            ):
+                raise RuntimeError("Unexpected profile roster")
+            assigned = {}
+            for home, away in pairs:
+                for own, opposing in ((roster[home], roster[away]), (roster[away], roster[home])):
+                    for index, user in enumerate(own):
+                        assigned[user] = (own[(index + 1) % 7], opposing[index])
+            for index, item in enumerate(viewers):
+                user = item["user"]["id"]
+                if user in assigned:
+                    teammate, opponent = assigned[user]
+                else:
+                    home, away = pairs[index % len(pairs)]
+                    teammate, opponent = roster[home][index % 7], roster[away][index % 7]
+                if len({user, teammate, opponent}) != 3:
+                    raise RuntimeError("Invalid profile target identity")
+                item.update(teammate_id=teammate, opponent_id=opponent)
+
+        if (
+            len({item["user"]["id"] for item in targets}) != FULL.expected()["users"]
+            or any(len({item[key] for item in targets}) != FULL.expected()["members"]
+                   for key in ("teammate_id", "opponent_id"))
+        ):
+            raise RuntimeError("Incomplete profile population")
+
+    def verify(self, slug, opening):
+        # Detail carries seeds only. Confirm the pairing against the existing
+        # first viewer's authoritative, graph-validated bracket response.
+        if [(match["team_a_id"], match["team_b_id"]) for match in opening] != self.openings[slug]:
+            raise RuntimeError("Profile opponents differ from locked opening pairs")
+
+
 async def counts() -> dict[str, int]:
     # Whole-table checks are intentional. Each job owns a fresh database.
     from sqlalchemy import text
@@ -221,11 +282,12 @@ class ServerSamples:
         self.lock_queries = []
         self.begin(None)
 
-    def begin(self, name: str | None) -> None:
+    def begin(self, name: str | None, *, profile_events=False) -> None:
         with self.lock:
             self.name = name
             self.rows = []
             self.dropped = 0
+            self.profiles = {"miss+build": [], "miss+hit": [], "direct hit": []} if profile_events else {}
 
     def begin_step(self, marker: str) -> int:
         # Retain the whole phase sample but exclude late rows from prior steps.
@@ -271,6 +333,33 @@ class ServerSamples:
                     self.dropped += 1
                     continue
                 self.rows.append((status, *values))
+                if self.profiles and status == 200:
+                    holds = row.get("pool_connection_hold_count")
+                    metrics = row.get("profile_read_model_metrics")
+                    if not isinstance(metrics, str) or type(holds) is not int or not 0 <= holds <= 1e9:
+                        continue
+                    events = metrics.split("|")
+                    if events == ["profile_read_model_hit"]:
+                        group = "direct hit"
+                    elif events == ["profile_read_model_miss", "profile_read_model_hit"]:
+                        group = "miss+hit"
+                    elif events[0] == "profile_read_model_miss" and "profile_read_model_build" in events:
+                        group = "miss+build"
+                    else:
+                        continue
+                    self.profiles[group].append((holds, row["sql_count"]))
+
+    def profile_summary(self) -> str:
+        from tools.platform_production_qa import percentile
+
+        # Called after finish has stopped this phase's log collection.
+        eligible = sum(row[0] == 200 for row in self.rows)
+        parts = []
+        for name, rows in self.profiles.items():
+            p95 = "/".join(f"{percentile(list(column), 95):.2f}" for column in zip(*rows, strict=True))
+            parts.append(f"{name} n={len(rows)} {p95 or 'unavailable'}")
+        unknown = eligible - sum(map(len, self.profiles.values()))
+        return f"Sampled 200s, completed holds/SQL count p95: {', '.join(parts)}, unclassified {unknown}."
 
     def lock_summary(self, expected: int) -> str:
         from python_packages.platform_infra.performance import LOCK_SQL_STAGES
@@ -381,7 +470,7 @@ def phase_row(
     )
 
 
-def resource_summary(samples: list[dict]) -> str:
+def resource_summary(samples: list[dict], *, legacy_cpu=True) -> str:
     # The generic sampler fills missing gauges with zero. Count only successful
     # PostgreSQL snapshots and intervals with a visible API process at both ends.
     pg = [row for sample in samples if (row := sample.get("postgres_waits"))
@@ -394,11 +483,106 @@ def resource_summary(samples: list[dict]) -> str:
     peak_rss = f"{max(rss) / 2**20:.2f} MiB" if rss else "unavailable"
     connections = max((row["backend_connections"] for row in pg), default="unavailable")
     waiters = max((row["lock_waiters"] for row in pg), default="unavailable")
+    prefix = f"API mean CPU {mean_cpu} (intervals={len(cpu)}), peak RSS" if legacy_cpu else "API peak RSS"
     return (
-        f"API mean CPU {mean_cpu} (intervals={len(cpu)}), peak RSS {peak_rss} (samples={len(rss)}). "
+        f"{prefix} {peak_rss} (samples={len(rss)}). "
         f"PostgreSQL samples {len(pg)}/{len(samples)}, peak connections {connections}, "
         f"peak lock waiters {waiters}."
     )
+
+
+class CpuWindows:
+    """Derive intervals from existing sampler reads before zero-fill or clamping."""
+
+    GROUPS = {"deadlock-api": "API", "postgresql": "PostgreSQL", "deadlock-worker": "worker"}
+
+    def __init__(self):
+        self.previous = None
+        self.intervals = []
+
+    def observe(self, now, totals, steals, processes):
+        from tools.platform_production_qa import PROCESS_CLK_TCK, process_label
+
+        # Keep only the previous process identities in memory. A restart can
+        # otherwise look like a spike or like a valid zero after clamping.
+        groups = {name: {} for name in self.GROUPS.values()}
+        for process in processes:
+            name = self.GROUPS.get(process_label(process))
+            if name:
+                key = (process["pid"], process["start_time_ticks"])
+                groups[name][key] = process["utime"] + process["stime"]
+        previous = self.previous
+        self.previous = (now, totals, steals, groups)
+        if previous is None:
+            return
+        start, old_totals, old_steals, old_groups = previous
+        if now <= start:
+            return
+        values = {}
+        for core in sorted(totals.keys() | old_totals.keys()):
+            if not re.fullmatch(r"cpu[0-9]{1,4}", core):
+                continue
+            busy, stolen = core + " busy", core + " steal"
+            values[busy] = values[stolen] = None
+            if core not in totals or core not in old_totals:
+                continue
+            total = totals[core][0] - old_totals[core][0]
+            idle = totals[core][1] - old_totals[core][1]
+            if total <= 0 or not 0 <= idle <= total:
+                continue
+            values[busy] = (total - idle) * 100 / total
+            if core in steals and core in old_steals:
+                delta = steals[core] - old_steals[core]
+                if 0 <= delta <= total:
+                    values[stolen] = delta * 100 / total
+        for name, ticks in groups.items():
+            old = old_groups[name]
+            if ticks and ticks.keys() == old.keys() and all(ticks[key] >= old[key] for key in ticks):
+                values[name] = (sum(ticks.values()) - sum(old.values())) * 100 / PROCESS_CLK_TCK / (now - start)
+        self.intervals.append((start, now, values))
+
+    def summary(self, start, end):
+        rows = [(b - a, values) for a, b, values in self.intervals if start <= a < b <= end]
+        fields = {}
+        for elapsed, values in rows:
+            for name, value in values.items():
+                series = fields.setdefault(name, [])
+                if value is not None:
+                    series.append((elapsed, value))
+        parts = [] if any(name.startswith("cpu") for name in fields) else ["cores unavailable"]
+        for name in self.GROUPS.values():
+            fields.setdefault(name, [])
+        for name, series in fields.items():
+            coverage = sum(dt for dt, _ in series)
+            mean = f"{sum(dt * value for dt, value in series) / coverage:.2f}%" if coverage else "unavailable"
+            parts.append(f"{name} {mean} ({len(series)}/{len(rows)}, {coverage:.2f}s)")
+        return ", ".join(parts)
+
+    @contextmanager
+    def window(self, name, diagnostics):
+        from tools.platform_production_qa import percentile
+
+        loop = asyncio.get_running_loop()
+        lag = []
+
+        def tick(due):
+            nonlocal timer
+            now = time.monotonic()
+            lag.append(max(0, now - due) * 1000)
+            timer = loop.call_later(0.25, tick, now + 0.25)
+
+        start, driver = time.monotonic(), time.process_time()
+        timer = loop.call_later(0.25, tick, start + 0.25)
+        try:
+            yield
+        finally:
+            end, used = time.monotonic(), time.process_time() - driver
+            timer.cancel()
+            delay = f"{percentile(lag, 95):.2f}/{max(lag):.2f}" if lag else "unavailable"
+            diagnostics.append(
+                f"{name} window {end - start:.2f}s. Driver CPU {used:.3f}s, "
+                f"loop lag p95/max ms {delay} (n={len(lag)}). {self.summary(start, end)}."
+            )
 
 
 BRACKET_STEPS = (
@@ -826,6 +1010,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     failures = TransportFailures()
     pending_scores = set()
     step = None
+    cpu = CpuWindows()
 
     class HostedClient(httpx.AsyncClient):
         async def request(self, *args, **kwargs):
@@ -903,7 +1088,8 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 start = len(self.system_sampler.samples)
                 server_start = server.begin_step(step.marker)
                 try:
-                    await step.run(items[offset:offset + count], read)
+                    with cpu.window(marker, self.diagnostics):
+                        await step.run(items[offset:offset + count], read)
                     if (
                         step.completed != count - step.deferred or step.completed != len(step.starts)
                         or step.partial or step.attempts != step.completed + step.errors
@@ -920,7 +1106,8 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 finally:
                     validated += step.completed
                     self.diagnostics.append(
-                        step.summary(name, count) + " " + resource_summary(self.system_sampler.samples[start:])
+                        step.summary(name, count) + " "
+                        + resource_summary(self.system_sampler.samples[start:], legacy_cpu=False)
                         + " " + server.step_sql(server_start)
                     )
                     step = None
@@ -1000,11 +1187,21 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 if name == "assignment_lock":
                     await compare_activations(self.tournament_ids, self.diagnostics)
             failures = TransportFailures()
-            server.begin(name)
+            profiles = shape == FULL and (
+                name in {"teammate_profile_reads", "opponent_profile_reads"}
+                or name.startswith("mixed_bracket_profile_reads_round_")
+            )
+            server.begin(name, profile_events=profiles)
             started = time.monotonic()
 
             async def run_wave():
                 try:
+                    if shape == FULL and (profiles or name in {
+                        "mass_join", "assignment_publish", "assignment_lock",
+                        "post_assignment_detail_read", "completed_state_read_storm",
+                    }):
+                        with cpu.window(name, self.diagnostics):
+                            return await operation()
                     return await operation()
                 except Exception:
                     # gather propagates the first exception while peer POSTs may
@@ -1020,6 +1217,8 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 http = phase["http"] if phase else self.http_metrics.summary(phases={name})
                 duration = phase["phase_duration_seconds"] if phase else time.monotonic() - started
                 emit(phase_row(name, duration, http, phase is not None, server.finish(), failures.summary()))
+                if profiles:
+                    self.diagnostics.append(f"{name} {server.profile_summary()}")
                 if phase is None:
                     diagnostics = self.report.get("http_failure_diagnostics", [])
                     status = safe_status(diagnostics[0].get("status")) if diagnostics else 0
@@ -1035,12 +1234,16 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             return cleanup
 
     started = time.monotonic()
-    return HostedQa(
+    qa = HostedQa(
         origin=ORIGIN, request_origin=ORIGIN, report_path=scratch / "private.json",
         mode="tournament-lifecycle", keep_data=False, http_timeout=60,
         lifecycle_tournament_count=shape.tournaments, lifecycle_users_per_tournament=shape.players,
         lifecycle_teams_count=shape.teams, concurrency=shape.concurrency,
     )
+    if shape == FULL:
+        qa.lifecycle_profile_plan = ProfilePlan()
+        qa.system_sampler.observe_cpu = cpu.observe
+    return qa
 
 
 async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
@@ -1049,6 +1252,11 @@ async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
     qa = build_qa(shape, scratch, server)
     emit(f"\n### {shape.tournaments} tournaments × {shape.players} users, {shape.teams} teams each")
     emit(f"\nSQL-seeded users, HTTP tournament registrations. Concurrency {shape.concurrency}, Ready Vote cap 8.")
+    if shape == FULL:
+        emit("\nEach dedicated profile wave targets all 8,960 roster members in 10,000 logical reads. "
+             "CPU shows time-weighted means (valid/whole intervals, covered seconds). "
+             "Per-core busy includes steal. Process 100% is one CPU core. "
+             "Driver CPU seconds overlap host CPU. Loop lag samples a 250 ms timer.")
     emit("\nAPI diagnostics sample every 16th completion per worker plus triggers. "
          "Sample p95 columns show pool checkout ms / connection hold ms / SQL ms / SQL count.")
     emit("\n| Phase | Seconds | Attempts | Errors | Retries | p95 ms | p99 ms | Success/s | HTTP statuses "
@@ -1063,7 +1271,7 @@ async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
         if qa.diagnostics:
             emit("\nIntervals in ms show mean/p50/p90/p95/p99/max.\n\n" + "\n\n".join(qa.diagnostics))
         emit(f"\nElapsed {time.monotonic() - started:.2f}s through cleanup attempt. "
-             + resource_summary(qa.system_sampler.samples))
+             + resource_summary(qa.system_sampler.samples, legacy_cpu=shape != FULL))
         residuals = await counts()
         emit(f"\nResidual rows {residuals}")
         if any(residuals.values()):

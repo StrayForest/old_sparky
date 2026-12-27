@@ -22,6 +22,10 @@ from apps.platform_api.app.api.schemas import (
     TournamentProfileResponse,
     TournamentScopedProfileResponse,
 )
+from apps.platform_api.app.services.deadlock_ready_profiles import (
+    READY_USER_PROFILE_STATEMENT,
+    ready_user_profile_params,
+)
 from apps.platform_api.app.services.media import (
     compatibility_media_url,
     media_descriptor_response,
@@ -87,6 +91,13 @@ class ProfileReadModel:
 @dataclass(frozen=True, slots=True)
 class ProfileReadModelEnvelope:
     revision: int
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class TournamentProfileCard:
+    """Only for the authorized builder. Even a NULL snapshot is resolved."""
+
     payload: bytes
 
 
@@ -333,13 +344,16 @@ def _profile_read_model_statement():
         .outerjoin(DeadlockProfile, DeadlockProfile.user_id == PlayerProfile.user_id)
         .outerjoin(AvatarAsset, AvatarAsset.id == PlayerProfile.avatar_asset_id)
         .outerjoin(BannerAsset, BannerAsset.id == PlayerProfile.banner_asset_id)
-        .where(PlayerProfile.user_id == bindparam("profile_user_id"))
+        .where(PlayerProfile.user_id == bindparam("profile_user_id", type_=PlayerProfile.user_id.type))
     )
 
 
-# Reuse the media aliases and correlated aggregates across cold reads. Only
-# the bind value belongs to a request.
+# Reuse the media aliases and correlated aggregates across cold reads.
 _PROFILE_READ_MODEL_STATEMENT = _profile_read_model_statement()
+# A scalar subquery preserves the live profile when no frozen card exists.
+_TOURNAMENT_PROFILE_STATEMENT = _PROFILE_READ_MODEL_STATEMENT.add_columns(
+    READY_USER_PROFILE_STATEMENT.scalar_subquery().label("frozen_profile")
+)
 
 
 def tournament_profile_payload(
@@ -354,10 +368,17 @@ def tournament_profile_payload(
     live = TournamentScopedProfileResponse.model_validate_json(payload)
     if live.profile.user_id != user_id:
         raise ValueError("Tournament profile identity mismatch.")
+    return _frozen_card_payload(live.profile, frozen)
+
+
+def _frozen_card_payload(
+    profile: TournamentProfileResponse,
+    frozen: dict[str, Any],
+) -> bytes:
     # Explicit public fields only. In particular the assignment's dream slots
     # and any future internal inputs must not cross this boundary.
     gameplay = DeadlockProfileResponse(
-        user_id=user_id,
+        user_id=profile.user_id,
         rank=frozen["rank"],
         subrank=frozen["subrank"],
         playtime=frozen["playtime"],
@@ -367,7 +388,7 @@ def tournament_profile_payload(
         updated_at=frozen["updated_at"],
     )
     return TournamentScopedProfileResponse(
-        profile=live.profile,
+        profile=profile,
         deadlock_profile=gameplay,
         gameplay_frozen=True,
     ).model_dump_json().encode("utf-8")
@@ -385,7 +406,11 @@ async def _build_profile_with_session(
     ).one_or_none()
     if row is None:
         return None
+    model, _ = _live_profile_from_row(row)
+    return model
 
+
+def _live_profile_from_row(row: Any) -> tuple[ProfileReadModel, TournamentProfileResponse]:
     profile, deadlock_profile, avatar_asset, banner_asset = row[:4]
     avatar_media = _media_descriptor(avatar_asset, row.avatar_variants)
     banner_media = _media_descriptor(banner_asset, row.banner_variants)
@@ -420,7 +445,7 @@ async def _build_profile_with_session(
         avatar_asset,
         banner_asset,
     )
-    return ProfileReadModel(revision=revision, payload=payload)
+    return ProfileReadModel(revision=revision, payload=payload), profile_response
 
 
 async def build_profile_read_model(
@@ -504,10 +529,30 @@ async def _write_negative_profile_read_model(user_id: str) -> bool:
         return False
 
 
-async def _build_and_cache_profile_read_model(user_id: str) -> bytes | None:
+async def _build_and_cache_profile_read_model(
+    user_id: str,
+    tournament_id: str | None,
+) -> bytes | TournamentProfileCard | None:
     started_at = perf_counter()
     record_profile_read_model_event("profile_read_model_db_fallback")
-    model = await build_profile_read_model(user_id)
+    owner_profile = None
+    frozen = None
+    if tournament_id is None:
+        model = await build_profile_read_model(user_id)
+    else:
+        async with session_factory()() as session:
+            result = await session.execute(
+                _TOURNAMENT_PROFILE_STATEMENT,
+                {"profile_user_id": user_id, **ready_user_profile_params(tournament_id, user_id)},
+            )
+            row = result.one_or_none()
+            if row is None:
+                model = None
+            else:
+                model, owner_profile = _live_profile_from_row(row)
+                if owner_profile.user_id != user_id:
+                    raise ValueError("Tournament profile identity mismatch.")
+                frozen = row.frozen_profile
     record_profile_read_model_event(
         "profile_read_model_build",
         build_ms=(perf_counter() - started_at) * 1000,
@@ -522,7 +567,12 @@ async def _build_and_cache_profile_read_model(user_id: str) -> bytes | None:
         revision=model.revision,
         payload=model.payload,
     )
-    return model.payload
+    if owner_profile is None:
+        return model.payload
+    # Only live bytes cross the user-keyed write. Render from this read even
+    # if a newer revision won the CAS while the database session was closing.
+    payload = model.payload if frozen is None else _frozen_card_payload(owner_profile, frozen)
+    return TournamentProfileCard(payload)
 
 
 async def _wait_for_profile_read_model(
@@ -566,8 +616,9 @@ async def get_or_build_profile_read_model(
     user_id: str,
     *,
     pipeline_miss: bool = False,
-) -> bytes | None:
-    """Return the profile payload, collapsing concurrent cache fills to one DB read."""
+    tournament_id: str | None = None,
+) -> bytes | TournamentProfileCard | None:
+    """Only a cold builder may return a scoped card. Cache hits always return live bytes."""
 
     client = redis_client(decode_responses=False, shared=True)
     token = secrets.token_urlsafe(24)
@@ -616,7 +667,7 @@ async def get_or_build_profile_read_model(
             # Preserve availability if the builder exceeds the bounded wait. The
             # normal path finishes before this point, so this is not a stampede
             # mechanism; it is the bounded Redis-failure fallback.
-            return await _build_and_cache_profile_read_model(user_id)
+            return await _build_and_cache_profile_read_model(user_id, tournament_id)
 
         # A post-lock GET closes the race with a post-commit refresh that won
         # the write between the route pipeline and lock acquisition.
@@ -625,7 +676,7 @@ async def get_or_build_profile_read_model(
         if hit:
             _record_profile_read_model_hit(raw)
             return payload
-        return await _build_and_cache_profile_read_model(user_id)
+        return await _build_and_cache_profile_read_model(user_id, tournament_id)
     except _REDIS_UNAVAILABLE as exc:
         record_profile_read_model_event("profile_read_model_redis_error")
         logger.warning(
@@ -633,7 +684,7 @@ async def get_or_build_profile_read_model(
             user_id,
             type(exc).__name__,
         )
-        return await _build_and_cache_profile_read_model(user_id)
+        return await _build_and_cache_profile_read_model(user_id, tournament_id)
     finally:
         if lock_acquired:
             await _release_profile_read_model_lock(client, user_id, token)

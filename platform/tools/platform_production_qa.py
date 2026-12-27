@@ -1321,6 +1321,10 @@ async def sample_postgres_waits() -> dict[str, Any]:
 
 
 class SystemSampler:
+    # Optional in-process observer for disposable hosted diagnostics. Keep
+    # raw CPU counters out of the production sample and report contracts.
+    observe_cpu = None
+
     def __init__(self, *, interval_seconds: float) -> None:
         self.interval_seconds = max(0.25, interval_seconds)
         self.samples: list[dict[str, Any]] = []
@@ -1392,6 +1396,8 @@ class SystemSampler:
         swap_free = meminfo.get("SwapFree", 0)
         load_columns = Path("/proc/loadavg").read_text(encoding="utf-8").split()
         processes = iter_processes(resource_metrics_for_labels=frozenset(PROCESS_LABELS))
+        if self.observe_cpu is not None:
+            self.observe_cpu(now, cpu_totals, cpu_steal_ticks, processes)
         postgres_ticks = process_cpu_total(processes, is_postgres_process)
         process_groups = process_group_snapshot(processes)
         process_lifecycle: dict[str, dict[str, Any]] = {}
@@ -6875,6 +6881,9 @@ class ProductionQa:
     async def lifecycle_initial_reads(self, items, read, bounded_map):
         await bounded_map(items, read)
 
+    # Only the full hosted adapter supplies a roster-wide target plan.
+    lifecycle_profile_plan = None
+
     async def run_tournament_lifecycle(self) -> dict[str, Any]:
         """Exercise the complete multi-tournament Deadlock lifecycle.
 
@@ -7073,6 +7082,8 @@ class ProductionQa:
                     locked_rounds_by_slug[slug] = lifecycle_bracket_rounds(
                         bracket, tournament_id=item["tournament"]["id"], team_count=self.lifecycle_teams_count,
                     )
+                    if self.lifecycle_profile_plan is not None:
+                        self.lifecycle_profile_plan.verify(slug, locked_rounds_by_slug[slug][0])
 
             await self.lifecycle_initial_reads(items, read_one, bounded_map)
             if len(locked_rounds_by_slug) != self.lifecycle_tournament_count:
@@ -7613,6 +7624,8 @@ class ProductionQa:
                         }
                     )
 
+            if self.lifecycle_profile_plan is not None:
+                self.lifecycle_profile_plan.rotate(profile_targets, detail_payloads)
             self.lifecycle_timings["tournament_profile_read"] = {
                 "teammate_phase": "teammate_profile_reads",
                 "opponent_phase": "opponent_profile_reads",
