@@ -121,6 +121,7 @@ class FakeBackupProofApi:
             "run_started_at": _gh_time("18:59:00"),
             "updated_at": _gh_time("19:10:00"),
         }
+        self.attempt: dict[str, Any] = {}
         self.security_job_rows: list[dict[str, Any]] = [
             {
                 "id": 911,
@@ -201,6 +202,11 @@ class FakeBackupProofApi:
         self.calls.append("security_run")
         return dict(self.security)
 
+    def security_attempt(self, run_id: str, run_attempt: str) -> dict[str, Any]:
+        self.calls.append("security_attempt")
+        self.job_queries.append(("attempt", run_id, run_attempt))
+        return dict(self.attempt)
+
     def security_jobs(self, run_id: str, attempt: str) -> list[dict[str, Any]]:
         self.calls.append("security_jobs")
         self.job_queries.append(("security", run_id, attempt))
@@ -258,6 +264,34 @@ class FakeBackupProofApi:
     def current_dev_sha(self) -> str:
         self.calls.append("current_dev_sha")
         return self.dev_sha
+
+
+def _late_finalizer_api() -> FakeBackupProofApi:
+    api = FakeBackupProofApi()
+    api.security.update(
+        workflow_id=908,
+        run_number=18,
+        check_suite_id=907,
+        repository={"id": 906, "full_name": _binding().repository},
+        head_repository={"id": 906, "full_name": _binding().repository},
+        head_commit={"id": SOURCE_SHA},
+        created_at=_gh_time("18:58:50"),
+    )
+    api.attempt = dict(api.security, updated_at=_gh_time("19:10:01"))
+    api.security_job_rows[1].update(
+        name=backup_guard.SECURITY_DISPATCH_FINALIZER_JOB_NAME,
+        workflow_name="Platform security and build",
+        head_branch="dev",
+        started_at=api.attempt["updated_at"],
+        completed_at=api.security["updated_at"],
+        steps=[],
+        labels=["ubuntu-latest"],
+        runner_id=None,
+        runner_name=None,
+        runner_group_id=None,
+        runner_group_name=None,
+    )
+    return api
 
 
 class FakeClock:
@@ -352,6 +386,7 @@ class BackupSuccessGuardTests(unittest.TestCase):
         self.assertEqual(result, _receipt())
         self.assertEqual(api.downloads, [(str(BACKUP_RUN_ID), 903, 1_048_576)])
         self.assertEqual(api.calls.count("download_artifact"), 1)
+        self.assertNotIn("security_attempt", api.calls)
         self.assertEqual(
             api.job_queries,
             [
@@ -384,6 +419,34 @@ class BackupSuccessGuardTests(unittest.TestCase):
         self.assertEqual(api.calls.count("security_jobs"), 2)
         self.assertEqual(clock.sleeps, [backup_guard.POLL_INTERVAL_SECONDS])
         self.assertEqual(api.calls.count("backup_runs"), 1)
+
+        # A late skipped start gets evidence only after the same jobs settle.
+        for pending_index, change in (
+            (0, {}), (1, {}), (0, {"id": 913}), (0, {"started_at": _gh_time("19:10:00")}),
+        ):
+            api = _late_finalizer_api()
+            gate, finalizer = api.security_job_rows
+            pending = [dict(gate), dict(finalizer)]
+            pending[pending_index].update(status="in_progress", conclusion=None)
+            snapshots = iter((pending, [gate, dict(finalizer, **change)]))
+            api.security_jobs = changing_security_jobs
+            clock = FakeClock()
+            with self.subTest(pending_index=pending_index, finalizer_drift=change):
+                if change:
+                    with self.assertRaises(backup_guard.BackupProofError):
+                        backup_guard.wait_for_backup_success(api, _binding(), clock=clock, sleep=clock.sleep)
+                    self.assertNotIn("security_attempt", api.calls)
+                    self.assertNotIn("backup_workflow", api.calls)
+                else:
+                    self.assertEqual(
+                        backup_guard.wait_for_backup_success(api, _binding(), clock=clock, sleep=clock.sleep),
+                        _receipt(),
+                    )
+                    self.assertEqual(
+                        api.calls[:5], ["security_run", "security_jobs"] * 2 + ["security_attempt"]
+                    )
+                    self.assertEqual(api.calls.count("security_attempt"), 1)
+                self.assertEqual(clock.sleeps, [backup_guard.POLL_INTERVAL_SECONDS])
 
         # Validate every row before deciding that a snapshot is merely
         # pending, so a failure later in the same response cannot be hidden.
@@ -511,6 +574,31 @@ class BackupSuccessGuardTests(unittest.TestCase):
         self.assertEqual(api.calls.count("dispatch_backup_create"), 1)
         self.assertEqual(api.calls.count("security_jobs"), 1)
         self.assertEqual(clock.sleeps, [2.0])
+
+        # The independent start proof must not raise the aggregate update
+        # bound used when rechecking the source immediately before dispatch.
+        for drift in ({}, {"check_suite_id": 990}, {"updated_at": _gh_time("19:10:01")}):
+            api = _late_finalizer_api()
+            api.runs.clear()
+            refreshed = dict(api.security, **drift)
+            clock = FakeClock()
+            with self.subTest(before_dispatch_drift=drift), mock.patch.object(
+                api, "security_run", side_effect=[api.security, refreshed]
+            ):
+                if drift:
+                    with self.assertRaises(backup_guard.BackupProofError):
+                        backup_guard.ensure_backup_create(api, _binding(), clock=clock, sleep=clock.sleep)
+                    self.assertEqual(api.create_dispatches, [])
+                else:
+                    backup_guard.ensure_backup_create(api, _binding(), clock=clock, sleep=clock.sleep)
+                    self.assertEqual(api.create_dispatches, [_binding()])
+                self.assertEqual(
+                    api.job_queries,
+                    [
+                        ("security", str(SECURITY_RUN_ID), str(SECURITY_ATTEMPT)),
+                        ("attempt", str(SECURITY_RUN_ID), str(SECURITY_ATTEMPT)),
+                    ],
+                )
 
     def test_auto_create_reuses_exact_active_or_successful_producer(self) -> None:
         active = FakeBackupProofApi()
@@ -825,6 +913,60 @@ class BackupSuccessGuardTests(unittest.TestCase):
                 backup_guard.wait_for_backup_success(api, _binding())
             self.assertNotIn("download_artifact", api.calls)
 
+        # Neither the exact endpoint nor matching malformed payloads can
+        # substitute for authenticated identity on both sides.
+        for mutation in (
+            *mutations,
+            {"workflow_id": 1}, {"run_number": 2}, {"check_suite_id": 3},
+            {"repository": {"id": 906, "full_name": "other/repo"}},
+            {"head_repository": {"id": 99, "full_name": _binding().repository}},
+            {"head_commit": {"id": "b" * 40}},
+            {"created_at": _gh_time("18:58:51")},
+            {"run_started_at": _gh_time("18:59:01")},
+            {"updated_at": _gh_time("19:10:00")},
+            {"updated_at": _gh_time("19:10:02")},
+            {"updated_at": _gh_time("19:10:01.0000001")},
+            {"updated_at": _gh_time("19:10:01,0000001")},
+        ):
+            api = _late_finalizer_api()
+            api.attempt.update(mutation)
+            with self.subTest(attempt=mutation), self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.ensure_backup_create(api, _binding())
+            self.assertNotIn("backup_workflow", api.calls)
+            self.assertEqual(api.create_dispatches, [])
+
+        for mutation in (
+            {"workflow_id": True}, {"run_number": 0}, {"check_suite_id": -1},
+            {"repository": {"id": 906, "full_name": "other/repo"}},
+            {"head_repository": {"id": 907, "full_name": _binding().repository}},
+            {"head_commit": {"id": "b" * 40}}, {"created_at": _gh_time("18:59:01")},
+        ):
+            api = _late_finalizer_api()
+            api.security.update(mutation)
+            api.attempt.update(mutation)
+            with self.subTest(both=mutation), self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.wait_for_backup_success(api, _binding())
+            self.assertNotIn("backup_workflow", api.calls)
+
+        for field in (
+            "workflow_id", "run_number", "check_suite_id", "repository",
+            "head_repository", "head_commit", "created_at",
+        ):
+            api = _late_finalizer_api()
+            api.security.pop(field)
+            api.attempt.pop(field)
+            with self.subTest(missing=field), self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.wait_for_backup_success(api, _binding())
+            self.assertNotIn("download_artifact", api.calls)
+
+        api = _late_finalizer_api()
+        with mock.patch.object(
+            api, "security_attempt", side_effect=backup_guard.BackupProofError("attempt unavailable")
+        ) as unavailable, self.assertRaisesRegex(backup_guard.BackupProofError, "attempt unavailable"):
+            backup_guard.ensure_backup_create(api, _binding())
+        unavailable.assert_called_once()
+        self.assertNotIn("backup_workflow", api.calls)
+
         job_mutations = (
             {"id": None},
             {"run_id": SECURITY_RUN_ID + 1},
@@ -947,6 +1089,67 @@ class BackupSuccessGuardTests(unittest.TestCase):
         )
 
         self.assertEqual(backup_guard.wait_for_backup_success(api, _binding()), _receipt())
+
+        self.assertNotIn("security_attempt", api.calls)
+
+        # A late start needs the unique unexecuted push finalizer. A second
+        # invalid row must still fail before asking for attempt evidence.
+        for name in ([], {}, None, False, 1):
+            for status, conclusion in (("completed", "skipped"), ("queued", None)):
+                api = _late_finalizer_api()
+                api.runs.clear()
+                api.security_job_rows.append(dict(
+                    api.security_job_rows[0], id=913, name=name, status=status, conclusion=conclusion,
+                ))
+                clock = FakeClock()
+                with self.subTest(name=name, status=status), self.assertRaisesRegex(
+                    backup_guard.BackupProofError, "job name is malformed"
+                ):
+                    backup_guard.ensure_backup_create(api, _binding(), clock=clock, sleep=clock.sleep)
+                self.assertEqual(clock.sleeps, [])
+                self.assertEqual(api.calls, ["security_run", "security_jobs"])
+                self.assertEqual(api.create_dispatches, [])
+
+        for field in (
+            "head_branch", "head_sha", "run_attempt", "workflow_name", "labels", "steps",
+            "runner_id", "runner_name", "runner_group_id", "runner_group_name",
+        ):
+            api = _late_finalizer_api()
+            api.security_job_rows[1].pop(field)
+            with self.subTest(missing_job_field=field), self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.wait_for_backup_success(api, _binding())
+            self.assertNotIn("security_attempt", api.calls)
+
+        for change in (
+            {"name": backup_guard.SECURITY_BASELINE_RUNTIME_JOB_NAME},
+            {"name": "Conditional release runtime fixture"},
+            {"workflow_name": "Other"}, {"head_branch": "other"},
+            {"conclusion": "success"}, {"steps": None}, {"steps": [{"name": "ran"}]},
+            {"labels": ["ubuntu-latest", "extra"]}, {"runner_id": 0},
+            {"runner_group_id": 1}, {"runner_name": ""}, {"runner_group_name": "default"},
+            {"completed_at": _gh_time("19:09:59")}, {"completed_at": _gh_time("19:10:01")},
+            {"started_at": _gh_time("19:10:01.0000001")},
+            {"completed_at": _gh_time("19:10:00.0000001")},
+        ):
+            api = _late_finalizer_api()
+            api.security_job_rows[1].update(change)
+            with self.subTest(late_job=change), self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.wait_for_backup_success(api, _binding())
+            self.assertNotIn("security_attempt", api.calls)
+
+        for other in (
+            {}, {"started_at": _gh_time("19:10:00")},
+            {"name": backup_guard.SECURITY_BASELINE_RUNTIME_JOB_NAME},
+            {
+                "name": "Executed", "started_at": _gh_time("19:09:00"),
+                "completed_at": _gh_time("19:10:01"), "conclusion": "success",
+            },
+        ):
+            api = _late_finalizer_api()
+            api.security_job_rows.append(dict(api.security_job_rows[1], id=913, **other))
+            with self.subTest(extra_job=other), self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.wait_for_backup_success(api, _binding())
+            self.assertNotIn("security_attempt", api.calls)
 
         # The exact push route can also skip the conditional release-runtime
         # jobs without starting a runner. GitHub emits these rows with an
@@ -1477,6 +1680,12 @@ class BackupSuccessGuardTests(unittest.TestCase):
         self.assertNotIn("download_artifact", api.calls)
 
     def test_job_and_artifact_must_be_unique_exact_and_successful(self) -> None:
+        api = FakeBackupProofApi()
+        api.jobs.append(dict(api.jobs[0], id=903, name=None))
+        with self.assertRaisesRegex(backup_guard.BackupProofError, "job name is malformed"):
+            backup_guard.wait_for_backup_success(api, _binding())
+        self.assertNotIn("download_artifact", api.calls)
+
         job_failures = (
             {"name": "Different job"},
             {"run_attempt": BACKUP_ATTEMPT + 1},
@@ -1530,6 +1739,13 @@ class BackupSuccessGuardTests(unittest.TestCase):
 
         with mock.patch.object(api, "_json", side_effect=paged_json):
             self.assertEqual(api.security_jobs(str(SECURITY_RUN_ID), str(SECURITY_ATTEMPT)), jobs)
+        with mock.patch.object(api, "_json", return_value={}) as request_json:
+            api.security_attempt(str(SECURITY_RUN_ID), str(SECURITY_ATTEMPT))
+            request_json.assert_called_once_with(f"/actions/runs/{SECURITY_RUN_ID}/attempts/{SECURITY_ATTEMPT}")
+            for run_id, attempt in (("bad/id", "1"), ("1", "0"), ("1", "1/jobs")):
+                with self.assertRaises(backup_guard.BackupProofError):
+                    api.security_attempt(run_id, attempt)
+            self.assertEqual(request_json.call_count, 1)
         self.assertEqual(
             seen_paths,
             [
@@ -2059,7 +2275,21 @@ class BackupSuccessGuardTests(unittest.TestCase):
 
     def test_proof_deadline_expiring_inside_api_call_cannot_return_success(self) -> None:
         clock = FakeClock()
-        api = FakeBackupProofApi()
+        api = _late_finalizer_api()
+
+        def late_attempt(run_id: str, run_attempt: str) -> dict[str, Any]:
+            clock.now = 1.0
+            return api.attempt
+
+        with mock.patch.object(api, "security_attempt", side_effect=late_attempt) as attempt:
+            with self.assertRaises(backup_guard.BackupProofError):
+                backup_guard.wait_for_backup_success(
+                    api, _binding(), deadline_seconds=1, clock=clock, sleep=clock.sleep
+                )
+            attempt.assert_called_once()
+            self.assertNotIn("backup_workflow", api.calls)
+
+        clock = FakeClock()
 
         class SlowBackupJobsApi(FakeBackupProofApi):
             def backup_jobs(self, run_id: str, attempt: str) -> list[dict[str, Any]]:

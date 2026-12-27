@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-27
 
 ## Ephemeral synthetic restore diagnostic
 
@@ -240,17 +240,17 @@ child ID to exact workflow/ref/SHA. It waits 90 seconds for exact-SHA list visib
 
 If the backup producer is missing/ambiguous, AUTO times out or `dev` moved, follow [deployment recovery](deployment-runbook.md#preconditions); never manually deploy or create another producer for that attempt. On dispatch-visibility timeout, use AUTO summary's numeric child run ID to verify that exact run's SHA; if no ID was returned, paginate the exact-SHA production run list. Do not resend until read-only evidence proves that no child was accepted.
 
-Run through GitHub Actions, not a production shell. Security completion polling
-is bounded to 30 minutes and attempt-job stabilization to 15 minutes within the
-120-minute job deadline; SSH is capped at 60 minutes. Guards re-fetch exact
-runs/attempts and stable job sets; malformed pages or identity drift fail
-closed. Job timestamps remain run-bounded and ordered.
+Run through GitHub Actions only. Within the backup job's 120-minute deadline, Security completion polling has 30 minutes, attempt-job stabilization 15 minutes and SSH 60 minutes. Malformed pages, changed job sets or identity drift stop the operation.
+
+The [AUTO backup guard](../tools/platform_backup_success_guard.py) keeps every completion and every ordinary start within the current Security run. Executed jobs must finish after or at their start. Only [known skipped jobs without execution](test-suite-governance.md) may report inverted times.
+Only one `Dispatch exact baseline proof finalizer` may report a later start. Its completed, skipped row must match the exact `Platform security and build` push on `dev`, run, attempt and SHA, with `steps=[]`, `labels=["ubuntu-latest"]` and explicit null `runner_id`, `runner_name`, `runner_group_id` and `runner_group_name`. Its completion must equal the aggregate run's `updated_at`.
+After jobs settle, only this case needs one authenticated `GET /repos/StrayForest/old_sparky/actions/runs/{run_id}/attempts/{attempt}` within the existing deadline. Its `updated_at` must equal that start. Both successful records must match on run, attempt, workflow ID and path, run number, check suite, repository and head repository names and IDs, push event, branch, SHA, head commit, creation and run start times. Stop on missing evidence or drift, including a changed aggregate update before create dispatch. Never add clock tolerance or extend the aggregate bound.
 
 Before SSH inputs or helper staging, the backup workflow authenticates the exact `StrayForest/old_sparky` Security run/attempt through GitHub API: successful `push` of `.github/workflows/platform-security.yml` on `dev`, `head_sha` equal to dispatch SHA and current `dev`, with settled attempt jobs and successful `Verification contract`. It selects one unexpired `platform-backup-verifier-<run-id>-<attempt>` artifact and checks API ID, size and SHA-256 digest. The downloaded outer ZIP must match digest/size before opening and contain exactly one safe regular member, `platform-backup-verifier.zip`.
 
 For `operation=create`, a second exact-source guard fully paginates producer discovery and refuses SSH input on another producer, rerun, failure/cancellation or identity mismatch for this Security ID/attempt/SHA. API errors/rate limits fail closed without redispatch; other operations keep their paths.
 
-The inner helper ZIP is separate from the Actions outer ZIP. Its closed inventory is eight fixed helper files plus `manifest.json`, which declares repository/source SHA, paths, modes, sizes and hashes. The consumer checks members against the manifest and independently compares all eight bytes and modes with the clean exact-source checkout; recalculating the manifest cannot authorize substituted helpers. Nothing is extracted or executed before validation. The outer API digest authenticates only the container. On push, only exact finalizer/auth baseline jobs may be skipped, with their closed shapes and run-bounded timestamps still required.
+The inner helper ZIP is separate from the Actions outer ZIP. Its closed inventory is eight fixed helper files plus `manifest.json`, which declares repository/source SHA, paths, modes, sizes and hashes. The consumer checks members against the manifest and independently compares all eight bytes and modes with the clean exact-source checkout. Recalculating the manifest cannot authorize substituted helpers. Nothing is extracted or executed before validation. The outer API digest authenticates only the container.
 
 After staging, an `always()` finalizer removes any leftover run-specific helper
 bundle before deleting the SSH material. Transfer, the remote backup operation,

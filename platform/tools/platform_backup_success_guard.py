@@ -114,6 +114,8 @@ class BackupProofApi(Protocol):
 
     def security_run(self, run_id: str) -> dict[str, Any]: ...
 
+    def security_attempt(self, run_id: str, run_attempt: str) -> dict[str, Any]: ...
+
     def security_jobs(self, run_id: str, run_attempt: str) -> list[dict[str, Any]]: ...
 
     def backup_workflow(self, path: str) -> dict[str, Any]: ...
@@ -145,6 +147,10 @@ def _fail_if(condition: bool, reason: str) -> None:
 def _parse_time(value: Any, field: str) -> datetime:
     if not isinstance(value, str) or not value or len(value) > 64:
         raise BackupProofError(f"{field} is malformed")
+    # fromisoformat silently truncates fractions beyond microseconds, which
+    # could turn unequal proof timestamps into an apparent exact match.
+    if re.search(r"[.,][0-9]{7}", value):
+        raise BackupProofError(f"{field} exceeds microsecond precision")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
@@ -326,6 +332,79 @@ def _validate_security_run(run: Any, expected: BackupBinding) -> tuple[datetime,
     return started, updated
 
 
+@dataclass(frozen=True)
+class _AttemptIdentity:
+    workflow_id: int
+    run_number: int
+    check_suite_id: int
+    repository_id: int
+    created_at: str
+    run_started_at: str
+
+
+def _attempt_identity(run: dict[str, Any], expected: BackupBinding) -> _AttemptIdentity | None:
+    """Additional binding required only when two validated run records are used."""
+    repository = run.get("repository")
+    head_repository = run.get("head_repository")
+    commit = run.get("head_commit")
+    if (
+        not isinstance(repository, dict)
+        or not isinstance(head_repository, dict)
+        or not isinstance(commit, dict)
+        or repository.get("full_name") != expected.repository
+        or head_repository.get("full_name") != expected.repository
+        or repository.get("id") != head_repository.get("id")
+        or commit.get("id") != expected.source_sha
+        or not isinstance(run.get("created_at"), str)
+    ):
+        return None
+    ids = (
+        run.get("workflow_id"), run.get("run_number"), run.get("check_suite_id"),
+        repository.get("id"), head_repository.get("id"),
+    )
+    if any(type(value) is not int or value <= 0 for value in ids):
+        return None
+    return _AttemptIdentity(
+        run["workflow_id"], run["run_number"], run["check_suite_id"],
+        repository["id"], run["created_at"], run["run_started_at"],
+    )
+
+
+@dataclass
+class _SecurityJobSet:
+    """Keep the one deferred start bound to the same job across settle polls."""
+
+    ids: frozenset[int] | None = None
+    pending_finalizer_id: int | None = None
+    late_finalizer: tuple[int, datetime, datetime] | None = None
+
+    def observe(
+        self,
+        ids: set[int],
+        pending_finalizer_id: int | None,
+        late_finalizer: tuple[int, datetime, datetime] | None,
+    ) -> None:
+        if self.ids is not None:
+            if self.ids != ids:
+                raise BackupProofError("exact security attempt job set changed during polling")
+            newly_skipped = (
+                self.late_finalizer is None
+                and late_finalizer is not None
+                and self.pending_finalizer_id == late_finalizer[0]
+            )
+            if self.late_finalizer != late_finalizer and not newly_skipped:
+                raise BackupProofError("exact security finalizer changed during polling")
+        self.ids = frozenset(ids)
+        self.pending_finalizer_id = pending_finalizer_id
+        self.late_finalizer = late_finalizer
+
+
+def _job_name(row: dict[str, Any]) -> str | None:
+    if "name" in row and not isinstance(row["name"], str):
+        raise BackupProofError("attempt job name is malformed")
+    return row.get("name")
+
+
 def _validate_attempt_jobs(
     rows: Any,
     *,
@@ -336,6 +415,7 @@ def _validate_attempt_jobs(
     run_started: datetime,
     run_updated: datetime,
     allow_nonterminal: bool = False,
+    poll_state: _SecurityJobSet | None = None,
 ) -> datetime | None:
     """Validate all jobs returned by an exact run-attempt endpoint."""
 
@@ -344,6 +424,9 @@ def _validate_attempt_jobs(
     ids: set[int] = set()
     latest_completion: datetime | None = None
     has_nonterminal = False
+    finalizer_count = 0
+    pending_finalizer_id = None
+    late_finalizer = None
     for row in rows:
         if not isinstance(row, dict):
             raise BackupProofError("attempt job row is malformed")
@@ -365,28 +448,34 @@ def _validate_attempt_jobs(
             raise BackupProofError("attempt job belongs to a different source SHA")
         status = row.get("status")
         conclusion = row.get("conclusion")
+        name = _job_name(row)
+        is_finalizer = name == SECURITY_DISPATCH_FINALIZER_JOB_NAME
+        if is_finalizer:
+            finalizer_count += 1
         if not isinstance(status, str):
             raise BackupProofError("attempt job did not reach an allowed terminal result")
         if status in ATTEMPT_JOB_PENDING_STATUSES:
             if not allow_nonterminal or "conclusion" not in row or conclusion is not None:
                 raise BackupProofError("attempt job did not reach an allowed terminal result")
+            if is_finalizer:
+                pending_finalizer_id = job_id
             has_nonterminal = True
             continue
         if status != "completed" or not isinstance(conclusion, str) or conclusion not in {"success", "skipped"}:
             raise BackupProofError("attempt job did not reach an allowed terminal result")
         started = _parse_time(row.get("started_at"), "attempt job start")
         completed = _parse_time(row.get("completed_at"), "attempt job completion")
-        # On a validated push, these two conditionally dispatched baseline
-        # jobs are skipped by their workflow-dispatch/baseline-runtime guards.
-        # GitHub reports no executed steps as null or []; the authentication
-        # job also has all four runner fields explicitly null in the captured
-        # API shape. Only those exact source/job/result shapes may have
-        # inverted times. Timestamps remain run-bounded and in the all-job max.
+        # Only known unexecuted push jobs may have inverted times. All
+        # completions remain aggregate-bounded and in the all-job maximum.
+        no_runner = all(
+            field in row and row[field] is None
+            for field in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
+        )
         unexecuted_baseline_dispatch_finalizer = (
             source_event == "push"
             and status == "completed"
             and conclusion == "skipped"
-            and row.get("name") == SECURITY_DISPATCH_FINALIZER_JOB_NAME
+            and is_finalizer
             and "steps" in row
             and (row["steps"] is None or row["steps"] == [])
         )
@@ -394,32 +483,38 @@ def _validate_attempt_jobs(
             source_event == "push"
             and status == "completed"
             and conclusion == "skipped"
-            and row.get("name") == SECURITY_BASELINE_RUNTIME_JOB_NAME
+            and name == SECURITY_BASELINE_RUNTIME_JOB_NAME
             and "steps" in row
             and (row["steps"] is None or row["steps"] == [])
-            and all(
-                field in row and row[field] is None
-                for field in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
-            )
+            and no_runner
         )
         unexecuted_conditional_runtime_job = (
             source_event == "push"
             and status == "completed"
             and conclusion == "skipped"
-            and row.get("name") in SECURITY_CONDITIONAL_RUNTIME_JOB_NAMES
+            and name in SECURITY_CONDITIONAL_RUNTIME_JOB_NAMES
             and "steps" in row
             and row["steps"] == []
             and row.get("labels") == ["ubuntu-latest"]
-            and all(
-                field in row and row[field] is None
-                for field in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
-            )
+            and no_runner
         )
-        if (
-            not run_started <= started <= run_updated
-            or not run_started <= completed <= run_updated
-        ):
+        if started < run_started or not run_started <= completed <= run_updated:
             raise BackupProofError("attempt job timestamps are inconsistent with its exact run")
+        if started > run_updated:
+            if not (
+                poll_state is not None
+                and unexecuted_baseline_dispatch_finalizer
+                and completed == run_updated
+                and "run_attempt" in row
+                and "head_sha" in row
+                and row.get("head_branch") == "dev"
+                and row.get("workflow_name") == "Platform security and build"
+                and row["steps"] == []
+                and row.get("labels") == ["ubuntu-latest"]
+                and no_runner
+            ):
+                raise BackupProofError("attempt job timestamps are inconsistent with its exact run")
+            late_finalizer = (job_id, started, completed)
         if started > completed and not (
             unexecuted_baseline_dispatch_finalizer
             or unexecuted_baseline_runtime_guard
@@ -428,6 +523,10 @@ def _validate_attempt_jobs(
             raise BackupProofError("attempt job timestamps are inconsistent with its exact run")
         if latest_completion is None or completed > latest_completion:
             latest_completion = completed
+    if late_finalizer is not None and finalizer_count != 1:
+        raise BackupProofError("exact security finalizer is ambiguous")
+    if poll_state is not None:
+        poll_state.observe(ids, pending_finalizer_id if finalizer_count == 1 else None, late_finalizer)
     if has_nonterminal:
         return None
     if latest_completion is None:
@@ -467,6 +566,28 @@ def _validate_candidate_identity(
     return run_id, attempt, created, started
 
 
+def _prove_finalizer_start(
+    api: BackupProofApi,
+    expected: BackupBinding,
+    identity: _AttemptIdentity,
+    started: datetime,
+    *,
+    deadline: float,
+    clock,
+) -> None:
+    # This GET proves only the skipped job's start. Its updated_at is never
+    # substituted for the aggregate run's bound or dispatch chronology.
+    read_attempt = getattr(api, "security_attempt", None)
+    if not callable(read_attempt):
+        raise BackupProofError("exact security attempt record is unavailable")
+    _check_deadline(deadline, clock)
+    attempt = read_attempt(expected.source_security_run_id, expected.source_security_run_attempt)
+    _check_deadline(deadline, clock)
+    _, updated = _validate_security_run(attempt, expected)
+    if _attempt_identity(attempt, expected) != identity or updated != started:
+        raise BackupProofError("exact security attempt does not prove the skipped finalizer start")
+
+
 def _wait_for_security_attempt(
     api: BackupProofApi,
     expected: BackupBinding,
@@ -474,12 +595,15 @@ def _wait_for_security_attempt(
     deadline: float,
     clock,
     sleep,
-) -> tuple[datetime, datetime]:
+) -> tuple[datetime, datetime, _AttemptIdentity | None]:
     """Require the exact completed Security attempt and a stable terminal job set."""
 
     _check_deadline(deadline, clock)
     security_run = api.security_run(expected.source_security_run_id)
+    _check_deadline(deadline, clock)
     security_started, security_updated = _validate_security_run(security_run, expected)
+    identity = _attempt_identity(security_run, expected)
+    job_set = _SecurityJobSet()
     security_jobs = api.security_jobs(
         expected.source_security_run_id, expected.source_security_run_attempt
     )
@@ -493,8 +617,10 @@ def _wait_for_security_attempt(
         run_started=security_started,
         run_updated=security_updated,
         allow_nonterminal=True,
+        poll_state=job_set,
     )
-    security_job_ids = frozenset(row["id"] for row in security_jobs)
+    if job_set.late_finalizer is not None and identity is None:
+        raise BackupProofError("exact security attempt identity is incomplete")
     attempt_jobs_deadline = min(
         deadline, clock() + ATTEMPT_JOB_SETTLE_DEADLINE_SECONDS
     )
@@ -522,10 +648,17 @@ def _wait_for_security_attempt(
         if (
             refreshed_started != security_started
             or refreshed_updated < security_updated
+            or (job_set.late_finalizer is not None and refreshed_updated != security_updated)
         ):
             raise BackupProofError(
                 "exact security run identity changed during attempt-job polling"
             )
+        if _attempt_identity(refreshed_run, expected) != identity:
+            # A later terminal snapshot cannot recover a missing or changed
+            # identity from an earlier poll for the two-record proof.
+            identity = None
+            if job_set.late_finalizer is not None:
+                raise BackupProofError("exact security attempt identity changed during polling")
         security_updated = refreshed_updated
         security_jobs = api.security_jobs(
             expected.source_security_run_id, expected.source_security_run_attempt
@@ -543,12 +676,8 @@ def _wait_for_security_attempt(
             run_started=security_started,
             run_updated=security_updated,
             allow_nonterminal=True,
+            poll_state=job_set,
         )
-        refreshed_job_ids = frozenset(row["id"] for row in security_jobs)
-        if refreshed_job_ids != security_job_ids:
-            raise BackupProofError(
-                "exact security attempt job set changed during polling"
-            )
         pending_polls += 1
         if last_job_completed_at is None and (
             pending_polls == 1 or pending_polls % 20 == 0
@@ -556,10 +685,18 @@ def _wait_for_security_attempt(
             print(
                 "Exact Security attempt jobs remain nonterminal; waiting within the bounded settle window."
             )
+    if job_set.late_finalizer is not None:
+        if identity is None or _parse_time(identity.created_at, "security run creation") > security_started:
+            raise BackupProofError("exact security attempt identity is incomplete or inconsistent")
+        _prove_finalizer_start(
+            api, expected, identity, job_set.late_finalizer[1],
+            deadline=attempt_jobs_deadline if pending_polls else deadline,
+            clock=clock,
+        )
     if hasattr(api, "set_deadline"):
         api.set_deadline(deadline, clock)
     _check_deadline(deadline, clock)
-    return security_started, security_updated
+    return security_started, security_updated, identity if job_set.late_finalizer is not None else None
 
 
 def _validate_artifact_metadata(
@@ -614,7 +751,7 @@ def wait_for_backup_success(
     deadline = clock() + float(deadline_seconds)
     if hasattr(api, "set_deadline"):
         api.set_deadline(deadline, clock)
-    security_started, _security_updated = _wait_for_security_attempt(
+    security_started, _, _ = _wait_for_security_attempt(
         api,
         expected,
         deadline=deadline,
@@ -688,7 +825,7 @@ def wait_for_backup_success(
         matching_jobs = [
             job
             for job in jobs
-            if isinstance(job, dict) and job.get("name") == BACKUP_JOB_NAME
+            if isinstance(job, dict) and _job_name(job) == BACKUP_JOB_NAME
         ]
         if len(matching_jobs) != 1:
             raise BackupProofError("exact production backup job is missing or ambiguous")
@@ -863,7 +1000,7 @@ def ensure_backup_create(
     deadline = clock() + float(deadline_seconds)
     if hasattr(api, "set_deadline"):
         api.set_deadline(deadline, clock)
-    security_started, security_updated = _wait_for_security_attempt(
+    security_started, security_updated, attempt_identity = _wait_for_security_attempt(
         api,
         expected,
         deadline=deadline,
@@ -889,6 +1026,13 @@ def ensure_backup_create(
     if (
         security_started_again != security_started
         or security_updated_again < security_updated
+        or (
+            attempt_identity is not None
+            and (
+                _attempt_identity(security_run_again, expected) != attempt_identity
+                or security_updated_again != security_updated
+            )
+        )
     ):
         raise BackupProofError("exact Security identity changed before create dispatch")
     if api.current_dev_sha() != expected.source_sha:
@@ -1084,6 +1228,16 @@ class GitHubBackupProofApi:
         if _ID_RE.fullmatch(run_id) is None:
             raise BackupProofError("security run ID is invalid")
         return self._json(f"/actions/runs/{run_id}")
+
+    def security_attempt(self, run_id: str, run_attempt: str) -> dict[str, Any]:
+        if (
+            not isinstance(run_id, str)
+            or _ID_RE.fullmatch(run_id) is None
+            or not isinstance(run_attempt, str)
+            or _ATTEMPT_RE.fullmatch(run_attempt) is None
+        ):
+            raise BackupProofError("security attempt query identity is invalid")
+        return self._json(f"/actions/runs/{run_id}/attempts/{run_attempt}")
 
     def security_jobs(self, run_id: str, run_attempt: str) -> list[dict[str, Any]]:
         return self._attempt_jobs(run_id, run_attempt)
