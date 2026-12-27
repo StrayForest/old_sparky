@@ -13,8 +13,9 @@ cannot supply origin evidence. Keep client SLOs, HTTPS site totals and
 interface traffic separate. The analyzer has no acceptance authority.
 
 1. Confirm the active app, previous release and host-tools generations from
-   deployment receipts and pinned sources. After automatic deployment
-   and before each dispatch, run the installed FULL readiness collector and
+   deployment receipts and pinned sources. After automatic deployment, choose
+   a [quiet interval](operations-runbook.md#live-production-external-load)
+   before each dispatch and run the installed FULL readiness collector and
    receipt checks in the [performance procedure](../performance/README.md).
    Supply `--expected-toolset-version production-host-tools-v5` for the
    current v5 pin.
@@ -50,6 +51,8 @@ input, uncertain coverage, timer drift or an exceeded bound. Keep only
 numeric counts, polling cadence and monitor cost (bytes read, CPU time
 and elapsed time). Never print or export raw records. These alerts cannot
 replace the required observer or the comparison in step 5.
+Report each alert segment separately after rotation. Leave the gap unmeasured
+and never use alerts to fill a missing traffic window.
 
 3. In a separate interactive operator terminal dispatch exactly one approved
    profile from the table below. Supply the control account
@@ -133,6 +136,24 @@ and cleanup evidence](performance-external-load-safety.md#tournament-lifecycle-h
 Run the comparison once per selected wave using the same setup and
 cleanup bounds. Do not combine the waves into one interval. The transport
 pair and lifecycle are on-demand diagnostics with no matrix or SLO credit.
+
+For these profiles, the [runner](../tools/platform_external_load.py) uses
+`urllib-http1-close` for ordinary votes, the rate ramps and the human read mix.
+All four transport legs use [`HTTP11KeepAliveClient`](../tools/platform_http_transport.py)
+with separate cohorts of 2,100 voters at 70/s for 30 seconds each. In ABBA
+order, A and D use fresh connections. B and C allow reuse within a thread
+and leg. Compare `connection_reused`, `connection_new` and timings per leg. These results
+cannot establish [Nginx loopback reuse](production-architecture.md#loopback-http).
+The [lifecycle client](../tools/platform_external_tournament_lifecycle.py)
+allows reuse only for GETs on the same thread after less than one second
+idle. Each write opens a fresh connection.
+
+The [API phase filter](../python_packages/platform_infra/performance.py)
+rejects hyphens in the ramp and transport request labels. Underscores in
+[sanitized client windows](../tools/platform_evidence_sanitizer.py) do not
+restore those API tags. Use the verified UTC windows for site-wide counts.
+Do not assign untagged API timings to individual legs or subtract percentiles
+from different populations to estimate network latency.
 
 5. On the VPS run `compare` only after both background margins are complete.
    Wait at least six seconds beyond the final window for the Nginx flush.

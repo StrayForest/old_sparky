@@ -463,12 +463,13 @@ maximum, average and last connection counts per label. The external observer's
 `pg_stat_statements` snapshot includes all normalized application queries except
 its own diagnostic reads.
 
-Nginx routes API and Next.js traffic through named loopback upstreams with
-explicit keepalive and HTTP/1.1 connection reuse. The HTML proxy inherits the
-cleared `Connection` header and does not advertise a WebSocket upgrade because
-the platform has no WebSocket route. This is a transport-efficiency candidate
-only; it does not change API concurrency, request authorization or database
-ownership.
+### Loopback HTTP
+
+The [Nginx vhost](../deploy/nginx/deadlock-platform.conf) sets [`keepalive 32`](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#keepalive) for each loopback upstream, `platform_api` and `platform_web`.
+This limits idle connections per worker. It does not establish reuse.
+Both `location /api/` and `location /` use HTTP/1.1 and set their own [proxy headers](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header).
+Neither inherits the server's `proxy_set_header Connection ""`. Both therefore use the pre-1.29.7 default `Connection: close` upstream.
+Neither requests a WebSocket upgrade. Check more specific locations separately.
 
 ## Component ownership
 

@@ -241,9 +241,11 @@ authenticated-read shedding is counted separately from unexpected errors. Run
 it only in the approved window and complete exact cleanup. Accept a Ready
 Check knee only when all eight state guards pass with 40/40 active cohorts and
 positive per-response deadline headroom; HTTP success alone is insufficient.
-For a cell 9 repeat in the current task, rerun only after exact-SHA CI,
-automatic app deployment and its single source-bound backup. Obtain FULL
-readiness from the [performance matrix](../performance/README.md#current-11-profile-production-matrix); [`CURRENT.md`](CURRENT.md) owns pending status.
+
+Before each dispatch, use `systemctl list-timers --all --no-pager` to choose a quiet interval between timer activations, including `deadlock-health-monitor.timer`.
+Check `systemctl list-jobs --no-legend --no-pager` for an empty queue. Wait for pending jobs to finish without stopping services or timers.
+Obtain [fresh FULL readiness](../performance/README.md#current-11-profile-production-matrix) for the exact release pair and pins. The [collector](../tools/platform_readonly_live_readiness.py) checks for any systemd job twice.
+If attestation fails, stop and investigate. The exception class alone cannot identify the cause. Never bypass the check or retry for a pass.
 
 The SSR dependency graph has a hermetic browser contract in the platform web
 smoke suite: an authenticated tournament page must call `/auth/bootstrap` and
@@ -259,10 +261,9 @@ The selectable runtime A/B profiles are `uvicorn-classic`, `uvicorn-optimized`, 
 The 2026-09-03 ramp and authenticated-page A/B selected
 `authenticated-read-admission-32` (c32 knee, c48 first queued stage); it uses API pool 24, `max_overflow=0` and `pool_pre_ping=true`. The bounded `authenticated-read-admission-24x8` candidate keeps the same 32-request per-worker resident-plus-waiting envelope (24 admitted, at most 8 waiters for 250 ms) while avoiding immediate shedding at the resident limit. Current managed profiles keep the independent SSR heap sampler disabled; applying any profile explicitly writes its false default. This candidate does not increase the database connection budget or authorize retries beyond an endpoint's existing policy. The pre-ping-off A/B was rejected; public/static HTML remains dynamic and nonce-CSP protected.
 
-Before attributing a transport result to Nginx, record `nginx -v` and run
-`nginx -t`. The named `platform_api` and `platform_web` upstreams have explicit
-loopback keepalive; the HTML route clears `Connection` and does not advertise a
-WebSocket upgrade. For database evidence,
+Record `nginx -v`, run `nginx -t` and inspect the approved rendered vhost for the matching location.
+Check the effective [loopback headers](production-architecture.md#loopback-http) before inferring reuse. Client transport comparisons cannot establish upstream socket reuse.
+For database evidence,
 collect `pg_stat_statements` query IDs, allowlisted statement categories,
 total/mean execution time, rows and buffer hits/reads. Raw SQL text and
 `pg_stat_activity.query` are never retained. The external observer excludes
@@ -362,16 +363,14 @@ must not be copied to Actions artifacts.
 
 ### Retained Ready Vote result
 
-The historical `ready-vote-static-8` run used two workers, each with
-admission minimum/initial/maximum `8/8/8` and an API pool of `24` with
-no overflow. The canonical ramp on
-`77fd8682` (workflow `33335224474`) passed the strict SLO through 60 logical
-actions/s, first shed at 70, and reached 79.385 actions/s goodput at 80 while
-that final phase failed the strict SLO. Thus report both values: SLO capacity
-`60 actions/s`, maximum observed stable goodput `79.385 actions/s`, and knee
-/ shedding onset `70 actions/s`. Determine the knee from accepted and logical
-latency, inflight/admission and pool wait, shedding/retries, goodput and CPU;
-CPU alone is insufficient.
+See [current observations](CURRENT.md#ready-check-and-authenticated-reads) for measured rates on the installed release.
+The historical `ready-vote-static-8` run used two workers, each with admission
+minimum/initial/maximum `8/8/8` and an API pool of `24` with no overflow.
+The ramp on `77fd8682` (workflow `33335224474`) passed the strict SLO through
+60 logical actions/s, first shed at 70 and reached 79.385 actions/s goodput
+at 80 while failing that stage's SLO. Report SLO capacity, peak goodput and
+shedding onset separately. Determine the knee from accepted and logical latency,
+inflight/admission and pool wait, shedding/retries, goodput and CPU together.
 
 The same 20–80 ramp with adaptive-v2 (deploy `33337237276`, load workflow
 `33337425315`) had the same SLO capacity but lower maximum goodput
