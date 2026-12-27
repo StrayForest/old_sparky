@@ -222,49 +222,52 @@ those workflows.
 
 ## Trusted pull-request candidate handoff
 
-The [candidate workflow](../../../.github/workflows/platform-host-tools-candidate.yml)
-consumes a successful PR `Platform security and build` attempt through `workflow_run`.
-It runs only on trusted `dev` with read permissions and scoped provenance attestation,
-without secrets, status or deployment writes, or a production environment.
-Only the immutable default-branch commit **T** supplies the validators, sibling
-helpers and bundle builder. Isolated `python -I -B` treats the PR head **E** as data.
+The [candidate workflow](../../../.github/workflows/platform-host-tools-candidate.yml) consumes a successful PR
+`Platform security and build` attempt via `workflow_run` on trusted `dev` with read and scoped provenance
+attestation permissions. It has no secrets, production environment, status or deployment writes.
+Only immutable default-branch commit **T** supplies validators, sibling helpers and the bundle builder.
+Isolated `python -I -B` treats PR head **E** as data.
 
-Except for the [source proof](#non-activating-v5-source-proof), the trusted parser
-resolves the pin in **E**. Require both the base and **C** as strict ancestors of
-**E**, with the exact closure and digests. A generation reachable from the base
-returns `eligible=false` without an artifact. Only `C ∈ reachable(E) \ reachable(base)`
-can produce review evidence, including after a merge-sync of `dev` into the branch.
-Reject malformed, ambiguous or unrelated histories.
+Except for the [source proof](#non-activating-v5-source-proof), resolve the pin in **E** with trusted tools.
+Require the exact closure, digests and strict ancestors base and **C**. Reject malformed, ambiguous or unrelated histories.
+Even after merging `dev`, only `C ∈ reachable(E) \ reachable(base)` qualifies for review evidence.
+A generation reachable from the base returns `eligible=false` without an artifact.
 
-Attest the deterministic inner bundle before upload. Bind both artifact names to
-the PR, **C**, **E**, run and attempt. Read back each ZIP, checking bounded metadata,
-digest and exactly one member. The bounded mode-0600 evidence JSON records
-`deployable: false`. Production workflows consume neither candidate prefix.
+Attest the deterministic inner bundle before upload. Bind both names to the PR, **C**, **E**, run and attempt.
+Read back each ZIP, checking bounded metadata, digest and exactly one member. The bounded mode-0600 evidence
+JSON records `deployable: false`. Production workflows consume neither candidate prefix.
 
 ### Non-activating v5 source proof
 
-Land the verifier on `dev` first. In a separate same-repository PR change the systemd
-state parser, workflow input guard and remote dispatcher together with their systemd
-and remote workflow tests. The [classifier](../../tools/platform_ci_classifier.py)
-lists exact paths in `HOST_TOOLS_C_PR_REQUIRED` and `HOST_TOOLS_C_PR_COMPANIONS`.
-Leave the pin, workflow and verifier unchanged.
+Land the verifier on `dev` first. Leave the pin, workflows and verifier unchanged in a
+separate same-repository PR using one [classifier](../../tools/platform_ci_classifier.py) set.
 
-Require full Security on **M** and independent review of **E**. The event base must
-match the immutable `dev` classifier commit and precede **E**. Require **M**'s tree
-to equal **E**'s. Only base tools recompute the route digest, verify the unchanged
-pin against the pinned generation and base, and check all 43 candidate files.
-The candidate workflow verifies the complete Security attempt and repeats the proof
-on **E** against the authenticated merge tree. Expect no generation output,
-artifact or attestation. Stop on mismatch. If `dev` advances, refresh the branch,
-rerun the checks and review the new head.
+- Dispatcher proof requires the parser, input guard, remote dispatcher and both tests
+  in `HOST_TOOLS_C_PR_REQUIRED`. Only `HOST_TOOLS_C_PR_COMPANIONS` may accompany them.
+- Parser proof requires exactly `HOST_TOOLS_C_PR_SYSTEMD` comprising `platform/tools/platform_release_systemd_state.py`,
+  `platform/tests/test_platform_release_systemd_state.py` and [the deployment runbook](../deployment-runbook.md).
 
-After merge require full push Security on **C**. AUTO can start a backup then refuse
-before dispatch because strict resolution still selects the old pin. Verify no app
-or host mutation. The exact proof plus **C** range is source-only. Follow the
-[provisioning procedure](#one-time-operator-provisioning-out-of-band) for separate
-pin-only **P**. The cumulative **C** and **P** range requires runtime checks,
-installed-generation proof and normal app activation because external load
-also uses the current release's dispatcher.
+Require full Security on **M**, independent review of **E**, identical trees and an event base
+matching the immutable `dev` classifier commit preceding **E**. Only base tools recompute the
+route digest, verify the unchanged pin against the generation and base, and check all 43 files.
+The candidate workflow verifies the complete Security attempt and repeats the proof on **E**
+against the authenticated merge tree without generation output, artifacts or attestation.
+Stop on mismatch. If `dev` advances, refresh, retest and review the new head.
+
+Require full push Security on **C**. AUTO may back up then refuse the old pin before dispatch.
+Verify no host or app mutation. Follow [provisioning](#one-time-operator-provisioning-out-of-band) for separate **P**.
+Classify the full range from the active release, including permitted [activation companions](#intentional-host-tools-bump-lifecycle) outside the closure.
+
+- Only the dispatcher proof has the original verifier-plus-**C** source-only exception.
+  Its **C** plus **P** requires runtime checks, installed-generation proof and app activation.
+- Parser **C** plus pin-only **P** after verifier activation requires authenticated recovery-only
+  reconciliation. Verify the app retains its old pin. A range still containing the runtime-sensitive
+  baseline fix requires normal runtime checks and app activation.
+
+**Block external load** until the exact `dev` pin resolves to the same installed generation as the
+[active app pin](../read-only-production-readiness.md). Setup can precede pin resolution and
+[export cleanup](../../tools/platform_workflow_remote_dispatch.py) requires matching pins.
+After a no-op with different pins, wait for app activation carrying **P** and recheck before dispatch.
 
 ### Closed source-versus-tested merge identity
 

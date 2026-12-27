@@ -4077,10 +4077,38 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('"50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27"', f39_materialization_branch)
         self.assertIn('"gha-50444038280-1-f39fc992c2b7"', f39_materialization_branch)
         self.assertNotIn("expired-E-fallback", f39_materialization_branch)
-        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true ]]', materializer_shell)
+        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true || "$baseline_rc7" == true ]]', materializer_shell)
         self.assertIn("platform-incident-active-baseline-f39", host_capability)
         self.assertIn("platform-incident-active-baseline-f39", sealer)
 
+        rc7_host = _named_step_block(host_capability, "Verify exact active c7 baseline on the live host")
+        rc7_create = _named_step_block(host_capability, "Create exact c7 predecessor baseline proof")
+        rc7_publish = _named_step_block(host_capability, "Publish exact c7 predecessor baseline proof")
+        rc7_verify = _named_step_block(sealer, "Authenticate exact c7 predecessor baseline proof")
+        for step in (rc7_host, rc7_verify):
+            self.assertIn("inputs.mode == 'deploy'", step)
+            self.assertIn("github.actor == 'github-actions[bot]'", step)
+            self.assertIn("c7ecad385add59c2fcad73e4f60d3a9904c072d7", step)
+            self.assertIn("gha-52040346712-1-c7ecad385add", step)
+        self.assertIn("verify-active-release-from-receipts", rc7_host)
+        self.assertIn("--expected-run-id 52040346712 --expected-run-attempt 1", rc7_host)
+        self.assertIn("4114b9641dc9dc285d496c1b00e916a42cb1805e", rc7_host)
+        self.assertNotIn("GH_TOKEN", rc7_host)
+        for step in (rc7_create, rc7_verify):
+            self.assertNotIn("PROD_SSH_KEY", step)
+            self.assertIn("--incident-source-sha c7ecad385add59c2fcad73e4f60d3a9904c072d7", step)
+            self.assertIn("--consumer-security-run-id", step)
+            self.assertIn("--consumer-autodeploy-run-id", step)
+        self.assertIn("create-rc7-proof", rc7_create)
+        self.assertIn("steps.verify_rc7_active_baseline_on_host.outcome == 'success'", rc7_create)
+        self.assertIn("steps.create_rc7_baseline_proof.outcome == 'success'", rc7_publish)
+        self.assertIn("verify-rc7-proof-artifact", rc7_verify)
+        self.assertIn("steps.verify_rc7_baseline_proof.outputs.authenticated", baseline_artifact)
+        self.assertIn("steps.verify_rc7_baseline_proof.outputs.proof_sha256", baseline_artifact)
+        self.assertIn("load_rc7_predecessor", materializer_source)
+        self.assertIn("rc7_first_parent_invalid", materializer_source)
+        self.assertIn("c7 predecessor baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn("c7 predecessor baseline archive differs from its authenticated proof", materializer_shell)
         r4ed_host = _named_step_block(host_capability, "Verify exact active 4ed baseline on the live host")
         r4ed_create = _named_step_block(host_capability, "Create exact 4ed predecessor baseline proof")
         r4ed_publish = _named_step_block(host_capability, "Publish exact 4ed predecessor baseline proof")
@@ -4130,6 +4158,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "Authenticate exact incident baseline input proof",
             "Authenticate exact f39 baseline input proof",
             "Authenticate exact 1e61 predecessor baseline proof",
+            "Authenticate exact c7 predecessor baseline proof",
             "Authenticate exact 4ed predecessor baseline proof",
             "Authenticate and materialize the original active baseline artifact",
         ):

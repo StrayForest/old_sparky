@@ -334,6 +334,12 @@ HOST_TOOLS_C_PR_COMPANIONS = frozenset({
     "platform/docs/operations-runbook.md",
     "platform/docs/performance-external-load-safety.md",
 })
+# A separate source proof for the systemd parser has no optional companions.
+HOST_TOOLS_C_PR_SYSTEMD = frozenset({
+    "platform/tools/platform_release_systemd_state.py",
+    "platform/tests/test_platform_release_systemd_state.py",
+    "platform/docs/deployment-runbook.md",
+})
 HOST_TOOLS_C_PR_PROOF = frozenset({
     ".github/workflows/platform-security.yml",
     ".github/workflows/platform-host-tools-candidate.yml",
@@ -814,19 +820,22 @@ def route_files_with_project_guidance_companions(files: Sequence[str]) -> list[s
     return remaining
 
 
+def _is_dispatcher_c_pr(paths: set[str]) -> bool:
+    return HOST_TOOLS_C_PR_REQUIRED <= paths <= HOST_TOOLS_C_PR_REQUIRED | HOST_TOOLS_C_PR_COMPANIONS
+
+
 def is_host_tools_c_pr(files: Sequence[str]) -> bool:
     paths = set(files)
-    return (
-        len(paths) == len(files)
-        and HOST_TOOLS_C_PR_REQUIRED <= paths <= HOST_TOOLS_C_PR_REQUIRED | HOST_TOOLS_C_PR_COMPANIONS
+    return len(paths) == len(files) and (
+        paths == HOST_TOOLS_C_PR_SYSTEMD or _is_dispatcher_c_pr(paths)
     )
 
 
 def _is_host_tools_proof_range(files: Sequence[str]) -> bool:
-    """Preserve the proof-plus-C no-op only until a pin or app path changes."""
+    """Keep the original proof-plus-dispatcher no-op exclusive to that range."""
 
     paths = set(files)
-    return HOST_TOOLS_C_PR_PROOF <= paths and is_host_tools_c_pr(tuple(paths - HOST_TOOLS_C_PR_PROOF))
+    return HOST_TOOLS_C_PR_PROOF <= paths and _is_dispatcher_c_pr(paths - HOST_TOOLS_C_PR_PROOF)
 
 
 def _is_candidate_packaging_only(files: Sequence[str]) -> bool:

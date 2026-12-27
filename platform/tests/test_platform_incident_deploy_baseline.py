@@ -423,6 +423,7 @@ class _FakeE61Api:
             f"/actions/workflows/{incident.DEPLOY_WORKFLOW_ID}": self.deploy_workflow,
             f"/actions/workflows/{incident.SECURITY_WORKFLOW_ID}": self.security_workflow,
             "/actions/workflows/platform-production-autodeploy.yml": self.auto_workflow,
+            f"/actions/workflows/{self.auto_workflow['id']}": self.auto_workflow,
         }
         if path in workflows:
             return copy.deepcopy(workflows[path])
@@ -959,6 +960,32 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         }
         incident.validate_f39_active_baseline(active, recovered_result)
 
+        profile = incident.RC7_PROFILE
+        host = {
+            **_f39_host_proof(), **incident.RC7_HOST_DIGESTS,
+            "source_sha": profile.source_sha, "release_slug": profile.release_slug,
+            "workflow_run_id": profile.deploy_run_id, "workflow_run_attempt": "1",
+            "classifier_run_id": profile.security_run_id, "classifier_run_attempt": "1",
+            "baseline_source_sha": profile.previous_source_sha,
+            "baseline_release_slug": profile.previous_release_slug,
+        }
+        options = {"host_tools_sha": profile.verifier_host_tools_sha, "profile": profile}
+        self.assertEqual(incident.validate_frozen_host_readonly_proof(host, **options), host)
+        invalid = {
+            **dict.fromkeys(incident.RC7_HOST_DIGESTS, "f" * 64),
+            "source_sha": incident.R4ED_PROFILE.source_sha, "workflow_run_attempt": "2",
+            "classifier_run_id": "1", "baseline_release_slug": profile.release_slug,
+            "transaction_pending": True, "write_performed": True, "workflow_conclusion_attested": True,
+            "systemd_runtime_policy_validated": False, "http_health_validated": False,
+        }
+        for field, rejected in invalid.items():
+            with self.subTest(rc7_host=field), self.assertRaises(incident.IncidentBaselineError):
+                incident.validate_frozen_host_readonly_proof({**host, field: rejected}, **options)
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident.validate_frozen_host_readonly_proof(
+                host, host_tools_sha=incident.R4ED_PROFILE.verifier_host_tools_sha, profile=profile,
+            )
+
     def test_host_proof_rejects_pending_write_unhealthy_or_attested_variants(self) -> None:
         for field, rejected in (
             ("transaction_pending", True), ("write_performed", True),
@@ -1146,6 +1173,98 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             path.write_bytes(raw + b"\n")
             with self.assertRaises(incident.IncidentBaselineError):
                 incident.load_r4ed_predecessor(
+                    active, consumer, env=env, mode="deploy", host_tools_sha=profile.verifier_host_tools_sha,
+                )
+
+        profile = incident.RC7_PROFILE
+        self.assertEqual(profile.source_sha, "c7ecad385add59c2fcad73e4f60d3a9904c072d7")
+        self.assertEqual(profile.release_artifact.artifact_id, 17948730257)
+        self.assertEqual(incident._profile_for_command("create-rc7-proof"), profile)
+        self.assertEqual(incident._profile_for_command("verify-rc7-proof-artifact"), profile)
+        frozen = {key: "d" * 64 for key in profile.incident_keys}
+        frozen.update({
+            "source_sha": profile.source_sha, "release_slug": profile.release_slug,
+            "deploy_run_id": "52040346712", "deploy_run_attempt": "1",
+            "failed_job_id": "160909901509", "failed_step": "Run production preflight or deployment",
+            "security_run_id": "52038948425", "security_run_attempt": "1",
+            "autodeploy_run_id": "52040122715", "autodeploy_run_attempt": "1",
+            "backup_run_id": "52040162737", "backup_run_attempt": "1",
+            "actual_deployment_receipt_absent": "true", "host_tools_sha": profile.incident_host_tools_sha,
+            "previous_source_sha": profile.previous_source_sha,
+            "previous_release_slug": profile.previous_release_slug,
+        })
+        for field, pin in (
+            ("classifier", profile.security_route), ("security_runtime", profile.security_runtime),
+            ("backup", profile.backup_artifact), ("deploy_input", profile.deploy_input),
+            ("host_tools_handoff", profile.host_handoff), ("host_tools_bundle", profile.host_bundle),
+            ("release", profile.release_artifact), ("previous_release", profile.previous_release_artifact),
+            ("target_acceptance", profile.target_acceptance), ("baseline_acceptance", profile.baseline_acceptance),
+            ("candidate_handoff", profile.candidate_handoff),
+        ):
+            frozen[f"{field}_artifact_id"] = str(pin.artifact_id)
+            frozen[f"{field}_artifact_digest"] = pin.digest
+        frozen.update(incident.RC7_HOST_DIGESTS)
+        frozen["release_archive_sha256"] = frozen.pop("archive_sha256")
+        sealed = incident.build_frozen_proof(consumer, frozen, profile=profile)
+        self.assertEqual(incident.validate_frozen_proof(sealed, consumer, profile=profile), sealed)
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident.validate_frozen_proof(sealed, wrong_consumer, profile=profile)
+        for key in ("source_sha", "deploy_run_id", "release_slug", "failed_job_id", "failed_step",
+                    "security_run_id", "previous_source_sha", "actual_deployment_receipt_absent",
+                    "release_artifact_id", "release_artifact_digest", "host_tools_sha"):
+            with self.subTest(rc7_field=key), self.assertRaises(incident.IncidentBaselineError):
+                bad = dict(sealed, incident={**frozen, key: "wrong"})
+                incident.validate_frozen_proof(bad, consumer, profile=profile)
+
+        active = {
+            "schema": 1, "source_sha": profile.source_sha, "release_slug": profile.release_slug,
+            "release_json_sha256": frozen["release_json_sha256"], "current_link_dev": 1,
+            "current_link_ino": 2, "release_dev": 1, "release_ino": 3, "pending_operation": False,
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sealed-rc7-baseline-input.json"
+            raw = incident._canonical(sealed)
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            env = {
+                "RC7_BASELINE_PROOF_PATH": str(path),
+                "RC7_BASELINE_PROOF_AUTHENTICATED": "true",
+                "RC7_BASELINE_PROOF_SHA256": hashlib.sha256(raw).hexdigest(),
+            }
+            for mode, overrides in (
+                ("baseline-reconcile", {}), ("recovery-deploy", {}), ("deploy", {"pending_operation": True}),
+                ("deploy", {"source_sha": "e" * 40}), ("deploy", {"release_slug": profile.previous_release_slug}),
+                ("deploy", {"release_json_sha256": "f" * 64}),
+            ):
+                with self.subTest(mode=mode, changes=overrides), self.assertRaises(incident.IncidentBaselineError):
+                    incident.load_rc7_predecessor(
+                        {**active, **overrides}, consumer, env=env, mode=mode,
+                        host_tools_sha=profile.verifier_host_tools_sha,
+                    )
+            with self.assertRaises(incident.IncidentBaselineError):
+                incident.load_rc7_predecessor(
+                    {**active, "source_sha": profile.previous_source_sha,
+                     "release_slug": "gha-52040346712-2-c37db2320a44"},
+                    consumer, env={}, mode="deploy", host_tools_sha=profile.verifier_host_tools_sha,
+                )
+            with self.assertRaises(incident.IncidentBaselineError):
+                incident.load_rc7_predecessor(
+                    active, consumer, env={}, mode="deploy", host_tools_sha=profile.verifier_host_tools_sha,
+                )
+            with self.assertRaises(incident.IncidentBaselineError):
+                incident.validate_frozen_proof(sealed, consumer, profile=incident.R4ED_PROFILE)
+            for key in ("deploy_run_attempt", "security_run_attempt", "autodeploy_run_attempt"):
+                with self.subTest(rc7_consumer=key), self.assertRaises(incident.IncidentBaselineError):
+                    incident.validate_frozen_proof(sealed, {**consumer, key: "9"}, profile=profile)
+            for key in ("release_archive_sha256", "release_json_sha256", "host_proof_sha256",
+                        "opened_receipt_sha256", "candidate_unit_config_sha256"):
+                with self.subTest(rc7_digest=key), self.assertRaises(incident.IncidentBaselineError):
+                    incident.validate_frozen_proof(
+                        dict(sealed, incident={**frozen, key: "f" * 64}), consumer, profile=profile,
+                    )
+            path.write_bytes(raw + b"\n")
+            with self.assertRaises(incident.IncidentBaselineError):
+                incident.load_rc7_predecessor(
                     active, consumer, env=env, mode="deploy", host_tools_sha=profile.verifier_host_tools_sha,
                 )
 
@@ -1476,6 +1595,81 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         failed_job["steps"][0]["number"] = 25
         with self.assertRaises(incident.IncidentBaselineError):
             incident._validate_frozen_deploy_jobs(jobs, profile=profile)
+
+        # Exact historical backup rows exercise the same canonical ordered projection
+        # used for all 48 jobs, without retaining any API response or runner details.
+        backup = {
+            "id": 160906777095, "name": "Create restore-verified backup",
+            "run_attempt": 1, "status": "completed", "conclusion": "success",
+            "steps": [
+                {"number": number, "name": name, "status": "completed", "conclusion": "success"}
+                for number, name in (
+                    (1, "Set up job"),
+                    (2, "Checkout exact source for backup helper verification"),
+                    (3, "Require exact checked-out helper source"),
+                    (4, "Require the reviewed dev ref"),
+                    (5, "Download and verify exact-source backup helper bundle"),
+                    (6, "Require the sole exact create producer before host effects"),
+                    (7, "Validate production SSH inputs"),
+                    (8, "Configure SSH"),
+                    (9, "Stage the verified helper bundle on the production host"),
+                    (10, "Create/verify backup or run authorization probe"),
+                    (11, "Remove staged helper bundle from production host"),
+                    (12, "Remove production SSH material"),
+                    (13, "Publish source-bound backup success receipt"),
+                    (26, "Post Checkout exact source for backup helper verification"),
+                    (27, "Complete job"),
+                )
+            ],
+        }
+        incident._validate_rc7_jobs("backup", [backup])
+        for changes in ({"steps": backup["steps"][::-1]}, {"id": 1}, {"run_attempt": 2},
+                        {"conclusion": "skipped"}, {"steps": backup["steps"][:-1]}):
+            with self.subTest(rc7_job=tuple(changes)), self.assertRaises(incident.IncidentBaselineError):
+                incident._validate_rc7_jobs("backup", [{**backup, **changes}])
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident._validate_rc7_jobs("deploy", [backup])
+
+        profile = incident.RC7_PROFILE
+        rows = {}
+        for pin in (
+            profile.security_route, profile.security_runtime, profile.backup_artifact,
+            profile.deploy_input, profile.host_handoff, profile.host_bundle, profile.release_artifact,
+            profile.target_acceptance, profile.baseline_acceptance, profile.candidate_handoff,
+            profile.previous_release_artifact,
+        ):
+            source = profile.previous_source_sha if pin.run_id == profile.previous_run_id else profile.source_sha
+            rows.setdefault(pin.run_id, []).append(_e61_artifact_row(pin, run_id=pin.run_id, source_sha=source))
+        api = mock.Mock()
+        api.backup_artifacts.side_effect = rows.__getitem__
+        incident._revalidate_rc7_artifacts(api)
+        item = next(row for row in rows[profile.deploy_run_id] if row["id"] == 17948730257)
+        for changes in ({"expired": True}, {"expires_at": "2020-01-01T00:00:00Z"},
+                        {"digest": "sha256:" + "a" * 64}, {"size_in_bytes": 1},
+                        {"workflow_run": {**item["workflow_run"], "run_attempt": 2}},
+                        {"workflow_run": {**item["workflow_run"], "head_sha": "b" * 40}}):
+            with mock.patch.dict(item, changes), self.assertRaises(incident.IncidentBaselineError):
+                incident._revalidate_rc7_artifacts(api)
+        rows[profile.deploy_run_id].append({"name": "platform-actual-deployment-52040346712-1"})
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident._revalidate_rc7_artifacts(api)
+
+        other, _, fake, _, _ = _e61_cli_fixture(verifier_sha=profile.verifier_host_tools_sha)
+        current = {
+            "target_sha": other.source_sha, "deploy_run_id": other.deploy_run_id, "deploy_run_attempt": "1",
+            "security_run_id": other.security_run_id, "security_run_attempt": "1",
+            "autodeploy_run_id": other.autodeploy_run_id, "autodeploy_run_attempt": "1",
+        }
+        fake.auto_workflow["id"] = 340729517
+        fake.runs[other.autodeploy_run_id]["workflow_id"] = 340729517
+        incident._validate_rc7_consumer_runs(fake, current)
+        for changes in ({"security_run_attempt": "2"}, {"security_run_id": profile.security_run_id},
+                        {"target_sha": profile.source_sha}, {"deploy_run_id": other.autodeploy_run_id}):
+            with self.subTest(rc7_reuse=changes), self.assertRaises(incident.IncidentBaselineError):
+                incident._validate_rc7_consumer_runs(fake, {**current, **changes})
+        fake.jobs[(other.autodeploy_run_id, "1")][0]["conclusion"] = "skipped"
+        with self.assertRaises(incident.IncidentBaselineError):
+            incident._validate_rc7_consumer_runs(fake, current)
 
     def test_deploy_history_rejects_wrong_skipped_mode_or_missing_job(self) -> None:
         rows = _deploy_jobs()

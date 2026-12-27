@@ -463,7 +463,100 @@ R4ED_PROFILE = FrozenIncidentProfile(
     incident_keys=F39_INCIDENT_KEYS,
 )
 
-FROZEN_PROFILES = MappingProxyType({"f39": F39_PROFILE, "e61": E61_PROFILE, "r4ed": R4ED_PROFILE})
+# Only the recovered c7 install can supply this predecessor. The original
+# deployment marker remains failed and the new deployment must pass all gates.
+RC7_HOST_TOOLS_SHA = "4114b9641dc9dc285d496c1b00e916a42cb1805e"
+RC7_PROFILE = FrozenIncidentProfile(
+    name="rc7", source_sha="c7ecad385add59c2fcad73e4f60d3a9904c072d7",
+    deploy_run_id="52040346712", deploy_attempt="1",
+    release_slug="gha-52040346712-1-c7ecad385add",
+    failed_job_id=160909901509, failed_job_name="Deploy production",
+    failed_step="Run production preflight or deployment", failed_step_number=26,
+    security_run_id="52038948425", security_attempt="1",
+    security_route=_pin("52038948425", 17947217219,
+        "platform-ci-route-52038948425-1",
+        "sha256:b4fa1c945408daaa6952e738d863e97e28965edac662342984a00122729830e3",
+        798),
+    security_runtime=_pin("52038948425", 17946914049,
+        "platform-release-runtime-proof-52038948425-1",
+        "sha256:b52020f28afdd2f83ab18ddd065873c5d5789264f9271a286f4896db264b71fe",
+        2_392),
+    security_job_count=24, autodeploy_run_id="52040122715", autodeploy_attempt="1",
+    backup_run_id="52040162737", backup_attempt="1", backup_job_id=160906777095,
+    backup_artifact=_pin("52040162737", 17947099119,
+        "platform-backup-success-52040162737-1",
+        "sha256:21c3cf15afe70800eefc73bc7d63413e3964d2769628cde2d485c15eadd5daa1",
+        986),
+    deploy_input=_pin("52040346712", 17948006959,
+        "platform-production-deploy-input-52040346712-1",
+        "sha256:7293e7b4e38d2efd3e654da8dced75bd603547c0292c03cf0a39af6f0900930c",
+        421),
+    host_handoff=_pin("52040346712", 17946929555,
+        "platform-host-tools-handoff-52040346712-1",
+        "sha256:6ba531842297b02cc375f2a6aef0efa5c9eade8fda8de7bcceeadb69906cf9d6",
+        744),
+    host_handoff_producer_job_id="160907447431", host_verifier_job_id="160907568752",
+    host_bundle=_pin("52040346712", 17948162377,
+        "platform-host-tools-bundle-52040346712-1",
+        "sha256:6b63e0ba4470c7eef4e8de07ce9042acae977c3119258b9673542dad006074f5",
+        515_154, 8 * 1024 * 1024),
+    release_artifact=_pin("52040346712", 17948730257,
+        "platform-release-artifact-52040346712-1",
+        "sha256:9e1505866002787d1ba352b57ed125b7dea60996f355dd293392b8ea20ff6630",
+        74_737_615, MAX_RELEASE_ARTIFACT_BYTES),
+    target_acceptance=_pin("52040346712", 17948860051,
+        "platform-candidate-acceptance-52040346712-1",
+        "sha256:53aa60907789bab554ebc1bf7856eb050edda7906c1ceee5402b54400d966bae",
+        1_023),
+    baseline_acceptance=_pin("52040346712", 17948327875,
+        "platform-baseline-candidate-acceptance-52040346712-1",
+        "sha256:d2e99cc2026afdcefa8aa42410971d6a744a3464bd13d771b76c40b77d6ce93e",
+        1_848),
+    candidate_handoff=_pin("52040346712", 17948425793,
+        "platform-candidate-acceptance-inputs-52040346712-1",
+        "sha256:c07a01679e59548e404048c053da50df1b358a6f377890da69e44d2f6f62b103",
+        149_521_641, 256 * 1024 * 1024),
+    previous_source_sha="c37db2320a4418f9c6effee6ac1560958c742d19",
+    previous_release_slug="gha-52013887828-1-c37db2320a44", previous_run_id="52013887828",
+    previous_release_artifact=_pin("52013887828", 17937139269,
+        "platform-release-artifact-52013887828-1",
+        "sha256:ca46f783a13d2b0b1a1c93ad8538bba6d47644e0140a34077b2ccfa8f309354f",
+        74_727_607, MAX_RELEASE_ARTIFACT_BYTES),
+    incident_host_tools_sha=RC7_HOST_TOOLS_SHA, verifier_host_tools_sha=RC7_HOST_TOOLS_SHA,
+    proof_kind="platform-incident-active-baseline-rc7-input",
+    proof_member="rc7-baseline-input.json",
+    proof_artifact_prefix="platform-incident-active-baseline-rc7-",
+    proof_steps=("Verify exact active c7 baseline on the live host",
+                 "Create exact c7 predecessor baseline proof",
+                 "Publish exact c7 predecessor baseline proof"),
+    sealer_auth_step="Authenticate exact 1e61 predecessor baseline proof",
+    sealer_auth_conclusion="skipped",
+    incident_keys=F39_INCIDENT_KEYS,
+)
+
+# These checksums bind the original attempts, including every job identity
+# and ordered step outcome. The fresh verifier must reproduce the receipt hashes.
+RC7_JOB_DIGESTS = MappingProxyType({
+    "security": "1b5fbfa2a3f567913ac01162a736591eb206e14eb15c057e40dfd76dac253791",
+    "auto": "c0ca7f47600e40bb57f2544fb67b47bb0b086389a7c3e2646a737f60438b27aa",
+    "backup": "69b067ba2ad0e7764d5f5af10847dc8900fcb9434cf4cdafad1ca8fe48493e0c",
+    "deploy": "b7ed11a86f31788451b8310af47f5bcd0439e46e05e88e99f1b5c199d41b90a7",
+})
+RC7_HOST_DIGESTS = MappingProxyType({
+    "release_json_sha256": "8714f2b971e049b8e233cf98930113eff556507f2511d55991e232fdec1130b6",
+    "archive_sha256": "eccddd1f098b1fd6b13910b70b0ceac767e92364f70aaf4900bd03dcc5196fe0",
+    "baseline_release_json_sha256": "cff8f7fce57e74e7e5e0f111a44ca65ac8328869a3053fd908832c101e8a0a31",
+    "candidate_unit_config_sha256": "e6e5b7c150c8fc8810a8832e11270b549345dab15667d370721fb1e8e290eea6",
+    "candidate_receipt_sha256": "0db134044251f923b4741d66dae56e2c45faa0c421e8b0e53af88d4b2cf1b18f",
+    "baseline_receipt_sha256": "98d754e9920a3adab419f3f3430516bf3012d192e179af55c6972ca9578d057b",
+    "baseline_compatibility_receipt_sha256": "0420fc08b1b1cdbdb0c9e444f397aa619fb3528fe8e6920b19eec07a046cb4cc",
+    "host_proof_sha256": "93d2347e2e4b15de5e984c86043d3b515958750c25a6aec7f06e57259daa3126",
+    "opened_receipt_sha256": "e1b0e593f6cb0546cd49d5ffbd608e8bdcce549c5326a4a687ceeb3712f0b8db",
+})
+
+FROZEN_PROFILES = MappingProxyType({
+    "f39": F39_PROFILE, "e61": E61_PROFILE, "r4ed": R4ED_PROFILE, "rc7": RC7_PROFILE,
+})
 
 
 def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
@@ -471,6 +564,8 @@ def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
         return FROZEN_PROFILES["f39"]
     if command in {"create-e61-proof", "verify-e61-proof-artifact"}:
         return FROZEN_PROFILES["e61"]
+    if command in {"create-rc7-proof", "verify-rc7-proof-artifact"}:
+        return FROZEN_PROFILES["rc7"]
     if command in {"create-r4ed-proof", "verify-r4ed-proof-artifact"}:
         return FROZEN_PROFILES["r4ed"]
     return None
@@ -622,6 +717,8 @@ def validate_frozen_host_readonly_proof(
         "baseline_source_sha": profile.previous_source_sha,
         "baseline_release_slug": profile.previous_release_slug,
     }
+    if profile is RC7_PROFILE:
+        fixed.update(RC7_HOST_DIGESTS)
     if type(value.get("schema")) is not int or value["schema"] != 1:
         raise IncidentBaselineError(f"{prefix}_host_proof_schema_invalid")
     if any(value.get(key) != expected for key, expected in fixed.items()):
@@ -815,6 +912,9 @@ def validate_frozen_proof(
         "previous_release_artifact_id": str(profile.previous_release_artifact.artifact_id),
         "previous_release_artifact_digest": profile.previous_release_artifact.digest,
     }
+    if profile is RC7_PROFILE:
+        fixed.update({"release_archive_sha256" if key == "archive_sha256" else key: digest
+                      for key, digest in RC7_HOST_DIGESTS.items()})
     if profile.nested_proof_pin is not None:
         fixed.update({
             "verifier_host_tools_sha": profile.verifier_host_tools_sha,
@@ -1086,6 +1186,25 @@ def _validate_incident_deploy_jobs(rows: list[dict[str, Any]]) -> None:
             raise IncidentBaselineError("deploy_extra_step_failure")
 
 
+def _validate_rc7_jobs(role: str, rows: list[dict[str, Any]]) -> None:
+    """Compare the exact historical job set without timestamps or runner data."""
+    inventory = []
+    for job in rows:
+        steps = job.get("steps")
+        if (job.get("status") != "completed" or type(job.get("id")) is not int
+                or type(job.get("run_attempt")) is not int or job["run_attempt"] != 1
+                or not isinstance(steps, list)
+                or any(not isinstance(step, dict) or step.get("status") != "completed" for step in steps)):
+            raise IncidentBaselineError("rc7_job_evidence_invalid")
+        inventory.append([
+            job["id"], job.get("name"), job.get("conclusion"),
+            [[step.get("number"), step.get("name"), step.get("conclusion")] for step in steps],
+        ])
+    inventory.sort(key=lambda row: row[0])
+    if hashlib.sha256(_canonical(inventory)).hexdigest() != RC7_JOB_DIGESTS.get(role):
+        raise IncidentBaselineError(f"rc7_{role}_job_evidence_mismatch")
+
+
 def _validate_frozen_deploy_jobs(
     rows: list[dict[str, Any]], *, profile: FrozenIncidentProfile,
 ) -> None:
@@ -1106,6 +1225,8 @@ def _validate_frozen_deploy_jobs(
                 or job.get("head_sha") != profile.source_sha
                 or ("run_attempt" in job and job.get("run_attempt") != int(profile.deploy_attempt))):
             raise IncidentBaselineError(f"{prefix}_deploy_job_binding_invalid")
+    if profile is RC7_PROFILE:
+        _validate_rc7_jobs("deploy", rows)
     if profile.name == "r4ed":
         _job_by_id(rows, 157121283082, "Build deploy-only immutable release artifact in CI")
     host_builder = by_name["Build deterministic host-tools bundle in CI"]
@@ -1147,6 +1268,8 @@ def _validate_frozen_deploy_jobs(
     ):
         _assert_step(sealer, name, "success")
     _assert_step(sealer, profile.sealer_auth_step, profile.sealer_auth_conclusion)
+    if profile is RC7_PROFILE:
+        _assert_step(sealer, "Authenticate exact 4ed predecessor baseline proof", "skipped")
     target_acceptance = by_name["Exact target artifact acceptance"]
     for name in (
         "Authenticate sealed inputs independently for target acceptance",
@@ -1427,6 +1550,14 @@ def authenticate_frozen_incident_and_build_fields(
         "target_sha": env.get("GITHUB_SHA", ""),
     }
     _validate_current_run(api, consumer, env)
+    if profile is RC7_PROFILE:
+        _validate_rc7_consumer_runs(api, {
+            **consumer,
+            "security_run_id": env.get("SECURITY_RUN_ID", ""),
+            "security_run_attempt": env.get("SECURITY_RUN_ATTEMPT", ""),
+            "autodeploy_run_id": env.get("AUTODEPLOY_RUN_ID", ""),
+            "autodeploy_run_attempt": env.get("AUTODEPLOY_RUN_ATTEMPT", ""),
+        })
     deploy_workflow = _workflow(api, DEPLOY_WORKFLOW_ID, DEPLOY_WORKFLOW_PATH, "Platform production deploy")
     security_workflow = _workflow(
         api, SECURITY_WORKFLOW_ID, ".github/workflows/platform-security.yml", "Platform security and build",
@@ -1449,6 +1580,8 @@ def authenticate_frozen_incident_and_build_fields(
                 event="push", conclusion="success")
     _assert_run_repository(security_run, path=".github/workflows/platform-security.yml")
     security_jobs = _jobs(api, F39_SECURITY_RUN_ID, F39_SECURITY_RUN_ATTEMPT, F39_SOURCE_SHA)
+    if profile is RC7_PROFILE:
+        _validate_rc7_jobs("security", security_jobs)
     if (len(security_jobs) != profile.security_job_count
             or any(job.get("status") != "completed"
                    or job.get("conclusion") not in {"success", "skipped"}
@@ -1488,6 +1621,8 @@ def authenticate_frozen_incident_and_build_fields(
     auto_run = _run(api, F39_AUTO_RUN_ID)
     _assert_run_repository(auto_run, path=".github/workflows/platform-production-autodeploy.yml")
     auto_jobs = _jobs(api, F39_AUTO_RUN_ID, F39_AUTO_RUN_ATTEMPT, F39_SOURCE_SHA)
+    if profile is RC7_PROFILE:
+        _validate_rc7_jobs("auto", auto_jobs)
     validate_autodeploy_dispatch(
         auto_workflow, auto_run, auto_jobs, expected_run_id=int(F39_AUTO_RUN_ID),
         expected_attempt=int(F39_AUTO_RUN_ATTEMPT), expected_target_sha=F39_SOURCE_SHA,
@@ -1508,6 +1643,8 @@ def authenticate_frozen_incident_and_build_fields(
     if backup_run.get("display_title") != expected_title:
         raise IncidentBaselineError("f39_backup_run_title_invalid")
     backup_jobs = _jobs(api, F39_BACKUP_RUN_ID, F39_BACKUP_RUN_ATTEMPT, F39_SOURCE_SHA)
+    if profile is RC7_PROFILE:
+        _validate_rc7_jobs("backup", backup_jobs)
     backup_job = _job_by_id(backup_jobs, F39_BACKUP_JOB_ID, "Create restore-verified backup")
     if backup_job.get("status") != "completed" or backup_job.get("conclusion") != "success":
         raise IncidentBaselineError("f39_backup_producer_invalid")
@@ -1606,6 +1743,12 @@ def authenticate_frozen_incident_and_build_fields(
         max_size=256 * 1024 * 1024, source_sha=F39_SOURCE_SHA,
     )
     del candidate_handoff
+    if profile is RC7_PROFILE:
+        previous = _run(api, profile.previous_run_id)
+        _assert_run(previous, run_id=profile.previous_run_id, attempt="1",
+                    workflow_id=DEPLOY_WORKFLOW_ID, sha=profile.previous_source_sha,
+                    event="workflow_dispatch", conclusion="success")
+        _assert_run_repository(previous, path=DEPLOY_WORKFLOW_PATH)
     previous_release_artifact = _artifact_named(
         api, run_id=F39_PREVIOUS_DEPLOY_RUN_ID,
         artifact_id=F39_PREVIOUS_RELEASE_ARTIFACT_ID,
@@ -2116,34 +2259,105 @@ def _verify_frozen_current_artifact(
     _atomic_private_write(args.output_proof, proof_raw)
 
 
+def _revalidate_rc7_artifacts(api: GitHubBackupProofApi) -> None:
+    """Recheck the original evidence at materialization, without downloading archives."""
+    profile = RC7_PROFILE
+    for pin in (
+        profile.security_route, profile.security_runtime, profile.backup_artifact,
+        profile.deploy_input, profile.host_handoff, profile.host_bundle, profile.release_artifact,
+        profile.target_acceptance, profile.baseline_acceptance, profile.candidate_handoff,
+        profile.previous_release_artifact,
+    ):
+        source = profile.previous_source_sha if pin.run_id == profile.previous_run_id else profile.source_sha
+        row = _artifact_named(api, run_id=pin.run_id, artifact_id=pin.artifact_id,
+                              name=pin.name, digest=pin.digest, expected_size=pin.size,
+                              max_size=pin.max_size, source_sha=source)
+        if row["workflow_run"].get("run_attempt", 1) != 1:
+            raise IncidentBaselineError("rc7_artifact_attempt_invalid")
+    for prefix in ("platform-actual-deployment", "platform-actual-deployment-reconciliation"):
+        _assert_artifact_name_absent(api, run_id=profile.deploy_run_id,
+                                     name=f"{prefix}-{profile.deploy_run_id}-{profile.deploy_attempt}")
+
+
+def _validate_rc7_consumer_runs(api: GitHubBackupProofApi, consumer: Mapping[str, str]) -> None:
+    """Only allow the current normal automatic child of a successful reviewed push."""
+    target = consumer["target_sha"]
+    run_ids = {consumer[key] for key in ("security_run_id", "autodeploy_run_id", "deploy_run_id")}
+    if (target == RC7_PROFILE.source_sha or len(run_ids) != 3
+            or run_ids.intersection({RC7_PROFILE.deploy_run_id, RC7_PROFILE.security_run_id,
+                                    RC7_PROFILE.autodeploy_run_id, RC7_PROFILE.backup_run_id})):
+        raise IncidentBaselineError("rc7_consumer_reuse")
+    security = _run(api, consumer["security_run_id"])
+    _assert_run(security, run_id=consumer["security_run_id"], attempt=consumer["security_run_attempt"],
+                workflow_id=SECURITY_WORKFLOW_ID, sha=target, event="push", conclusion="success")
+    _assert_run_repository(security, path=".github/workflows/platform-security.yml")
+    workflow = _workflow(api, 340729517, ".github/workflows/platform-production-autodeploy.yml",
+                         "Platform production auto-deploy")
+    auto_id, attempt = consumer["autodeploy_run_id"], consumer["autodeploy_run_attempt"]
+    auto = _run(api, auto_id)
+    _assert_run_repository(auto, path=workflow["path"])
+    jobs = _jobs(api, auto_id, attempt, target)
+    validate_autodeploy_dispatch(workflow, auto, jobs, expected_run_id=int(auto_id),
+                                 expected_attempt=int(attempt), expected_target_sha=target)
+    name = "Verify exact source-bound restore-verified backup"
+    backup = [job for job in jobs if job.get("name") == name]
+    if (len(backup) != 1 or backup[0].get("status") != "completed"
+            or backup[0].get("conclusion") != "success"):
+        raise IncidentBaselineError("rc7_consumer_backup_invalid")
+    _assert_step(backup[0], name, "success")
+
+
 def load_r4ed_predecessor(
     active: Mapping[str, Any], consumer: Mapping[str, str], *,
     env: Mapping[str, str], mode: str, host_tools_sha: str,
 ) -> dict[str, str] | None:
+    return _load_predecessor(active, consumer, env=env, mode=mode,
+                             host_tools_sha=host_tools_sha, profile=R4ED_PROFILE)
+
+
+def load_rc7_predecessor(
+    active: Mapping[str, Any], consumer: Mapping[str, str], *,
+    env: Mapping[str, str], mode: str, host_tools_sha: str,
+) -> dict[str, str] | None:
+    return _load_predecessor(active, consumer, env=env, mode=mode,
+                             host_tools_sha=host_tools_sha, profile=RC7_PROFILE)
+
+
+def _load_predecessor(
+    active: Mapping[str, Any], consumer: Mapping[str, str], *,
+    env: Mapping[str, str], mode: str, host_tools_sha: str, profile: FrozenIncidentProfile,
+) -> dict[str, str] | None:
     """Bind the sealer's private proof to this attempt and the original failed producer."""
-    profile = R4ED_PROFILE
-    proof_path = env.get("R4ED_BASELINE_PROOF_PATH", "")
-    authenticated = env.get("R4ED_BASELINE_PROOF_AUTHENTICATED", "")
-    digest = env.get("R4ED_BASELINE_PROOF_SHA256", "")
+    prefix = profile.name.upper()
+    proof_path = env.get(f"{prefix}_BASELINE_PROOF_PATH", "")
+    authenticated = env.get(f"{prefix}_BASELINE_PROOF_AUTHENTICATED", "")
+    digest = env.get(f"{prefix}_BASELINE_PROOF_SHA256", "")
+    if profile is RC7_PROFILE and (
+            str(active.get("release_slug", "")).startswith(f"gha-{profile.deploy_run_id}-")
+            or active.get("release_json_sha256") == RC7_HOST_DIGESTS["release_json_sha256"]):
+        if active.get("source_sha") != profile.source_sha or active.get("release_slug") != profile.release_slug:
+            raise IncidentBaselineError("rc7_ambiguous_baseline")
     if (active.get("source_sha") != profile.source_sha
             and active.get("release_slug") != profile.release_slug):
         if authenticated or digest or (proof_path and os.path.lexists(proof_path)):
-            raise IncidentBaselineError("r4ed_unexpected_proof")
+            raise IncidentBaselineError(f"{profile.name}_unexpected_proof")
         return None
     if (mode != "deploy" or authenticated != "true" or not proof_path
             or host_tools_sha != profile.verifier_host_tools_sha
             or consumer.get("target_sha") == profile.source_sha
             or consumer.get("deploy_run_id") == profile.deploy_run_id):
-        raise IncidentBaselineError("r4ed_proof_out_of_scope")
+        raise IncidentBaselineError(f"{profile.name}_proof_out_of_scope")
     document, raw = _read_closed_json(Path(proof_path), max_bytes=MAX_PROOF_BYTES)
     if _canonical(document) != raw or hashlib.sha256(raw).hexdigest() != digest:
-        raise IncidentBaselineError("r4ed_sealed_input_invalid")
+        raise IncidentBaselineError(f"{profile.name}_sealed_input_invalid")
     proof = validate_frozen_proof(document, consumer, profile=profile)
     incident = proof["incident"]
     validate_frozen_active_baseline(active, incident, profile=profile)
 
     api = _api(env)
     _validate_current_run(api, consumer, env)
+    if profile is RC7_PROFILE:
+        _validate_rc7_consumer_runs(api, consumer)
     run = _run(api, profile.deploy_run_id)
     _assert_run(run, run_id=profile.deploy_run_id, attempt=profile.deploy_attempt,
                 workflow_id=DEPLOY_WORKFLOW_ID, sha=profile.source_sha,
@@ -2151,6 +2365,8 @@ def load_r4ed_predecessor(
     _assert_run_repository(run, path=DEPLOY_WORKFLOW_PATH)
     jobs = _jobs(api, profile.deploy_run_id, profile.deploy_attempt, profile.source_sha)
     _validate_frozen_deploy_jobs(jobs, profile=profile)
+    if profile is RC7_PROFILE:
+        _revalidate_rc7_artifacts(api)
     return incident
 
 
@@ -2176,6 +2392,7 @@ def _parser() -> argparse.ArgumentParser:
         "create-proof", "verify-proof-artifact",
         "create-f39-proof", "verify-f39-proof-artifact",
         "create-e61-proof", "verify-e61-proof-artifact",
+        "create-rc7-proof", "verify-rc7-proof-artifact",
         "create-r4ed-proof", "verify-r4ed-proof-artifact",
     ):
         child = sub.add_parser(name)
@@ -2195,7 +2412,7 @@ def _parser() -> argparse.ArgumentParser:
     verify_f39.add_argument("--artifact-id", required=True, type=int)
     verify_f39.add_argument("--artifact-digest", required=True)
     verify_f39.add_argument("--output-proof", required=True, type=Path)
-    for profile_name in ("e61", "r4ed"):
+    for profile_name in ("e61", "r4ed", "rc7"):
         create_profile = sub.choices[f"create-{profile_name}-proof"]
         create_profile.add_argument("--incident-source-sha", required=True)
         create_profile.add_argument("--host-proof-path", required=True, type=Path)
@@ -2239,7 +2456,7 @@ def main(argv: list[str] | None = None) -> int:
     profile = _profile_for_command(args.command)
     try:
         consumer = validate_consumer_binding(args, env)
-        if (profile is not None and profile.name in {"e61", "r4ed"}
+        if (profile is not None and profile.name in {"e61", "r4ed", "rc7"}
                 and args.incident_source_sha != profile.source_sha):
             raise IncidentBaselineError("incident_source_binding_invalid")
         expected_host_tools_sha = (
@@ -2248,7 +2465,7 @@ def main(argv: list[str] | None = None) -> int:
         if (_SHA_RE.fullmatch(expected_host_tools_sha) is None
                 or args.host_tools_sha != expected_host_tools_sha):
             raise IncidentBaselineError("host_tools_generation_invalid")
-        if args.command in {"create-proof", "create-f39-proof", "create-e61-proof", "create-r4ed-proof"}:
+        if args.command in {"create-proof", "create-f39-proof", "create-e61-proof", "create-r4ed-proof", "create-rc7-proof"}:
             host, host_raw = _read_closed_json(args.host_proof_path, max_bytes=16_384)
             if host_raw != _canonical(host):
                 prefix = f"{profile.name}_" if profile is not None else ""

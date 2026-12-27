@@ -1205,8 +1205,80 @@ class PlatformCiClassifierTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertTrue(host_tools_pin_verification_issues(workflow.replace(marker, "true")))
 
+    def _assert_systemd_c_pr(self) -> None:
+        source = {
+            "platform/tools/platform_release_systemd_state.py",
+            "platform/tests/test_platform_release_systemd_state.py",
+            "platform/docs/deployment-runbook.md",
+        }
+        pin = {"platform/contracts/host_tools_pin.json"}
+        release = {
+            ".github/workflows/platform-production-deploy.yml",
+            "platform/tools/platform_candidate_baseline_materializer.py",
+            "platform/tools/platform_candidate_baseline_materializer.sh",
+            "platform/tools/platform_incident_deploy_baseline.py",
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
+            "platform/tests/test_platform_incident_deploy_baseline.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/docs/deployment-runbook.md",
+        }
+        self.assertTrue(is_host_tools_c_pr(sorted(source)))
+        for path in source:
+            with self.subTest(path=path):
+                self.assertFalse(is_host_tools_c_pr(sorted(source - {path})))
+                self.assertFalse(is_host_tools_c_pr([*sorted(source), path]))
+        for extra in (
+            pin | release | HOST_TOOLS_C_PR_PROOF | HOST_TOOLS_C_PR_COMPANIONS
+            | HOST_TOOLS_C_PR_REQUIRED | {"AGENTS.md", "platform/apps/other.py", "platform/docs/other.md"}
+        ) - source:
+            with self.subTest(extra=extra):
+                self.assertFalse(is_host_tools_c_pr(sorted(source | {extra})))
+
+        for event in ("pull_request", "push"):
+            for paths in (source, release):
+                with self.subTest(event=event, paths=paths):
+                    manifest = classify(sorted(paths), event=event, branch="dev", target_sha=self.TARGET_SHA)
+                    validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
+                    self.assertEqual(manifest["class"], "full")
+                    self.assertEqual(manifest["expected_gates"], list(FULL_GATE_IDS))
+                    self.assertFalse(manifest["fallback"])
+                    self.assertEqual(manifest["runtime_sensitive"], paths == release)
+                    self.assertEqual(manifest["deployable"], paths == release and event == "push")
+                    with tempfile.TemporaryDirectory() as temporary:
+                        output = Path(temporary) / "output"
+                        _write_github_output(output, manifest)
+                        flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(flags["host_tools_c_bootstrap_only"], str(paths == source).lower())
+                    self.assertEqual(flags["host_tools_c_pr_only"], str(paths == source and event == "pull_request").lower())
+                    if event == "push":
+                        auto = self._run_auto_deploy_manifest_contract(manifest)
+                        self.assertEqual(auto["route_candidate_packaging_only"], str(paths == source).lower())
+                        self.assertEqual(auto["route_deployable"], str(paths == release).lower())
+
+        # An already deployed baseline fix leaves only recovery paths in C+P.
+        # Never absorb an outstanding deployment into a source proof.
+        for latest, cumulative, no_op in (
+            (source, source, True),
+            (pin, source | pin, True),
+            (source, release | source, False),
+            (pin, release | source | pin, False),
+        ):
+            with self.subTest(latest=latest, cumulative=cumulative):
+                push = classify(sorted(latest), event="push", branch="dev", target_sha=self.TARGET_SHA)
+                route = classify_cumulative_baseline(push, sorted(cumulative), expected_target_sha=self.TARGET_SHA)
+                self.assertEqual(validate_cumulative_reconcile_route(route), {
+                    "no_op": no_op, "runtime_required": not no_op,
+                })
+        historical = classify_cumulative_baseline_paths(
+            sorted(HOST_TOOLS_C_PR_PROOF | source), target_sha=self.TARGET_SHA,
+        )
+        self.assertTrue(historical["deployable"])
+
     def test_candidate_packaging_is_full_ci_but_non_deployable_for_pr_and_push(self) -> None:
         self._assert_nonactivating_c_pr()
+        self._assert_systemd_c_pr()
         candidate_files = {
             ".github/workflows/platform-host-tools-candidate.yml",
             ".github/workflows/platform-codex-archive-retention-build.yml",
