@@ -3,17 +3,17 @@ from __future__ import annotations
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from itertools import permutations
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import String, any_, cast, delete, event, func, select, update
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import with_loader_criteria
 
 from apps.platform_api.app.api.routes.tournaments import (
     build_tournament_bracket_response,
@@ -54,10 +54,50 @@ from python_packages.platform_infra.models import (
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
 
+def _assignment_guards(run, *, other_only: bool = False):
+    source = player_commitments._assignment_roster(run)
+    original = source.subquery()
+    outer = (
+        select(
+            func.count(func.distinct(original.c.user_id)),
+            func.count(PlayerTournamentCommitment.id),
+        )
+        .select_from(original)
+        .outerjoin(
+            PlayerTournamentCommitment,
+            (PlayerTournamentCommitment.user_id == original.c.user_id)
+            & PlayerTournamentCommitment.released_at.is_(None)
+            & PlayerTournamentCommitment.commitment_period.overlaps(original.c.commitment_period),
+        )
+    )
+    roster = source.cte()
+    users = select(roster.c.user_id)
+    active = select(PlayerTournamentCommitment.user_id).where(
+        PlayerTournamentCommitment.released_at.is_(None),
+        player_commitments.commitment_overlaps(PlayerTournamentCommitment, run.tournament_id),
+    )
+    size = select(func.count(func.distinct(roster.c.user_id))).scalar_subquery()
+    statements = {
+        "outer": outer,
+        "intersect": select(size, users.intersect(active).exists()),
+        "array": player_commitments._assignment_guard(run),
+    }
+    if other_only:
+        # Simulate the last uncommitted roster on the read-only post-lock
+        # fixture. Keep this exclusion out of all production decisions.
+        other = with_loader_criteria(
+            PlayerTournamentCommitment, PlayerTournamentCommitment.tournament_id != run.tournament_id
+        )
+        return {key: stmt.options(other) for key, stmt in statements.items()}
+    return statements
+
+
 async def compare_assignment_guards(
-    session: AsyncSession, tournament_id: str, *, after_lock: bool, order: int
+    session: AsyncSession, tournament_id: str, *, after_lock: bool, order: int, other_only: bool = False
 ) -> dict[str, float]:
     """Compare read-only guards on one disposable 64-team fixture snapshot."""
+    if other_only and not after_lock:
+        raise ValueError("The other-commitments diagnostic requires a locked fixture")
     run = (await session.execute(
         select(TournamentDeadlockAssignmentRun.id, TournamentDeadlockAssignmentRun.tournament_id)
         .where(
@@ -65,30 +105,14 @@ async def compare_assignment_guards(
             TournamentDeadlockAssignmentRun.status == ("locked" if after_lock else "published"),
         )
     )).one()
-    roster = player_commitments._assignment_roster(run).cte()
-    users = select(roster.c.user_id)
-    active = select(PlayerTournamentCommitment.user_id).where(
-        PlayerTournamentCommitment.released_at.is_(None),
-        player_commitments.commitment_overlaps(PlayerTournamentCommitment, tournament_id),
-    )
-    size = select(func.count(func.distinct(roster.c.user_id))).scalar_subquery()
-    user_ids = cast(
-        select(func.array_agg(roster.c.user_id)).scalar_subquery(), ARRAY(String(36))
-    )
-    statements = {
-        "outer": player_commitments._assignment_guard(run),
-        "intersect": select(size, users.intersect(active).exists()),
-        "array": select(size, active.where(
-            PlayerTournamentCommitment.user_id == any_(user_ids)
-        ).exists()),
-    }
+    statements = _assignment_guards(run, other_only=other_only)
     orders = tuple(permutations(statements))
     timings = {}
     for arm in orders[order % len(orders)]:
         started = perf_counter()
         count, conflict = (await session.execute(statements[arm])).one()
         timings[arm] = (perf_counter() - started) * 1000
-        if count != 448 or bool(conflict) != after_lock:
+        if count != 448 or bool(conflict) != (after_lock and not other_only):
             raise AssertionError("Unexpected disposable roster or commitment state")
     return timings
 
@@ -496,10 +520,70 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
     async def _check_concurrent_locks(self) -> None:
         fixtures = [await self._published_wave(key) for key in ("a", "b")]
         await self._check_assignment_eligibility(fixtures)
+        await self._check_commitment_guard(fixtures)
         barrier = asyncio.Barrier(2)
         async with asyncio.timeout(90), asyncio.TaskGroup() as group:
             for fixture in fixtures:
                 group.create_task(self._check_handoff(fixture, barrier))
+
+    async def _check_commitment_guard(self, fixtures) -> None:
+        tournament_id, run_id, users = await self._seed_materialized_run()
+        now = datetime.now(UTC)
+        async with session_factory()() as session:
+            tournament = await session.get(Tournament, tournament_id, with_for_update=True)
+            run = await session.get(TournamentDeadlockAssignmentRun, run_id, with_for_update=True)
+            await player_commitments.lock_commitment_users(session, users)
+
+            async def check(overlaps, *, other_only=False):
+                await session.flush()
+                for arm, statement in _assignment_guards(run, other_only=other_only).items():
+                    count, conflict = (await session.execute(statement)).one()
+                    self.assertEqual(count, 7, arm)
+                    self.assertEqual(conflict, overlaps if arm == "outer" else bool(overlaps), arm)
+
+            # An empty roster has a NULL array. It cannot match any commitment.
+            missing = SimpleNamespace(id=new_uuid(), tournament_id=tournament_id)
+            self.assertEqual((await session.execute(
+                player_commitments._assignment_guard(missing)
+            )).one(), (0, False))
+
+            # Two one-day commitments for one member on January 2 and 4 in
+            # Moscow. Both overlap an unscheduled tournament.
+            for (cup, source, _, _), day in zip(fixtures, (1, 3), strict=True):
+                await session.execute(update(Tournament).where(Tournament.id == cup).values(
+                    starts_at=datetime(2034, 1, day, 21, tzinfo=UTC),
+                ))
+                session.add(PlayerTournamentCommitment(
+                    tournament_id=cup, assignment_run_id=source, user_id=users[0],
+                    team_id="1", team_name="Other", activated_at=now,
+                ))
+            await check(2)
+            tournament.starts_at = datetime(2034, 1, 2, 21, tzinfo=UTC)
+            await check(0)
+            tournament.ends_on = date(2034, 1, 4)
+            await check(1)
+            with self.assertRaises(player_commitments.PlayerCommitmentConflict):
+                await activate_materialized_assignment(
+                    session, run_row=run, activated_at=now, member_count=7,
+                )
+            await player_commitments.release_active_commitments(
+                session, tournament_id=fixtures[1][0], released_at=now,
+                release_reason="team_eliminated",
+            )
+            await check(0)
+
+            # Only the synthetic diagnostic may ignore this partial roster.
+            session.add(PlayerTournamentCommitment(
+                tournament_id=tournament_id, assignment_run_id=run_id, user_id=users[0],
+                team_id="1", team_name="The Normalized Five", activated_at=now,
+            ))
+            await check(0, other_only=True)
+            await check(1)
+            self.assertEqual(await activate_materialized_assignment(
+                session, run_row=run, activated_at=now, member_count=7,
+            ), 6)
+            await check(7)
+            await session.rollback()
 
     async def _check_handoff(self, fixture, barrier: asyncio.Barrier) -> None:
         tournament_id, run_id, users, expected = fixture

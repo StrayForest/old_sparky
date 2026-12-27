@@ -16,6 +16,7 @@ from starlette.responses import Response
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.services import (
     bracket_transport,
+    player_commitments,
     tournament_workspace_access as workspace_access,
 )
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
@@ -213,6 +214,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertIn("RETURNING", sql)
         with self.subTest("join writes bind only the current participant and slot"):
             await self._check_participant_statements()
+        with self.subTest("first-lock count and overlapping commitments share one roster"):
+            self._check_assignment_guard_sql()
 
         session.execute.return_value = SimpleNamespace(first=lambda: ("match", None))
         match = await tournament_routes.match_and_latest_other_round_or_404(
@@ -223,6 +226,25 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         sql = " ".join(str(query.compile(dialect=postgresql.dialect())).split())
         self.assertIn("round_number DESC LIMIT", sql)
         self.assertNotIn("count(", sql)
+
+    def _check_assignment_guard_sql(self) -> None:
+        previous = None
+        for key in ("first", "second"):
+            run = SimpleNamespace(id=f"run-{key}", tournament_id=f"cup-{key}")
+            statement = player_commitments._assignment_guard(run)
+            compiled = statement.compile(dialect=postgresql.dialect())
+            sql = " ".join(str(compiled).split())
+            self.assertEqual(sql.count("FROM platform.tournament_team_members"), 1)
+            self.assertIn("count(distinct(", sql)
+            self.assertIn("EXISTS (SELECT", sql)
+            self.assertIn("released_at IS NULL", sql)
+            self.assertIn("commitment_period &&", sql)
+            self.assertIn("user_id = ANY (CAST((SELECT array_agg(", sql)
+            self.assertNotIn("player_tournament_commitments.tournament_id !=", sql)
+            self.assertCountEqual(compiled.params.values(), [run.tournament_id] * 3 + [run.id])
+            if previous is not None:
+                self.assertEqual(sql, previous)
+            previous = sql
 
     async def _check_participant_statements(self) -> None:
         session = AsyncMock()

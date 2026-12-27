@@ -132,8 +132,15 @@ cycles through six permutations. Widths 1, 5, 10 and 20 have 6, 2, 1 and
 The first batch may include compilation and pool warmup. No cache is
 flushed. Measurements share the runner and include contention between
 candidates. Report peak concurrent comparisons and checkout separately.
-A mismatch, 15-second statement timeout or 240-second boundary timeout
-fails the wave. These queries measure the guard alone.
+Before post-lock timings, one grouped read must verify exactly the 20
+fixture tournament IDs with 448 active commitments each. Any mismatch
+fails the wave. The synthetic `other` comparison repeats the locked widths and order with
+the target tournament excluded from every active-commitment relation.
+Expect 8,512 active commitments from other tournaments and no player
+conflict. This approximates a large population without a match. Keep it
+separate from first-lock measurements. Both post-lock cohorts share one
+240-second timeout. A mismatch, 15-second statement timeout or 240-second
+boundary timeout fails the wave. These queries measure the guard alone.
 
 The test API also reports each real lock's first 64 cursor durations by
 completion ordinal and allowlisted SQLAlchemy execution label. Treat
@@ -148,20 +155,29 @@ for recovery. All ETag and graph checks remain mandatory. Logical arrivals
 follow a fixed clock with minimum spacing of three quarters of an interval.
 The step summary includes mean/p50/p90/p95/p99/max for generator launch lag
 and logical duration through validation, including retries. Start rate
-uses first to last start. Validated throughput includes the final drain.
+uses first to last start. For a single deferred read this rate is unavailable.
+Only the rate check needs two starts. All other guards still apply.
+Validated throughput includes the final drain.
 Only validated reads enter that duration distribution. Report failed and
 cancelled intervals separately. API p95 samples follow the column order
 above. Distinct hosted-only markers `initial_step_0` through `initial_step_11`
 exclude late logs from subsequent steps, including recovery.
 
-Any HTTP error, start rate below 95% of target, p95 above one second or
-launch lag above 100 ms stops escalation. Complete remaining reads at 5/s
-and label the reduced steps separately. Pressure at 5/s, during recovery or backoff,
-launch lag above one second, 128 outstanding calls at the next arrival,
-an unhandled read error or a step exceeding its schedule by 15 seconds
-fails the wave. Report unconfirmed operations on interruption. A successful
-cleanup after backoff provides no evidence for skipped rates. The unchanged
-165-minute runner deadline bounds both waves and cleanup.
+Stop escalation on any HTTP error, start rate below 95% of target,
+validated-read p95 above one second, launch lag above 100 ms or launch lag
+p95 above 50 ms. Eight consecutive starts over 100 ms late also interrupt
+the current step. Drain and validate every started read, then schedule
+only the unstarted suffix at 5/s under a distinct `_tail` marker. Report
+these deferred reads separately from unconfirmed attempts. Run later
+steps and recovery at 5/s, retaining the skipped target in the summary.
+Never credit a partial, pressured or skipped rate. Require exactly 10,000
+validated logical reads and zero unconfirmed across the whole phase.
+
+Pressure at 5/s, during recovery or backoff, launch lag above one second,
+128 outstanding calls at the next arrival, an unhandled read error or any
+step exceeding its schedule by 15 seconds fails the wave. A backoff step
+has the same guards. For example, 2,800 reads at 5/s have a 575-second
+deadline. The 165-minute runner deadline still bounds both waves and cleanup.
 
 To abort, run `gh run cancel "$run_id" --repo "$repo"`. On failure, inspect
 the last phase, HTTP status counts and reported adapter or QA source lines at

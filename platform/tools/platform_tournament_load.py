@@ -423,8 +423,13 @@ async def compare_guards(tournament_ids, diagnostics, *, after_lock):
     from tests.test_platform_tournament_teams import compare_assignment_guards
 
     labels = ("outer", "intersect", "array")
-    offset = 0
-    async with asyncio.timeout(240):
+
+    async def configure_snapshot(db):
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        await db.execute(text("SET LOCAL statement_timeout = '15s'"))
+
+    async def cohort(state):
+        offset = 0
         for width, repeats in ((1, 6), (5, 2), (10, 1), (20, 1)):
             active = peak = 0
             checkout, samples = [], {key: [] for key in labels}
@@ -435,13 +440,12 @@ async def compare_guards(tournament_ids, diagnostics, *, after_lock):
                     start = time.monotonic()
                     await db.connection()
                     checkout.append((time.monotonic() - start) * 1000)
-                    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-                    await db.execute(text("SET LOCAL statement_timeout = '15s'"))
+                    await configure_snapshot(db)
                     active += 1
                     peak = max(peak, active)
                     try:
                         costs = await compare_assignment_guards(
-                            db, tournament_id, after_lock=after_lock, order=order,
+                            db, tournament_id, after_lock=after_lock, order=order, other_only=state == "other",
                         )
                     finally:
                         active -= 1
@@ -460,11 +464,32 @@ async def compare_guards(tournament_ids, diagnostics, *, after_lock):
                         group.create_task(compare(offset + index, tournament_ids[index]))
                 offset += width
             diagnostics.append(
-                f"Guard {'locked' if after_lock else 'published'} width {width}, peak comparisons {peak}, "
+                f"Guard {state} width {width}, peak comparisons {peak}, "
                 f"triples {len(checkout)}, elapsed {time.monotonic() - start:.2f}s. "
                 f"Checkout ms {latency_summary(checkout)}. "
                 + " ".join(f"{key} ms {latency_summary(samples[key])}." for key in labels)
             )
+
+    async with asyncio.timeout(240):
+        if after_lock:
+            expected = dict.fromkeys(tournament_ids, FULL.teams * 7)
+            if len(tournament_ids) != FULL.tournaments or len(expected) != FULL.tournaments:
+                raise RuntimeError("Unexpected guard tournament population")
+            async with session_factory()() as db, db.begin():
+                await configure_snapshot(db)
+                result = await db.execute(text(
+                    "SELECT tournament_id, count(*) FROM platform.player_tournament_commitments "
+                    "WHERE released_at IS NULL GROUP BY tournament_id"
+                ))
+                if dict(result.all()) != expected:
+                    raise RuntimeError("Unexpected active guard commitments")
+            diagnostics.append(
+                f"Verified {len(expected)} locked tournaments, {FULL.teams * 7} active commitments each, "
+                f"{(len(expected) - 1) * FULL.teams * 7} peer commitments."
+            )
+        await cohort("locked" if after_lock else "published")
+        if after_lock:
+            await cohort("other")
 
 
 @dataclass
@@ -479,6 +504,7 @@ class BracketStep:
     attempts: int = 0
     errors: int = 0
     completed: int = 0
+    deferred: int = 0
     elapsed: float = 0
 
     async def run(self, items, read, *, clock=time.monotonic, sleep=asyncio.sleep):
@@ -507,32 +533,45 @@ class BracketStep:
                     await sleep(max(0, earliest - clock()))
                     if clock() - due > 1 or index - len(self.durations) >= FULL.concurrency:
                         raise RuntimeError("Bracket arrival schedule stalled")
+                    # Preserve the hard stop above, but drain outstanding reads
+                    # before growing a sustained generator backlog any further.
+                    if len(self.delays) >= 8 and min(self.delays[-8:]) > 100:
+                        self.deferred = len(items) - index
+                        break
                     group.create_task(launch(item, due))
                     await sleep(0)
         finally:
             self.elapsed = clock() - started
 
     @property
-    def launch_rate(self):
-        span = self.starts[-1] - self.starts[0] if self.starts else 0
+    def launch_rate(self) -> float | None:
+        if len(self.starts) < 2:
+            return None
+        span = self.starts[-1] - self.starts[0]
         return (len(self.starts) - 1) / span if span > 0 else 0
 
     def pressure(self):
         from tools.platform_production_qa import percentile
 
+        rate = self.launch_rate
         return (
-            self.errors or self.launch_rate < 0.95 * self.rate
+            self.errors or (rate is not None and rate < 0.95 * self.rate)
             or not self.durations or percentile(self.durations, 95) > 1000
             or max(self.delays, default=0) > 100
+            or not self.delays or percentile(self.delays, 95) > 50
         )
 
     def summary(self, name, planned):
         goodput = self.completed / self.elapsed if self.elapsed else 0
-        retries = self.attempts - len(self.starts) if self.completed == planned else "unknown"
+        scheduled = planned - self.deferred
+        rate = self.launch_rate
+        actual = f"{rate:.2f}/s" if rate is not None else "unavailable"
+        retries = self.attempts - len(self.starts) if self.completed == scheduled else "unknown"
         return (
-            f"{name} target {self.rate}/s, actual {self.launch_rate:.2f}/s, validated {goodput:.2f}/s, "
+            f"{name} target {self.rate}/s, actual {actual}, validated {goodput:.2f}/s, "
             f"planned/started/validated/unconfirmed {planned}/{len(self.starts)}/{self.completed}/"
-            f"{planned - self.completed}, attempts/errors/retries {self.attempts}/{self.errors}/{retries}, "
+            f"{scheduled - self.completed}, deferred {self.deferred}, "
+            f"attempts/errors/retries {self.attempts}/{self.errors}/{retries}, "
             f"peak {self.peak}, elapsed {self.elapsed:.2f}s, "
             f"launch lag ms {latency_summary(self.delays)}, validated-read interval ms "
             f"{latency_summary(self.durations)}, partial n={len(self.partial)} ms {latency_summary(self.partial)}."
@@ -604,7 +643,6 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             return results, checked
 
         async def lifecycle_initial_reads(self, items, read, bounded_map):
-            nonlocal step
             if shape != FULL:
                 return await super().lifecycle_initial_reads(items, read, bounded_map)
             if len(items) != sum(count for _, _, count in BRACKET_STEPS):
@@ -613,29 +651,56 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             cohorts = [items[i:i + shape.players] for i in range(0, len(items), shape.players)]
             items = [item for row in zip(*cohorts, strict=True) for item in row]
             offset = 0
-            backing_off = False
-            for index, (name, rate, count) in enumerate(BRACKET_STEPS):
-                if backing_off:
-                    name, rate = ("backoff" if name == "measure" else "recovery"), 5
-                step = BracketStep(rate, marker=f"initial_step_{index}")
+            validated = 0
+
+            async def batch(name, rate, count, marker):
+                nonlocal step, offset, validated
+                step = BracketStep(rate, marker=marker)
                 start = len(self.system_sampler.samples)
                 server_start = server.begin_step(step.marker)
                 try:
                     await step.run(items[offset:offset + count], read)
-                    if step.completed != count or step.attempts != count + step.errors:
+                    if (
+                        step.completed != count - step.deferred or step.completed != len(step.starts)
+                        or step.partial or step.attempts != step.completed + step.errors
+                    ):
                         raise RuntimeError("Incomplete bracket step")
-                    if step.pressure():
-                        if backing_off or rate <= 5 or name == "recovery":
+                    offset += step.completed
+                    if step.deferred or step.pressure():
+                        if rate <= 5 or name == "recovery":
                             raise RuntimeError("Persistent pressure during bracket reads")
-                        backing_off = True
-                        self.diagnostics.append(f"Pressure at {rate}/s. Stopping escalation and reducing to 5/s.")
-                    offset += count
+                        state = "Partial" if step.deferred else "Pressure"
+                        self.diagnostics.append(f"{state} at {rate}/s. No capacity credit. Reducing to 5/s.")
+                        return True, step.deferred
+                    return False, 0
                 finally:
+                    validated += step.completed
                     self.diagnostics.append(
                         step.summary(name, count) + " " + resource_summary(self.system_sampler.samples[start:])
                         + " " + server.step_sql(server_start)
                     )
                     step = None
+
+            backing_off = False
+            try:
+                for index, (name, rate, count) in enumerate(BRACKET_STEPS):
+                    marker = f"initial_step_{index}"
+                    if backing_off:
+                        if name == "measure":
+                            self.diagnostics.append(f"Skipped target {rate}/s for {count} reads. No capacity credit.")
+                            name = "backoff"
+                        await batch(name, 5, count, marker)
+                        continue
+                    backing_off, deferred = await batch(name, rate, count, marker)
+                    if deferred:
+                        await batch("backoff", 5, deferred, marker + "_tail")
+                if offset != len(items):
+                    raise RuntimeError("Incomplete bracket population")
+            finally:
+                self.diagnostics.append(
+                    f"Initial bracket reads planned/validated/unconfirmed "
+                    f"{len(items)}/{validated}/{len(items) - validated}."
+                )
 
         def _client(self, *, reuse: bool):
             client = HostedClient(

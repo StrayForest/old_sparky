@@ -870,6 +870,11 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual((step.completed, step.attempts), (10, 10))
         self.assertAlmostEqual(step.launch_rate, 10)
         self.assertFalse(step.pressure())
+        step.delays = [34] * 10
+        self.assertFalse(step.pressure())
+        step.delays = [77] * 10
+        self.assertTrue(step.pressure())
+        step.delays = [0] * 10
         step.errors = 1
         self.assertTrue(step.pressure())
         self.assertIn("10/10/10/0", step.summary("measure", 10))
@@ -882,6 +887,19 @@ class ProductionQaContractTests(unittest.TestCase):
             await failed.run(range(10), read, clock=lambda: now, sleep=stall)
         self.assertEqual(failed.starts, [])
         self.assertIn("10/0/0/10", failed.summary("measure", 10))
+
+        async def late(seconds):
+            await sleep(seconds + (0.12 if not delayed.starts else 0))
+
+        async def delayed_read(_item):
+            delayed.attempts += 1
+            await asyncio.sleep(0)
+
+        delayed = hosted_load.BracketStep(200)
+        await delayed.run(range(20), delayed_read, clock=lambda: now, sleep=late)
+        self.assertEqual((len(delayed.starts), delayed.completed, delayed.deferred), (8, 8, 12))
+        self.assertEqual(delayed.partial, [])
+        self.assertIn("20/8/8/0, deferred 12", delayed.summary("measure", 20))
 
         async def reject(_item):
             raise RuntimeError("invalid graph")
@@ -923,6 +941,7 @@ class ProductionQaContractTests(unittest.TestCase):
             current.completed = len(batch)
             current.attempts = len(batch)
             current.starts = [i / current.rate for i in range(len(batch))]
+            current.delays = [1] * len(batch)
             current.durations = [1] * len(batch)
             if current.rate == 40:
                 current.errors = 1
@@ -936,7 +955,63 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(launches[:3], [0, 500, 1000])
         self.assertEqual(markers, [f"initial_step_{i}" for i in range(12)])
         self.assertIn("backoff target 5/s", " ".join(adapter.diagnostics))
-        self.assertNotIn("target 60/s", " ".join(adapter.diagnostics))
+        self.assertNotIn("measure target 60/s", " ".join(adapter.diagnostics))
+        self.assertIn("Skipped target 60/s for 840 reads", " ".join(adapter.diagnostics))
+        self.assertIn("Skipped target 200/s for 2800 reads", " ".join(adapter.diagnostics))
+
+        async def interrupted(current, batch, read):
+            if current.rate == 200:
+                current.deferred = len(batch) - 1172
+                batch = batch[:1172]
+            await pace(current, batch, read)
+            current.errors = 0
+            current.attempts = current.completed
+
+        launches.clear()
+        markers.clear()
+        adapter.diagnostics.clear()
+        with patch.object(hosted_load.BracketStep, "run", interrupted):
+            await adapter.lifecycle_initial_reads(list(range(10_000)), read, None)
+        self.assertEqual(launches, [t * 500 + i for i in range(500) for t in range(20)])
+        self.assertEqual(markers[-3:], ["initial_step_10", "initial_step_10_tail", "initial_step_11"])
+        summary = " ".join(adapter.diagnostics)
+        self.assertIn("Partial at 200/s. No capacity credit", summary)
+        self.assertIn("2800/1172/1172/0, deferred 1628", summary)
+        self.assertIn("1628/1628/1628/0", summary)
+        self.assertIn("recovery target 5/s", summary)
+        self.assertIn("10000/10000/0", summary)
+
+        async def one_deferred(current, batch, read):
+            if current.rate == 200:
+                current.deferred = 1
+                batch = batch[:-1]
+                await pace(current, batch, read)
+            else:
+                await interrupted(current, batch, read)
+
+        launches.clear()
+        adapter.diagnostics.clear()
+        with patch.object(hosted_load.BracketStep, "run", one_deferred):
+            await adapter.lifecycle_initial_reads(list(range(10_000)), read, None)
+        self.assertEqual(launches, [t * 500 + i for i in range(500) for t in range(20)])
+        self.assertIn("backoff target 5/s, actual unavailable", " ".join(adapter.diagnostics))
+        tail = hosted_load.BracketStep(5, starts=[1], delays=[1], durations=[10])
+        self.assertIsNone(tail.launch_rate)
+        self.assertFalse(tail.pressure())
+        for field, value in (("errors", 1), ("durations", [1001]), ("delays", [101])):
+            with patch.object(tail, field, value):
+                self.assertTrue(tail.pressure())
+
+        async def failed_backoff(current, batch, read):
+            await interrupted(current, batch, read)
+            if current.marker.endswith("_tail"):
+                current.delays = [101] * len(batch)
+
+        with patch.object(hosted_load.BracketStep, "run", failed_backoff), self.assertRaisesRegex(
+            RuntimeError, "Persistent pressure"
+        ):
+            await adapter.lifecycle_initial_reads(list(range(10_000)), read, None)
+        self.assertIn("10000/9830/170", adapter.diagnostics[-1])
 
     async def _check_hosted_guards(self, adapter):
         from python_packages.platform_infra import db
@@ -946,6 +1021,8 @@ class ProductionQaContractTests(unittest.TestCase):
 
         async def execute(statement):
             queries.append(str(statement))
+            if "GROUP BY tournament_id" in str(statement):
+                return SimpleNamespace(all=active.items)
 
         def session():
             return nullcontext(SimpleNamespace(
@@ -954,6 +1031,7 @@ class ProductionQaContractTests(unittest.TestCase):
 
         comparisons = AsyncMock(return_value={"outer": 9.0, "intersect": 3.0, "array": 1.0})
         identifiers = [f"private-{i}" for i in range(20)]
+        active = dict.fromkeys(identifiers, 448)
         diagnostics = []
         with (
             patch.object(db, "session_factory", return_value=session),
@@ -966,6 +1044,26 @@ class ProductionQaContractTests(unittest.TestCase):
                 "SET LOCAL statement_timeout = '15s'",
             ] * 46)
             self.assertNotIn("private-", " ".join(diagnostics))
+            self.assertFalse(any(call.kwargs["other_only"] for call in comparisons.await_args_list))
+            comparisons.reset_mock()
+            with patch.object(asyncio, "timeout", wraps=asyncio.timeout) as budget:
+                await hosted_load.compare_guards(identifiers, diagnostics, after_lock=True)
+            budget.assert_called_once_with(240)
+            self.assertEqual(sum("WHERE released_at IS NULL GROUP BY tournament_id" in q for q in queries), 1)
+            self.assertIn("8512 peer commitments", " ".join(diagnostics))
+            self.assertNotIn("private-", " ".join(diagnostics))
+            self.assertEqual([call.kwargs["other_only"] for call in comparisons.await_args_list],
+                             [False] * 46 + [True] * 46)
+            self.assertEqual([call.kwargs["order"] for call in comparisons.await_args_list], list(range(46)) * 2)
+            self.assertIn("Guard other width 20", diagnostics[-1])
+            comparisons.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "guard tournament population"):
+                await hosted_load.compare_guards(identifiers[:-1] + [identifiers[0]], diagnostics, after_lock=True)
+            with patch.dict(active, {identifiers[0]: 447, identifiers[1]: 449}), self.assertRaisesRegex(
+                RuntimeError, "active guard commitments"
+            ):
+                await hosted_load.compare_guards(identifiers, diagnostics, after_lock=True)
+            comparisons.assert_not_awaited()
             comparisons.return_value = {"outer": float("nan"), "intersect": 3.0, "array": 1.0}
             with self.assertRaises(ExceptionGroup):
                 await hosted_load.compare_guards(identifiers, diagnostics, after_lock=True)

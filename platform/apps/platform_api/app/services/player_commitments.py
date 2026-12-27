@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Iterable
 
-from sqlalchemy import ColumnElement, Select, String, cast, exists, func, insert, literal, or_, select, update
-from sqlalchemy.dialects.postgresql import Range
+from sqlalchemy import ColumnElement, Select, String, any_, cast, exists, func, insert, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import ARRAY, Range
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.util import AliasedClass
@@ -259,20 +259,20 @@ def _assignment_roster(run_row: TournamentDeadlockAssignmentRun) -> Select:
 
 
 def _assignment_guard(run_row: TournamentDeadlockAssignmentRun) -> Select:
-    roster = _assignment_roster(run_row).subquery()
-    return (
-        select(
-            func.count(func.distinct(roster.c.user_id)),
-            func.count(PlayerTournamentCommitment.id),
-        )
-        .select_from(roster)
-        .outerjoin(
-            PlayerTournamentCommitment,
-            (PlayerTournamentCommitment.user_id == roster.c.user_id)
-            & PlayerTournamentCommitment.released_at.is_(None)
-            & PlayerTournamentCommitment.commitment_period.overlaps(roster.c.commitment_period),
-        )
+    # Read the normalized roster once for both checks. A join can rescan the
+    # active commitments for every member. Only existence matters here, even
+    # when a long tournament overlaps multiple commitments for one player.
+    roster = _assignment_roster(run_row).cte()
+    size = select(func.count(func.distinct(roster.c.user_id))).scalar_subquery()
+    user_ids = cast(
+        select(func.array_agg(roster.c.user_id)).scalar_subquery(), ARRAY(String(36))
     )
+    active = select(PlayerTournamentCommitment.user_id).where(
+        PlayerTournamentCommitment.released_at.is_(None),
+        commitment_overlaps(PlayerTournamentCommitment, run_row.tournament_id),
+        PlayerTournamentCommitment.user_id == any_(user_ids),
+    )
+    return select(size, active.exists())
 
 
 async def activate_materialized_assignment(
@@ -286,14 +286,14 @@ async def activate_materialized_assignment(
 
     # Keep conflict diagnostics and partial repair on the idempotent path.
     # An ordinary first lock needs neither roster rows nor generated IDs back.
-    roster_size, active_count = (
+    roster_size, has_active_commitment = (
         await db_session.execute(
             _assignment_guard(run_row).execution_options(assignment_lock_stage="guard")
         )
     ).one()
     if roster_size != member_count:
         raise TournamentWorkflowError("The materialized roster does not match the assignment.")
-    if active_count:
+    if has_active_commitment:
         created = await create_assignment_commitments(
             db_session, run_row=run_row, activated_at=activated_at
         )

@@ -84,6 +84,13 @@
   Only unchanged inputs and matching published rows permit reuse. It
   verifies complete, eligible teams before committing the normalized members
   and seeding the bracket in the same transaction.
+- Before inserting commitments the service reads the normalized roster for
+  the locked tournament and run in a common table expression. The same
+  statement counts distinct users and checks whether any ID in the roster
+  array has an active commitment overlapping the tournament period. An empty
+  roster counts as zero. A count mismatch aborts. Any overlap, including a
+  commitment for this run, takes the existing conflict and partial repair
+  path. Otherwise the ordered insert must return the expected count.
 - Migration `20261226_0059` adds `ends_on` to tournaments and their catalog
   projection. PostgreSQL generates the tournament's `commitment_period`
   daterange from the [Moscow calendar rules](product-reference.md#tournament-contract).
@@ -338,6 +345,18 @@ captain entries, teams, members, date guard, commitment insertion and match
 locks. A label covers the timed statement only. Unlabelled work, including
 automatic ORM flushes, stays separate. The labels carry no SQL text,
 parameters or identifiers.
+
+The [isolated guard comparison](https://github.com/StrayForest/old_sparky/actions/runs/52029612578/job/160872639439)
+completed before a later bracket read failed. With 8,960 active commitments
+including the checked roster, the array query had the lowest mean at all four
+widths. At width 20 the outer join, intersection and array averaged 2,009.41,
+61.57 and 40.32 ms respectively. The array maximum was 341.04 ms versus
+148.36 ms for intersection. Before any locks, outer join and array means
+were 2.80 and 3.18 ms at width 1, 4.40 and 4.68 ms at 5, 17.97 and 22.49 ms
+at 10, and 13.21 and 12.63 ms at 20. The actual first-lock guard averaged
+42.62 ms with the outer join. The [separate synthetic comparison](isolated-tournament-load.md)
+excludes this tournament to model 8,512 other commitments with no matching
+player. None of these query timings establishes end-to-end lock latency.
 
 The bounded authenticated-read admission controller is process-local and
 disabled in the baseline. When explicitly enabled for an A/B, it admits only
