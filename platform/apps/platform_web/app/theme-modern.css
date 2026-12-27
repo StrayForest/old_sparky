@@ -55,6 +55,7 @@
   --cyan: var(--ui-secondary);
   --header-h: 72px;
   --page-max: 1680px;
+  --hero-min-height: 126px;
   --hero-title-size: 42px;
   --card-h: 300px;
   --card-banner-h: 100px;
@@ -428,7 +429,7 @@ body {
 }
 
 .hero-inner {
-  min-height: 126px;
+  min-height: var(--hero-min-height);
   padding-top: 34px;
   padding-bottom: 22px;
 }
@@ -1904,6 +1905,21 @@ a.tournament-card:focus-visible {
 
 .home-loading-grid {
   grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+/* The main padding leaves room for the footer shadow below the viewport. */
+.patch-page-skeleton {
+  min-height: calc(100vh - var(--header-h) - var(--hero-min-height));
+}
+
+@media (min-width: 521px) {
+  .hero-wrap:has(+ .patch-page-main > .patch-page-skeleton) .hero-inner {
+    padding-bottom: 12px;
+  }
+
+  .hero-wrap:has(+ .patch-page-main > .patch-page-skeleton) .hero-subtitle {
+    margin-bottom: 0;
+  }
 }
 
 .home-loading-grid span,

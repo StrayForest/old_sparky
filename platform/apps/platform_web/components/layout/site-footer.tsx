@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ExternalLink } from "lucide-react";
 import { BrandMark } from "@/components/layout/brand-mark";
+import { IntentLink } from "@/components/layout/intent-link";
 import { useI18n } from "@/components/i18n-provider";
 
 const platformLinks = [
@@ -42,13 +43,13 @@ export function SiteFooter() {
       <div className="site-footer-inner">
         <div className="site-footer-grid">
           <section className="site-footer-brand" aria-labelledby="site-footer-brand-title">
-            <Link className="footer-brand-link" href="/" aria-label="Old Sparky Arena — главная">
+            <IntentLink className="footer-brand-link" href="/" aria-label="Old Sparky Arena — главная">
               <BrandMark />
               <span className="brand-text">
                 <span className="brand-title" id="site-footer-brand-title">OLD SPARKY</span>
                 <span className="brand-sub">ARENA</span>
               </span>
-            </Link>
+            </IntentLink>
             <p>{t("footer.description")}</p>
           </section>
 
@@ -57,7 +58,11 @@ export function SiteFooter() {
             <ul>
               {platformLinks.map((item) => (
                 <li key={item.href}>
-                  <Link href={item.href} prefetch={item.href === "/tournaments/new" ? false : undefined}>{t(item.labelKey)}</Link>
+                  {item.href === "/tournaments/new" ? (
+                    <Link href={item.href} prefetch={false}>{t(item.labelKey)}</Link>
+                  ) : (
+                    <IntentLink href={item.href}>{t(item.labelKey)}</IntentLink>
+                  )}
                 </li>
               ))}
             </ul>

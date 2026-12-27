@@ -864,7 +864,41 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   await expectNoHorizontalOverflow(page);
   await savePatchCardScreenshot(locketSection, "item-reference-desktop.png", artifactDirectory);
 
-  await page.goto("/patches/synthetic-format");
+  let releasePatch!: () => void;
+  const heldPatch = new Promise<void>((resolve) => { releasePatch = resolve; });
+  await page.route("**/api/v1/content/patches/synthetic-format", async (route) => {
+    await heldPatch;
+    await route.fallback();
+  });
+  const main = page.locator(".patch-page-main");
+  const mainTop = () => main.evaluate((element) => element.getBoundingClientRect().top);
+  const pendingPositions = [];
+  try {
+    await page.goto("/patches/synthetic-format", { waitUntil: "domcontentloaded" });
+    await expect(main.getByRole("status", { name: "Загрузка" })).toBeVisible();
+    for (const size of [
+      { width: 393, height: 844 },
+      { width: 820, height: 1100 },
+      { width: 1300, height: 900 },
+      { width: 1440, height: 1000 },
+    ]) {
+      await page.setViewportSize(size);
+      await expect(page.locator(".hero-subtitle")).toBeVisible();
+      await expectNoHorizontalOverflow(page);
+      const footerTop = await page.locator(".site-footer").evaluate((element) => element.getBoundingClientRect().top);
+      // Chromium paints the footer shadow up to 62px above its border.
+      expect(footerTop).toBeGreaterThanOrEqual(size.height + 62);
+      if (size.width > 520) pendingPositions.push({ size, top: await mainTop() });
+    }
+  } finally {
+    releasePatch();
+  }
+  await expect(page.locator(".patch-article")).toBeVisible();
+  await expect(main.getByRole("status")).toHaveCount(0);
+  for (const { size, top } of pendingPositions) {
+    await page.setViewportSize(size);
+    expect(Math.abs(await mainTop() - top)).toBeLessThanOrEqual(1);
+  }
   await expect(page.locator(".patch-ability-description")).toHaveCount(0);
   const syntheticGeneralSection = page.locator(".patch-section.general-patch-section");
   const syntheticContent = syntheticGeneralSection.locator(":scope > .patch-change-content");

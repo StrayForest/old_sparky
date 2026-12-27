@@ -455,6 +455,11 @@ ownership.
 ## Component ownership
 
 - Next.js owns presentation, responsive behavior and browser API calls. It does not own authorization or tournament transitions.
+  Shared header and footer links to public pages, including the brand,
+  enable Next.js prefetching on focus, mouse entry or touch start. Changing
+  the pathname or destination clears that intent in the persistent layout.
+  Account, admin and tournament creation links keep prefetching disabled.
+  Draft and external links use native browser navigation.
 - FastAPI owns HTTP schemas, authentication context and adapter orchestration.
 - Domain/services own permissions, workflow invariants and concurrency rules.
 - SQLAlchemy/Alembic own persistence and expand/contract schema evolution.

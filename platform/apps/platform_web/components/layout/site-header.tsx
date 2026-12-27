@@ -7,6 +7,7 @@ import { PlusCircle, Shield, User } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
 import { BrandMark } from "@/components/layout/brand-mark";
+import { IntentLink } from "@/components/layout/intent-link";
 import { PreparedMedia } from "@/components/media/prepared-media";
 import { navItems } from "@/lib/routes";
 
@@ -71,13 +72,13 @@ export function SiteHeader() {
   return (
     <header className="site-header">
       <div className="header-inner">
-        <Link className={`brand ${MOBILE_BRAND}`} href="/" aria-label={t("header.homeLabel")}>
+        <IntentLink className={`brand ${MOBILE_BRAND}`} href="/" aria-label={t("header.homeLabel")}>
           <BrandMark />
           <span className="brand-text">
             <span className="brand-title">OLD SPARKY</span>
             <span className="brand-sub">ARENA</span>
           </span>
-        </Link>
+        </IntentLink>
 
         <nav className={`nav ${MOBILE_NAV}`} aria-label={t("header.mainNavigation")}>
           {navItems.map((item) => {
@@ -93,9 +94,9 @@ export function SiteHeader() {
               );
             }
             return (
-              <Link key={item.href} className={className} href={item.href}>
+              <IntentLink key={item.href} className={className} href={item.href}>
                 {item.label}
-              </Link>
+              </IntentLink>
             );
           })}
         </nav>

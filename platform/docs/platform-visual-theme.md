@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform web
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-27
 
 ## Ownership
 
@@ -46,6 +46,16 @@ compatibility layer while structural CSS still consumes it.
 - Patch, video and social groups share the main left/right edges and equal
   inter-group spacing. Source images must decode before visual capture.
 - The background image is loaded once on `body`; the hero adds gradients only.
+
+## Patch detail loading
+
+The loading subtitle stays visible and the skeleton announces its status.
+Above 520 px, the subtitle fits the same hero height as a single-line patch
+title. Long titles can wrap. The skeleton reserves the viewport below the
+header and hero, leaving the main padding to keep the footer shadow below the
+fold. The [renderer test](../apps/platform_web/tests/smoke/patch-detail-renderer.spec.ts)
+holds a fixture response to check the footer and compare the main content
+position before and after the article loads.
 
 ## Shared assets and media
 

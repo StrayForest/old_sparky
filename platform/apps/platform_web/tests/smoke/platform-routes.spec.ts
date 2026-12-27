@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import type { Locator, Page, Route, TestInfo } from "@playwright/test";
+import type { Locator, Page, Request as PlaywrightRequest, Route, TestInfo } from "@playwright/test";
 import { validateLiveQaOrigin } from "../support/live-qa-origin";
 
 async function authenticateTestUser(page: Page, extraCookies: Array<{ name: string; value: string }> = []) {
@@ -728,7 +728,7 @@ for (const route of routes) {
   });
 }
 
-test("public navigation does not prefetch auth documents or Turnstile", async ({ page }) => {
+async function guardPublicNavigation(page: Page) {
   let forbiddenRequestCount = 0;
   await page.route("**/*", async (route) => {
     const parsed = new URL(route.request().url());
@@ -749,12 +749,66 @@ test("public navigation does not prefetch auth documents or Turnstile", async ({
     }
     await route.continue();
   });
+  return () => expect(forbiddenRequestCount).toBe(0);
+}
 
+test("public navigation does not prefetch auth documents or Turnstile", async ({ page }) => {
+  const expectNoForbiddenRequests = await guardPublicNavigation(page);
   await page.goto("/");
   await expect(page.getByRole("banner").getByRole("link", { name: "Войти", exact: true })).toBeVisible();
   await page.waitForLoadState("networkidle");
+  expectNoForbiddenRequests();
+});
 
-  expect(forbiddenRequestCount).toBe(0);
+test("public header and footer prefetch only on intent and navigate in the app", async ({ page, hasTouch }) => {
+  const expectNoForbiddenRequests = await guardPublicNavigation(page);
+  // Start directly on the article in a fresh context. The production build
+  // can still be prefetching homepage content when a second navigation starts.
+  const shellPaths = new Set(["/", "/tournaments", "/info", "/privacy", "/terms"]);
+  const requested = new Set<string>();
+  let infoDocuments = 0;
+  const isRsc = (request: PlaywrightRequest) =>
+    request.headers().rsc === "1" || new URL(request.url()).searchParams.has("_rsc");
+  const waitForRsc = (path: string) => page.waitForRequest((request) =>
+    new URL(request.url()).pathname === path && isRsc(request)
+  );
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/info" && request.isNavigationRequest()) {
+      infoDocuments += 1;
+    }
+    if (shellPaths.has(url.pathname) && isRsc(request)) {
+      requested.add(url.pathname);
+    }
+  });
+  await page.goto("/patches/1836506165584438");
+  await expect(page.getByText("Общие изменения").first()).toBeVisible();
+  const brand = page.getByRole("contentinfo").locator(".footer-brand-link");
+  await brand.scrollIntoViewIfNeeded();
+  await expect(brand).toBeInViewport();
+  await page.waitForLoadState("networkidle");
+  expect([...requested]).toEqual([]);
+  expectNoForbiddenRequests();
+
+  await Promise.all([waitForRsc("/"), brand.focus()]);
+  await expect(brand).toBeFocused();
+  await expect.poll(() => [...requested]).toEqual(["/"]);
+
+  const header = page.getByRole("banner");
+  await header.getByRole("link", { name: "Войти", exact: true }).focus();
+  const info = header.getByRole("link", { name: "Инфо", exact: true });
+  await info.scrollIntoViewIfNeeded();
+  await expect(info).toBeInViewport();
+  await Promise.all([
+    waitForRsc("/info"),
+    hasTouch ? info.dispatchEvent("touchstart") : info.hover()
+  ]);
+  await expect.poll(() => [...requested]).toEqual(["/", "/info"]);
+  await Promise.all([page.waitForURL(/\/info$/u), info.press("Enter")]);
+  await expect(page).toHaveURL(/\/info$/u);
+  await expect(page.getByText("Как пользоваться").first()).toBeVisible();
+  expect(infoDocuments).toBe(0);
+  expectNoForbiddenRequests();
 });
 
 test("site footer exposes valid navigation and project attribution", async ({ page }) => {
