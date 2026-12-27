@@ -1657,6 +1657,76 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
                     expected_candidate_exit=1,
                 )
 
+    def _prepare_private_evidence(
+        self, runner_temp: Path, profile_id: str, fixture: dict[str, object],
+    ) -> tuple[Path, dict[str, str]]:
+        # The synthetic client uses a small sample. The private setup and cleanup
+        # receipts must cover the entire legal fixture, including unused sessions.
+        inputs = runner_temp / "external-input"
+        inputs.mkdir(mode=0o700, parents=True)
+        handoff = inputs / "platform-production-external-load-input.json"
+        descriptor = inputs / "fixture-descriptor.json"
+        manifest = runner_temp / "manifest.json"
+        output = runner_temp / "setup-output"
+        public = fixture["input"]
+        population = fixture["manifest"]
+        handoff.write_text(json.dumps({
+            **public, "confirmation": "RUN-PRODUCTION-EXTERNAL-LOAD",
+            "control_email": "fixture-control@example.invalid",
+        }), encoding="ascii")
+        users = population["user_count"]
+        tournaments = population["tournament_count"]
+        manifest.write_text(json.dumps({
+            **population, "users": [{}] * users,
+            "tournaments": [{"user_count": n} for n in population["users_per_tournament"]],
+        }), encoding="ascii")
+        env = {
+            "RUNNER_TEMP": str(runner_temp), "PROFILE_ID": profile_id,
+            "GITHUB_RUN_ID": fixture["run_id"], "GITHUB_RUN_ATTEMPT": fixture["run_attempt"],
+            "SOURCE_GIT_SHA": fixture["runner_sha"], "TARGET_SHA": fixture["runner_sha"],
+            "APP_TARGET_SHA": fixture["app_target_sha"], "TIMEOUT_DIAGNOSTICS": "false",
+            "CPU_DIAGNOSTIC_ONLY": "false", "SSR_CAPACITY_DIAGNOSTIC_ONLY": "false",
+        }
+        # Execute only the workflow's local Python projections. No network,
+        # encryption keys or remote cleanup are involved.
+        describe = _python_block(
+            _run_step("fixture-setup", "Encrypt fixture manifest and write its nonsecret descriptor"),
+            '/usr/bin/python3 - "$RUNNER_TEMP/external-input/platform-production-external-load-input.json"',
+        )
+        setup = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", describe, handoff, manifest, descriptor,
+             env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], env["SOURCE_GIT_SHA"], env["APP_TARGET_SHA"]],
+            cwd=REPOSITORY_ROOT, env=env | {"GITHUB_OUTPUT": str(output)},
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        proof = output.read_text(encoding="ascii").strip()
+        self.assertRegex(proof, r"^private_ready_descriptor=[0-9a-f]{64}:[0-9a-f]{64}$")
+        env["PRIVATE_READY_DESCRIPTOR"] = proof.split("=", 1)[1]
+        self.assertEqual(env["PRIVATE_READY_DESCRIPTOR"].split(":")[0], hashlib.sha256(descriptor.read_bytes()).hexdigest())
+
+        keys = 2 * users + 7 * tournaments
+        cleanup = {
+            "ok": True, "control_account_preserved": True, "markers": 1,
+            "users_deleted": users, "tournaments_deleted": tournaments,
+            "remaining_users": 0, "remaining_tournaments": 0, "remaining_sessions": 0, "remaining_audit_logs": 0,
+            "read_models": {"keys_expected": keys, "keys_deleted": keys, "keys_remaining": 0},
+        }
+        raw = runner_temp / "cleanup-result.json"
+        raw.write_text(json.dumps(cleanup), encoding="ascii")
+        projected = runner_temp / "external-evidence" / "cleanup-summary.json"
+        projected.parent.mkdir(mode=0o700)
+        project = _python_block(
+            _run_step("fixture-finalize", "Exact cleanup of external fixture"), "project_cleanup_summary() {",
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", project, raw, projected],
+            cwd=REPOSITORY_ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(projected.read_text(encoding="ascii")), cleanup)
+        return descriptor, env
+
     def _exercise_deferred_pipeline(
         self,
         profile_id: str,
@@ -2121,7 +2191,7 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
             artifact_dir = root / "candidate-artifacts"
             artifact_dir.mkdir()
             receipt_path = artifact_dir / "load-status.json"
-            input_path = root / "external-input.json"
+            runner_temp = root / "runner"
             input_payload = _fixture_descriptor(
                 runner_sha=SOURCE_SHA,
                 app_sha=app_target_sha,
@@ -2129,8 +2199,7 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
                 attempt="1",
                 binding=source_binding,
             )
-            input_path.write_text(json.dumps(input_payload) + "\n", encoding="ascii")
-            input_path.chmod(0o600)
+            input_path, evidence_env = self._prepare_private_evidence(runner_temp, profile_id, input_payload)
             receipt_script = _python_block(
                 load_step,
                 '/usr/bin/python3 - "$artifact_dir/load-status.json"',
@@ -2202,20 +2271,14 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
             )
 
             # Run the actual YAML sanitizer over the exact public evidence set.
-            runner_temp = root / "runner"
             client = runner_temp / "external-client"
             evidence = runner_temp / "external-evidence"
             client.mkdir(parents=True)
-            evidence.mkdir(parents=True)
             (client / "external-load.json").write_bytes(report_path.read_bytes())
             (client / "client-raw.log").write_text("CLIENT_RESULT status=complete\n", encoding="utf-8")
             (evidence / "server-observability.json").write_text(observer_path.read_text(encoding="utf-8"), encoding="utf-8")
             (evidence / "timeout-diagnostics.json").write_text('{"schema":1,"enabled":false}\n', encoding="utf-8")
             (evidence / "matrix-summary.json").write_text('{"schema":1,"passed":true}\n', encoding="utf-8")
-            (evidence / "cleanup-summary.json").write_text(
-                '{"schema":1,"ok":true,"control_account_preserved":true}\n',
-                encoding="utf-8",
-            )
             (evidence / "canonical.log").write_text("FINALIZE status=success\n", encoding="utf-8")
             (evidence / "cleanup-canonical.log").write_text("CLEANUP status=success\n", encoding="utf-8")
             github_output = root / "github-output"
@@ -2223,17 +2286,19 @@ class ExternalLoadPendingOriginPipelineTests(unittest.TestCase):
             sanitized = subprocess.run(
                 ["/bin/bash", "-e", "-o", "pipefail", "-c", sanitize_step],
                 cwd=REPOSITORY_ROOT,
-                env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_OUTPUT": str(github_output), "TIMEOUT_DIAGNOSTICS": "false"},
+                env={**os.environ, **evidence_env, "GITHUB_OUTPUT": str(github_output)},
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(sanitized.returncode, 0, sanitized.stderr)
-            self.assertIn("sanitizer_status=0", github_output.read_text(encoding="utf-8"))
+            self.assertEqual(github_output.read_text(encoding="utf-8").strip(), "sanitizer_status=0", sanitized.stderr)
 
             upload_members = [
                 Path(value.replace("${{ runner.temp }}/", ""))
                 for value in publish_step["with"]["path"].splitlines()
             ]
             self.assertIn(Path("external-evidence/cleanup-canonical.log"), upload_members)
+            self.assertIn(Path("external-evidence/cleanup-summary.json"), upload_members)
+            self.assertNotIn(input_path.relative_to(runner_temp), upload_members)
             upload_zip = root / "public-evidence.zip"
             with zipfile.ZipFile(upload_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                 for member in upload_members:
