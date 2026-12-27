@@ -760,8 +760,10 @@ jobs:
       manifest_ready: ${{ steps.fixture-setup.outputs.manifest_ready }}
       supervisor_exit_status: ${{ steps.fixture-setup.outputs.supervisor_exit_status }}
       pre_candidate_cleanup_allowed: ${{ steps.fixture-setup.outputs.pre_candidate_cleanup_allowed }}
+      private_ready_handoff: ${{ steps.validate-setup.outputs.private_ready_handoff }}
       manifest_artifact_id: ${{ steps.publish-manifest.outputs.artifact-id }}
       descriptor_artifact_id: ${{ steps.publish-fixture-descriptor.outputs.artifact-id }}
+      private_ready_descriptor: ${{ steps.describe-fixture.outputs.private_ready_descriptor }}
       lifecycle_manifest_sha256: ${{ steps.validate-manifest.outputs.lifecycle_manifest_sha256 }}
       ssh_cleanup_status: ${{ steps.cleanup-setup-ssh.outputs.ssh_cleanup_status }}
     env:
@@ -940,9 +942,11 @@ jobs:
           rm -f -- "$age_identity"; test ! -e "$age_identity" && test ! -L "$age_identity"
 
       - name: Revalidate external handoff and exact target SHA
+        id: validate-setup
         shell: bash
         env:
           EXPECTED_PROFILE_ID: ${{ inputs.profile_id }}
+          PRIVATE_READY_ELIGIBLE: ${{ github.run_attempt == '1' && inputs.confirmation == 'RUN-PRODUCTION-EXTERNAL-LOAD' && !inputs.timeout_diagnostics && (!inputs.cpu_diagnostic_pair || inputs.profile_id == 'authenticated-page-load-v1') && !inputs.cpu_diagnostic_only && !inputs.ssr_capacity_diagnostic_only }}
           EXPECTED_CPU_DIAGNOSTIC_ONLY: ${{ inputs.cpu_diagnostic_only }}
           EXPECTED_SSR_CAPACITY_DIAGNOSTIC_ONLY: ${{ inputs.ssr_capacity_diagnostic_only }}
           EXPECTED_SSR_WORKLOAD: ${{ inputs.ssr_capacity_workload }}
@@ -951,6 +955,7 @@ jobs:
           set -euo pipefail
           test -f "$RUNNER_TEMP/external-input/platform-production-external-load-input.json" && test ! -L "$RUNNER_TEMP/external-input/platform-production-external-load-input.json"
           /usr/bin/python3 - "$RUNNER_TEMP/external-input/platform-production-external-load-input.json" "$TARGET_SHA" "$RUN_ID" "$APP_TARGET_SHA" <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -1065,6 +1070,17 @@ jobs:
                   raise SystemExit(f"external handoff {key} is malformed")
           if int(payload["users_per_tournament"]) < 14:
               raise SystemExit("external handoff users-per-tournament is below the floor")
+          if os.environ.get("PRIVATE_READY_ELIGIBLE") == "true" and not scheduled_profile:
+              if (os.environ["GITHUB_RUN_ATTEMPT"] != "1" or lifecycle or fixture_kind != "external_load"
+                      or payload.get("confirmation") != "RUN-PRODUCTION-EXTERNAL-LOAD"
+                      or payload.get("timeout_diagnostics") != "false" or "fixture_schedule" in payload):
+                  raise SystemExit("private Ready setup handoff is not eligible")
+              # This proof exists before seeding, even if a descriptor is never produced.
+              public = {key: value for key, value in payload.items() if key not in {"control_email", "confirmation"}}
+              scope = [os.environ["EXPECTED_PROFILE_ID"], run_id, "1", target_sha, app_target_sha, public]
+              digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+                  print("private_ready_handoff=" + digest, file=output)
           print("external handoff accepted for exact target SHA")
           PY
 
@@ -1133,6 +1149,7 @@ jobs:
         id: fixture-setup
         shell: bash
         env:
+          PRIVATE_READY_HANDOFF: ${{ steps.validate-setup.outputs.private_ready_handoff }}
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
         run: |
@@ -1229,7 +1246,7 @@ jobs:
                 supervisor_exit_status="$supervisor_status"
                 if [[ "$supervisor_status" != 0 ]]; then
                   if [[ "$GITHUB_RUN_ATTEMPT" == 1 \
-                    && ( '${{ inputs.cpu_diagnostic_only }}' == true || '${{ inputs.ssr_capacity_diagnostic_only }}' == true || "${PROFILE_ID:-}" == tournament-lifecycle-10k-v1 ) ]]; then
+                    && ( '${{ inputs.cpu_diagnostic_only }}' == true || '${{ inputs.ssr_capacity_diagnostic_only }}' == true || "${PROFILE_ID:-}" == tournament-lifecycle-10k-v1 || "${PRIVATE_READY_HANDOFF:-}" =~ ^[0-9a-f]{64}$ ) ]]; then
                     pre_candidate_cleanup_allowed=1
                   fi
                   break
@@ -1257,7 +1274,7 @@ jobs:
                 if supervisor_status="$(read_supervisor_exit_status "$artifact_dir/supervisor.exit.download")"; then
                   supervisor_exit_status="$supervisor_status"
                   if [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$supervisor_status" != 0 \
-                    && ( '${{ inputs.cpu_diagnostic_only }}' == true || '${{ inputs.ssr_capacity_diagnostic_only }}' == true || "${PROFILE_ID:-}" == tournament-lifecycle-10k-v1 ) ]]; then
+                    && ( '${{ inputs.cpu_diagnostic_only }}' == true || '${{ inputs.ssr_capacity_diagnostic_only }}' == true || "${PROFILE_ID:-}" == tournament-lifecycle-10k-v1 || "${PRIVATE_READY_HANDOFF:-}" =~ ^[0-9a-f]{64}$ ) ]]; then
                     pre_candidate_cleanup_allowed=1
                   fi
                 else
@@ -1376,6 +1393,7 @@ jobs:
           PY
 
       - name: Encrypt fixture manifest and write its nonsecret descriptor
+        id: describe-fixture
         shell: bash
         run: |
           set -euo pipefail
@@ -1480,6 +1498,27 @@ jobs:
           if fixture_schedule is not None:
               descriptor["manifest"]["fixture_schedule"] = fixture_schedule
           encoded = (json.dumps(descriptor, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+          if (private_input.get("fixture_kind", "external_load") == "external_load"
+                  and not has_fixture_schedule and private_input.get("timeout_diagnostics") == "false"):
+              # Only the public descriptor and its public input projection
+              # participate in the hashes passed to the checkout-free finalizer.
+              profile = os.environ["PROFILE_ID"]
+              population = descriptor["manifest"]
+              count = population["tournament_count"]
+              widths = population["users_per_tournament"]
+              if (not profile or profile in {"read-mix-concurrency-ramp-v1", "tournament-lifecycle-10k-v1"}
+                      or private_input.get("confirmation") != "RUN-PRODUCTION-EXTERNAL-LOAD"
+                      or private_input.get("profile") != "external-vote"
+                      or not 1 <= count <= 40 or private_input["tournament_count"] != str(count)
+                      or any(type(n) is not int or not 14 <= n <= 500 for n in widths)
+                      or len(set(widths)) != 1 or private_input["users_per_tournament"] != str(widths[0])
+                      or population["user_count"] != count * widths[0]):
+                  raise SystemExit("private Ready descriptor population mismatch")
+              digest = hashlib.sha256(encoded).hexdigest()
+              scope = [digest, profile, run_id, attempt, runner_sha, app_sha, descriptor["input"]]
+              scope_digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+                  print("private_ready_descriptor=" + digest + ":" + scope_digest, file=output)
           try:
               fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           except OSError:
@@ -1574,6 +1613,10 @@ jobs:
       needs.fixture-setup.result == 'success' &&
       needs.fixture-setup.outputs.setup_status == '0' &&
       needs.fixture-setup.outputs.manifest_ready == '1' &&
+      (inputs.profile_id == 'tournament-lifecycle-10k-v1' ||
+       inputs.profile_id == 'read-mix-concurrency-ramp-v1' ||
+       inputs.timeout_diagnostics == true ||
+       needs.fixture-setup.outputs.private_ready_descriptor != '') &&
       inputs.cpu_diagnostic_only != true &&
       inputs.ssr_capacity_diagnostic_only != true
     runs-on: ubuntu-24.04
@@ -3183,6 +3226,8 @@ jobs:
     env:
       PROFILE_ID: ${{ inputs.profile_id }}
       LIFECYCLE_MANIFEST_SHA256: ${{ needs.fixture-setup.outputs.lifecycle_manifest_sha256 }}
+      PRIVATE_READY_DESCRIPTOR: ${{ needs.fixture-setup.outputs.private_ready_descriptor }}
+      PRIVATE_READY_HANDOFF: ${{ needs.fixture-setup.outputs.private_ready_handoff }}
       LIFECYCLE_CLIENT_SKIPPED: >-
         ${{ inputs.profile_id == 'tournament-lifecycle-10k-v1' &&
             needs.load-client.result == 'skipped' && needs['cpu-diagnostic-pair'].result == 'skipped' &&
@@ -3335,10 +3380,42 @@ jobs:
         with:
           name: platform-production-ssr-capacity-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/external-client
+      - name: Classify first-attempt private Ready cleanup without a client
+        id: private-recovery
+        if: ${{ always() }}
+        shell: bash
+        env:
+          VALIDATION_RESULT: ${{ needs.validate-external-inputs.result }}
+          NORMAL_CONFIRMATION: ${{ inputs.confirmation == 'RUN-PRODUCTION-EXTERNAL-LOAD' }}
+          CPU_PAIR: ${{ inputs.cpu_diagnostic_pair }}
+          LOAD_RESULT: ${{ needs.load-client.result }}
+          PAIR_RESULT: ${{ needs['cpu-diagnostic-pair'].result }}
+          PAIR_ARTIFACT_ID: ${{ needs['cpu-diagnostic-pair'].outputs.candidate_artifact_id }}
+          SETUP_STATUS: ${{ needs.fixture-setup.outputs.setup_status }}
+          MANIFEST_READY: ${{ needs.fixture-setup.outputs.manifest_ready }}
+          PRE_CANDIDATE: ${{ needs.fixture-setup.outputs.pre_candidate_cleanup_allowed }}
+          SUPERVISOR_EXIT: ${{ needs.fixture-setup.outputs.supervisor_exit_status }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$VALIDATION_RESULT" == success && "$NORMAL_CONFIRMATION" == true &&
+             "$LOAD_RESULT" == skipped && "$PAIR_RESULT" == skipped && -z "$CANDIDATE_ARTIFACT_ID$PAIR_ARTIFACT_ID" &&
+             ( "$CPU_PAIR" == false || ( "$CPU_PAIR" == true && "$PROFILE_ID" == authenticated-page-load-v1 ) ) &&
+             "$CPU_DIAGNOSTIC_ONLY:$SSR_CAPACITY_DIAGNOSTIC_ONLY:$TIMEOUT_DIAGNOSTICS" == false:false:false &&
+             -n "$PROFILE_ID" && "$PROFILE_ID" != read-mix-concurrency-ramp-v1 && "$PROFILE_ID" != tournament-lifecycle-10k-v1 &&
+             "$PRIVATE_READY_HANDOFF" =~ ^[0-9a-f]{64}$ ]] || exit 0
+          if [[ "$SETUP_STATUS:$MANIFEST_READY:$PRE_CANDIDATE" == 1:0:1 &&
+                "$SUPERVISOR_EXIT" =~ ^[1-9][0-9]{0,2}$ && "$SUPERVISOR_EXIT" -le 255 && -z "$PRIVATE_READY_DESCRIPTOR" ]]; then
+            echo 'mode=partial' >> "$GITHUB_OUTPUT"
+          elif [[ "$SETUP_STATUS:$MANIFEST_READY:$PRE_CANDIDATE" == 0:1:0 &&
+                  ( -z "$SUPERVISOR_EXIT" || "$SUPERVISOR_EXIT" == 0 ) ]]; then
+            echo 'mode=ready' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Stage the fixture-only finalizer identity
         id: stage-fixture-finalizer-identity
         if: >-
           always() && (
+            steps.private-recovery.outputs.mode == 'partial' || steps.private-recovery.outputs.mode == 'ready' ||
             env.LIFECYCLE_CLIENT_SKIPPED == 'true' ||
             (needs.namespace-containment-barrier.outputs.namespace_closed_status == '0' && needs.namespace-containment-manual-barrier.outputs.manual_required == '0') ||
             ((inputs.cpu_diagnostic_only == true || inputs.ssr_capacity_diagnostic_only == true) && needs.fixture-setup.outputs.pre_candidate_cleanup_allowed == '1')
@@ -3395,6 +3472,7 @@ jobs:
         id: revalidate-finalizer
         if: >-
           always() && (
+            steps.private-recovery.outputs.mode == 'partial' || steps.private-recovery.outputs.mode == 'ready' ||
             env.LIFECYCLE_CLIENT_SKIPPED == 'true' ||
             (needs.namespace-containment-barrier.outputs.namespace_closed_status == '0' && needs.namespace-containment-manual-barrier.outputs.manual_required == '0') ||
             ((inputs.cpu_diagnostic_only == true || inputs.ssr_capacity_diagnostic_only == true) &&
@@ -3411,6 +3489,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PRIVATE_RECOVERY: ${{ steps.private-recovery.outputs.mode }}
         run: |
           set -u
           input_path="$RUNNER_TEMP/external-input/platform-production-external-load-input.json"
@@ -3425,6 +3504,7 @@ jobs:
           # when a later artifact/handoff check fails, so cleanup must still
           # have a machine-validated run/SHA/control-account document.
           if /usr/bin/python3 - "$cleanup_input_path" "$input_path" "$TARGET_SHA" "$APP_TARGET_SHA" "$GITHUB_RUN_ID" <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -3434,7 +3514,20 @@ jobs:
           import tempfile
 
           destination, handoff_path, target_sha, app_target_sha, run_id = sys.argv[1:]
-          handoff = json.loads(Path(handoff_path).read_text(encoding="ascii"))
+          def unique(pairs):
+              if len(dict(pairs)) != len(pairs):
+                  raise ValueError
+              return dict(pairs)
+
+          try:
+              path = Path(handoff_path)
+              if path.is_symlink() or path.stat().st_size > 64 * 1024:
+                  raise ValueError
+              handoff = json.loads(path.read_text(encoding="ascii"), object_pairs_hook=unique)
+              if not isinstance(handoff, dict):
+                  raise ValueError
+          except (OSError, ValueError, RecursionError):
+              raise SystemExit("cleanup source handoff is invalid") from None
           source_binding = handoff.get("source_binding")
           base_handoff_keys = {"schema", "confirmation", "target_sha", "control_email", "setup_concurrency", "run_id", "profile", "tournament_count", "users_per_tournament", "timeout_diagnostics"}
           if os.environ.get("PROFILE_ID") == "tournament-lifecycle-10k-v1":
@@ -3485,6 +3578,17 @@ jobs:
           if not control_email.endswith("\n") or control_email.count("\n") != 1:
               raise SystemExit("cleanup control identity is malformed")
           control_email = control_email[:-1]
+          if os.environ.get("PRIVATE_RECOVERY"):
+              public = {key: value for key, value in handoff.items() if key not in {"control_email", "confirmation"}}
+              scope = [os.environ["PROFILE_ID"], run_id, os.environ["GITHUB_RUN_ATTEMPT"], target_sha, app_target_sha, public]
+              digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+              if (os.environ["GITHUB_RUN_ATTEMPT"] != "1" or digest != os.environ["PRIVATE_READY_HANDOFF"]
+                      or handoff.get("control_email") != control_email.lower()
+                      or handoff.get("confirmation") != "RUN-PRODUCTION-EXTERNAL-LOAD"
+                      or handoff.get("fixture_kind", "external_load") != "external_load"
+                      or handoff.get("profile") != "external-vote" or "fixture_schedule" in handoff
+                      or handoff.get("timeout_diagnostics") != "false"):
+                  raise SystemExit("private Ready cleanup handoff mismatch")
           email_local = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._%+\\-]{0,62}[A-Za-z0-9])?$")
           email_label = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?$")
           if re.fullmatch(r"[0-9a-f]{40}", target_sha) is None:
@@ -3686,7 +3790,7 @@ jobs:
                   raise SystemExit("same-source finalizer handoff SHA mismatch")
           elif payload.get("schema") not in (2, "2") or not isinstance(binding, dict) or binding.get("runner_sha") != target_sha or binding.get("app_target_sha") != app_target_sha:
               raise SystemExit("finalizer source binding is invalid")
-          if lifecycle:
+          if lifecycle or os.environ.get("PRIVATE_RECOVERY"):
               # Fixture stop uses only the authenticated setup input, never candidate files.
               raise SystemExit(0)
           ids_file = Path(ids_path)
@@ -3705,6 +3809,9 @@ jobs:
             handoff_status="$?"
             set -e
           fi
+          if [[ -n "${PRIVATE_RECOVERY:-}" && "$handoff_status" != 0 ]]; then
+            cleanup_identity_status=1
+          fi
           echo "handoff_status=$handoff_status" >> "$GITHUB_OUTPUT"
           echo "candidate_artifact_status=$candidate_artifact_status" >> "$GITHUB_OUTPUT"
           echo "cleanup_identity_status=$cleanup_identity_status" >> "$GITHUB_OUTPUT"
@@ -3716,6 +3823,7 @@ jobs:
       - name: Configure finalizer SSH
         if: >-
           always() && (
+            steps.private-recovery.outputs.mode == 'partial' || steps.private-recovery.outputs.mode == 'ready' ||
             env.LIFECYCLE_CLIENT_SKIPPED == 'true' ||
             (needs.namespace-containment-barrier.outputs.namespace_closed_status == '0' && needs.namespace-containment-manual-barrier.outputs.manual_required == '0') ||
             ((inputs.cpu_diagnostic_only == true || inputs.ssr_capacity_diagnostic_only == true) &&
@@ -3784,6 +3892,7 @@ jobs:
         id: external-finalize
         if: >-
           always() && needs.fixture-setup.outputs.manifest_ready == '1' && (
+            steps.private-recovery.outputs.mode == 'ready' ||
             (needs.namespace-containment-barrier.outputs.namespace_closed_status == '0' && needs.namespace-containment-manual-barrier.outputs.manual_required == '0') ||
             (inputs.profile_id == 'tournament-lifecycle-10k-v1' && needs.fixture-setup.outputs.setup_status == '0' &&
               needs.load-client.result == 'skipped' && needs['cpu-diagnostic-pair'].result == 'skipped')
@@ -3793,12 +3902,13 @@ jobs:
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
           HANDOFF_STATUS: ${{ steps.revalidate-finalizer.outputs.handoff_status }}
+          PRIVATE_RECOVERY: ${{ steps.private-recovery.outputs.mode }}
         run: |
           set -u
           input_path="$RUNNER_TEMP/external-input/platform-production-external-load-input.json"
           export_dir="/tmp/old-sparky-production-retained-load-$GITHUB_RUN_ID"
           artifact_dir="$RUNNER_TEMP/external-evidence"; mkdir -p "$artifact_dir"; chmod 700 "$artifact_dir"
-          remote_status=1; observer_ready=0; finalize_status=1
+          remote_status=1; observer_ready=0; finalize_status=1; recovery_stopped=0
           [[ "$HOST_TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
           retained_load_dispatcher="/opt/oldsparky/platform/shared/host-tools/$HOST_TOOLS_SHA/platform_workflow_remote_dispatch.py"
           ssh_dir="${SSH_DIR:-$RUNNER_TEMP/production-external-load-ssh-finalize}"
@@ -3820,21 +3930,27 @@ jobs:
               deadline=$(( $(date +%s) + 10800 ))
               if [[ "${PROFILE_ID:-}" == tournament-lifecycle-10k-v1 ]]; then deadline=$(( $(date +%s) + 900 )); fi
               while (( $(date +%s) < deadline )); do
-                if scp -F "$ssh_dir/config" -o BatchMode=yes -o IdentitiesOnly=yes -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST:$export_dir/matrix-summary.json" "$artifact_dir/matrix-summary.json" >/dev/null 2>&1 \
+                if { [[ "${PRIVATE_RECOVERY:-}" == ready ]] || scp -F "$ssh_dir/config" -o BatchMode=yes -o IdentitiesOnly=yes -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST:$export_dir/matrix-summary.json" "$artifact_dir/matrix-summary.json" >/dev/null 2>&1; } \
                   && scp -F "$ssh_dir/config" -o BatchMode=yes -o IdentitiesOnly=yes -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST:$export_dir/supervisor.exit" "$artifact_dir/supervisor.exit" >/dev/null 2>&1; then
                   exit_path="$artifact_dir/supervisor.exit"
                   if [[ -f "$exit_path" && ! -L "$exit_path" ]] && size="$(stat -c %s "$exit_path")" \
                     && (( size >= 2 && size <= 4 )) && IFS= read -r marker < "$exit_path" \
                     && [[ "$marker" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( size == ${#marker} + 1 && marker <= 255 )); then
-                    remote_status="$marker"; observer_ready=1
+                    if [[ "${PRIVATE_RECOVERY:-}" == ready ]]; then
+                      recovery_stopped=1
+                    else
+                      remote_status="$marker"; observer_ready=1
+                    fi
                   fi
                   break
                 fi
                 sleep 2
               done
-              for file in canonical.log server-observability.json timeout-diagnostics.json; do
-                scp -F "$ssh_dir/config" -o BatchMode=yes -o IdentitiesOnly=yes -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST:$export_dir/$file" "$artifact_dir/$file" >/dev/null 2>&1 || true
-              done
+              if [[ "${PRIVATE_RECOVERY:-}" != ready ]]; then
+                for file in canonical.log server-observability.json timeout-diagnostics.json; do
+                  scp -F "$ssh_dir/config" -o BatchMode=yes -o IdentitiesOnly=yes -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST:$export_dir/$file" "$artifact_dir/$file" >/dev/null 2>&1 || true
+                done
+              fi
               [[ "$observer_ready" == 1 && "$remote_status" == 0 && -s "$artifact_dir/matrix-summary.json" && -s "$artifact_dir/canonical.log" && -s "$artifact_dir/server-observability.json" ]] && finalize_status=0
               if [[ "$finalize_status" == 0 && "${PROFILE_ID:-}" == tournament-lifecycle-10k-v1 ]]; then
                 # This job has SSH credentials and never checks out or imports candidate code.
@@ -3878,6 +3994,7 @@ jobs:
           fi
           echo "remote_status=$remote_status" >> "$GITHUB_OUTPUT"
           echo "observer_ready=$observer_ready" >> "$GITHUB_OUTPUT"
+          echo "recovery_stopped=$recovery_stopped" >> "$GITHUB_OUTPUT"
           echo "finalize_status=$finalize_status" >> "$GITHUB_OUTPUT"
           # Keep the finalizer job alive so the explicit cleanup status can be
           # observed and enforced even when completion/observer handoff fails.
@@ -3887,6 +4004,7 @@ jobs:
         id: cleanup
         if: >-
           always() && (
+            steps.private-recovery.outputs.mode == 'partial' || steps.private-recovery.outputs.mode == 'ready' ||
             env.LIFECYCLE_CLIENT_SKIPPED == 'true' ||
             (needs.namespace-containment-barrier.outputs.namespace_closed_status == '0' && needs.namespace-containment-manual-barrier.outputs.manual_required == '0') ||
             ((inputs.cpu_diagnostic_only == true || inputs.ssr_capacity_diagnostic_only == true) &&
@@ -3905,6 +4023,8 @@ jobs:
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
           CLEANUP_IDENTITY_STATUS: ${{ steps.revalidate-finalizer.outputs.cleanup_identity_status }}
+          PRIVATE_RECOVERY: ${{ steps.private-recovery.outputs.mode }}
+          SUPERVISOR_STOPPED: ${{ steps.external-finalize.outputs.recovery_stopped }}
           TARGET_SHA: ${{ github.sha }}
           APP_TARGET_SHA: ${{ needs.validate-external-inputs.outputs.app_target_sha }}
           PROFILE_ID: ${{ inputs.profile_id }}
@@ -3942,9 +4062,11 @@ jobs:
           project_cleanup_summary() {
             local source="$1" destination="$2"
             /usr/bin/python3 - "$source" "$destination" <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
+          import re
           import sys
 
           source_path, destination_path = (Path(value) for value in sys.argv[1:])
@@ -3994,22 +4116,94 @@ jobs:
                   if not isinstance(source["partial_run_root_removed"], bool):
                       raise ValueError("partial_run_root_removed")
                   projection["partial_run_root_removed"] = source["partial_run_root_removed"]
-              if os.environ.get("PROFILE_ID") == "tournament-lifecycle-10k-v1":
+              expected = None
+              binding = os.environ.get("PRIVATE_READY_DESCRIPTOR", "")
+              recovery = os.environ.get("PRIVATE_RECOVERY", "")
+              zero_receipt = False
+              root_only = False
+              profile = os.environ["PROFILE_ID"]
+              if profile == "tournament-lifecycle-10k-v1":
+                  if binding or recovery:
+                      raise ValueError
+                  expected = (10_000, 20)
+              elif (profile != "read-mix-concurrency-ramp-v1" and os.environ["TIMEOUT_DIAGNOSTICS"] == "false"
+                    and os.environ["CPU_DIAGNOSTIC_ONLY"] == "false" and os.environ["SSR_CAPACITY_DIAGNOSTIC_ONLY"] == "false"):
+                  handoff = Path(os.environ["RUNNER_TEMP"]) / "external-input/platform-production-external-load-input.json"
+                  if handoff.is_symlink() or handoff.stat().st_size > 64 * 1024:
+                      raise ValueError
+                  public = json.loads(handoff.read_text(encoding="ascii"), object_pairs_hook=unique)
+                  if (not isinstance(public, dict) or public.pop("confirmation", None) != "RUN-PRODUCTION-EXTERNAL-LOAD"
+                          or public.get("fixture_kind", "external_load") != "external_load" or "fixture_schedule" in public
+                          or public.get("profile") != "external-vote" or public.get("timeout_diagnostics") != "false"):
+                      raise ValueError
+                  public.pop("control_email")
+                  scope = [profile, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"],
+                           os.environ["TARGET_SHA"], os.environ["APP_TARGET_SHA"], public]
+                  if recovery:
+                      if (recovery not in {"partial", "ready"} or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
+                              or (recovery == "partial" and binding)):
+                          raise ValueError
+                      scope_digest = os.environ["PRIVATE_READY_HANDOFF"]
+                  else:
+                      if not re.fullmatch(r"[a-f0-9]{64}:[a-f0-9]{64}", binding):
+                          raise ValueError
+                      digest, scope_digest = binding.split(":")
+                      scope.insert(0, digest)
+                  if hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest() != scope_digest:
+                      raise ValueError
+                  count, width = int(public["tournament_count"]), int(public["users_per_tournament"])
+                  if not 1 <= count <= 40 or not 14 <= width <= 500:
+                      raise ValueError
+                  expected = (count * width, count)
+                  if recovery == "partial":
+                      users, tournaments = counts["users_deleted"], counts["tournaments_deleted"]
+                      if (users > count * width or tournaments > count
+                              or (users != count * width and (users % 500 or tournaments))):
+                          raise ValueError
+                      if "partial_run_root_removed" in source:
+                          # No durable row exists in this case. A committed
+                          # empty marker still requires the replay proof below.
+                          if (source["partial_run_root_removed"] is not True or any(counts.values())
+                                  or set(source) != set(counts) | {"ok", "control_account_preserved", "partial_run_root_removed"}):
+                              raise ValueError
+                          root_only = True
+                          expected = None
+                          projection = source
+                      else:
+                          expected = (users, tournaments)
+                          zero_receipt = users == 0
+              elif binding or recovery:
+                  raise ValueError
+              if expected:
+                  users, tournaments = expected
                   residuals = {"remaining_users", "remaining_tournaments", "remaining_sessions", "remaining_audit_logs"}
                   cache = source.get("read_models")
-                  if (set(source) != set(counts) | residuals | {"ok", "control_account_preserved", "read_models"}
-                          or counts != {"markers": 1, "users_deleted": 10000, "tournaments_deleted": 20}
+                  allowed = set(counts) | residuals | {"ok", "control_account_preserved", "read_models"}
+                  if zero_receipt:
+                      if source.get("already_cleaned") is not True:
+                          raise ValueError
+                      allowed.add("already_cleaned")
+                  if (set(source) != allowed
+                          or counts != {"markers": 1, "users_deleted": users, "tournaments_deleted": tournaments}
                           or any(type(source[key]) is not int or source[key] != 0 for key in residuals)
                           or not isinstance(cache, dict) or set(cache) != {"keys_expected", "keys_deleted", "keys_remaining"}
                           or any(type(value) is not int for value in cache.values())
-                          or cache["keys_expected"] != 20_140
+                          or cache["keys_expected"] != 2 * users + 7 * tournaments
                           or not 0 <= cache["keys_deleted"] <= cache["keys_expected"] or cache["keys_remaining"] != 0):
                       raise ValueError
                   projection = source
-          except (KeyError, ValueError, TypeError):
+          except (OSError, KeyError, ValueError, TypeError, RecursionError):
               write_fallback()
               raise SystemExit("cleanup summary projection input is invalid")
           destination_path.write_text(json.dumps(projection, sort_keys=True) + chr(10), encoding="utf-8")
+          if recovery:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="ascii") as output:
+                  if root_only:
+                      print("Partial run root removed. Zero markers and no data deleted. "
+                            "Control account preserved. No load credit.", file=output)
+                  else:
+                      print(f"Fixture-only cleanup verified {users} users, {tournaments} tournaments and {cache['keys_expected']} keys. "
+                            "Zero residuals. Control account preserved. No load credit.", file=output)
           PY
           }
 
@@ -4017,6 +4211,7 @@ jobs:
           # workflow inputs.  Do not gate this attempt on load/candidate
           # handoff validation: setup may have committed state already.
           if [[ "$CLEANUP_IDENTITY_STATUS" == 0 && -s "$input_path" \
+            && ( "${PRIVATE_RECOVERY:-}" != ready || "${SUPERVISOR_STOPPED:-}" == 1 ) \
             && -s "$ssh_dir/config" && -s "$ssh_dir/id_ed25519" ]]; then
             if [[ ! -e "$ssh_output_file" && ! -L "$ssh_output_file" ]]; then
               install -m 600 /dev/null "$ssh_output_file"
@@ -4609,6 +4804,7 @@ jobs:
       APP_TARGET_SHA: ${{ needs.validate-external-inputs.outputs.app_target_sha }}
       DESCRIPTOR_ARTIFACT_ID: ${{ needs.fixture-setup.outputs.descriptor_artifact_id }}
       MANIFEST_ARTIFACT_ID: ${{ needs.fixture-setup.outputs.manifest_artifact_id }}
+      PRIVATE_READY_DESCRIPTOR: ${{ needs.fixture-setup.outputs.private_ready_descriptor }}
       CPU_DIAGNOSTIC_ONLY: ${{ inputs.cpu_diagnostic_only }}
       SSR_CAPACITY_DIAGNOSTIC_ONLY: ${{ inputs.ssr_capacity_diagnostic_only }}
       CANDIDATE_ARTIFACT_ID: ${{ (inputs.cpu_diagnostic_only || inputs.ssr_capacity_diagnostic_only) && needs['cpu-diagnostic-pair'].outputs.candidate_artifact_id || needs.load-client.outputs.candidate_artifact_id }}
@@ -5259,6 +5455,7 @@ jobs:
           sanitize_log "$RUNNER_TEMP/external-evidence/canonical.log" "$public_dir/canonical.log"
           sanitize_log "$RUNNER_TEMP/external-evidence/cleanup-canonical.log" "$public_dir/cleanup-canonical.log"
           /usr/bin/python3 - "$RUNNER_TEMP/external-evidence/matrix-summary.json" "$RUNNER_TEMP/external-evidence/cleanup-summary.json" <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -5282,8 +5479,57 @@ jobs:
                   )
               except (OSError, ValueError):
                   raise SystemExit("public lifecycle receipt validation failed") from None
+          def unique(pairs):
+              if len(dict(pairs)) != len(pairs):
+                  raise ValueError
+              return dict(pairs)
+
           matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-          cleanup = json.loads(cleanup_path.read_text(encoding="utf-8"))
+          try:
+              if cleanup_path.is_symlink() or cleanup_path.stat().st_size > 128 * 1024:
+                  raise ValueError
+              cleanup = json.loads(cleanup_path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+              profile = os.environ["PROFILE_ID"]
+              private = (profile not in {"read-mix-concurrency-ramp-v1", "tournament-lifecycle-10k-v1"}
+                         and os.environ["TIMEOUT_DIAGNOSTICS"] == "false" and os.environ["CPU_DIAGNOSTIC_ONLY"] == "false"
+                         and os.environ["SSR_CAPACITY_DIAGNOSTIC_ONLY"] == "false")
+              binding = os.environ.get("PRIVATE_READY_DESCRIPTOR", "")
+              if bool(binding) != private:
+                  raise ValueError
+              if private:
+                  sys.path.insert(0, str(Path.cwd() / "platform"))
+                  from tools.platform_fixture_credential_transport import validate_descriptor
+                  run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+                  runner, app = os.environ["SOURCE_GIT_SHA"], os.environ["APP_TARGET_SHA"]
+                  descriptor = validate_descriptor(
+                      Path(os.environ["RUNNER_TEMP"]) / "external-input/fixture-descriptor.json", run_id, attempt, runner, app,
+                  )
+                  public, population = descriptor["input"], descriptor["manifest"]
+                  encoded = (json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+                  digest = hashlib.sha256(encoded).hexdigest()
+                  scope = [digest, profile, run_id, attempt, runner, app, public]
+                  scope_digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+                  tournaments, width = int(public["tournament_count"]), int(public["users_per_tournament"])
+                  users = tournaments * width
+                  if (binding != digest + ":" + scope_digest or public["fixture_kind"] != "external_load"
+                          or public["timeout_diagnostics"] != "false" or "fixture_schedule" in public
+                          or not 1 <= tournaments <= 40 or not 14 <= width <= 500
+                          or population["tournament_count"] != tournaments or population["user_count"] != users
+                          or population["users_per_tournament"] != [width] * tournaments):
+                      raise ValueError
+                  expected = 2 * users + 7 * tournaments
+                  deleted = cleanup["read_models"]["keys_deleted"]
+                  receipt = {
+                      "ok": True, "control_account_preserved": True,
+                      "markers": 1, "users_deleted": users, "tournaments_deleted": tournaments,
+                      "remaining_users": 0, "remaining_tournaments": 0, "remaining_sessions": 0, "remaining_audit_logs": 0,
+                      "read_models": {"keys_expected": expected, "keys_deleted": deleted, "keys_remaining": 0},
+                  }
+                  if (type(deleted) is not int or not 0 <= deleted <= expected
+                          or json.dumps(cleanup, sort_keys=True) != json.dumps(receipt, sort_keys=True)):
+                      raise ValueError
+          except (OSError, KeyError, TypeError, ValueError, RecursionError):
+              raise SystemExit("public cleanup receipt validation failed") from None
           if not isinstance(matrix, dict) or matrix.get("passed") is not True:
               raise SystemExit("matrix summary is not a passing closed record")
           if (

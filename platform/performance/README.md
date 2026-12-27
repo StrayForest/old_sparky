@@ -121,13 +121,15 @@ saturation v1–v3 contracts are retained only under
 and the reviewed [production workflow choices](../../.github/workflows/platform-production-external-load.yml),
 not from retained report counts.
 
-When synthetic tournaments must stay private, exclude
-`ready-vote-capacity-ramp-v2` and every profile using the same
-[write-burst preparation](../tools/platform_prepare_external_vote_fixture.py).
-The [QA harness](../tools/platform_production_qa.py) creates those tournaments
-with public visibility and opens registration during setup. The separate
-`tournament-lifecycle-10k-v1` fixture creates invite-only tournaments from
-the first request.
+For private fixtures, use the [ordinary unscheduled Ready Check setup](../docs/performance-external-load-safety.md#private-ready-check-setup)
+on the reviewed active app. It creates invite-only tournaments from the first
+request for Ready Vote (including both ramps and the transport pair), unscheduled
+read mix and authenticated page loads. The optional CPU pair on
+`authenticated-page-load-v1` shares that setup. Check the exact handoff and
+cleanup proof before comparing runs. The profile ID alone cannot distinguish
+an older public fixture. Keep the scheduled read-mix ramp, timeout diagnostics
+and standalone CPU or SSR diagnostics out of private-only windows.
+The lifecycle uses its own invite-only fixture.
 
 For `tournament-lifecycle-10k-v1` follow the [lifecycle safety contract](../docs/performance-external-load-safety.md#tournament-lifecycle-host-contract)
 and [origin traffic procedure](../docs/origin-traffic.md) during an approved
@@ -304,9 +306,9 @@ expected statuses and pass/fail limits; do not override them or compare a
 complete stress behavior result to an ordinary-traffic SLO.
 Fixture size is profile-specific and can reach 40 tournaments × 500 users
 (20,000 users); do not assume every cell uses that maximum.
-For `read-mix-concurrency-ramp-v1`, the fixture uses the public scheduled
-tournament workflow: registration closes at +4 minutes, Ready Check starts at
-+5 minutes, and its 120-minute window is profile-bound. The normal automation
+The scheduled `read-mix-concurrency-ramp-v1` remains public and requires
+approval for that visibility. Registration closes at +4 minutes, Ready Check
+starts at +5 minutes and lasts 120 minutes. The normal automation
 worker creates each round; the fixture waits at most 360 seconds for all 40 to
 become active and fails if the minimum deadline remaining is at most 65
 minutes. The external runner then validates every concurrency stage against
@@ -321,8 +323,7 @@ bounds for these workspace reads independently of timeout-diagnostic IDs; it
 does not enable timeout diagnostics or add diagnostic headers. Scheduled
 tournament creation opens registration when its start time is due or omitted,
 so the fixture uses that created state and skips the otherwise-required
-open-status PATCH. Other profiles keep their existing manual Ready Check
-setup.
+open-status PATCH. Unscheduled matrix fixtures start Ready Check manually.
 The private fixture timing receipt keeps monotonic stage durations and UTC
 start/end bounds. Its safe matrix projection also includes aggregate status,
 error, latency and response-byte metrics for tournament create, join and
@@ -364,15 +365,12 @@ the same-run abort and cleanup procedure in the
 reuse a fixture, infer cleanup from an envelope marker, or publish the
 temporary fixture manifest.
 
-This matrix measures Ready Vote request behavior, authenticated read routes,
-and authenticated HTML HTTP responses under the versioned profiles. It does
-not perform real account signup, email verification, interactive browser UI
-testing, or the full tournament lifecycle. The 10,000-user tournament
-lifecycle QA contour described in the operations runbook is QA/preproduction
-only and must never be pointed at production; no configured QA target is part
-of this production matrix. Therefore these load results are not a claim of
-whole-site functional coverage. Keep browser/live-user QA and the separate
-QA-only lifecycle acceptance as separate gates.
+The matrix covers Ready Vote requests, authenticated reads and authenticated
+HTML responses. Keep signup, email verification, browser QA and whole-site
+acceptance separate. The [production lifecycle](../docs/performance-external-load-safety.md#tournament-lifecycle-host-contract)
+is an independent stress diagnostic. The [disposable runner](../docs/isolated-tournament-load.md)
+and [QA/preprod harness](../docs/operations-runbook.md#live-production-external-load)
+use separate targets and provide no production matrix credit.
 
 Each profile owns its versioned fixture shape, setup concurrency, offered
 logical actions, HTTP concurrency, spread, timeout, retry policy, expected

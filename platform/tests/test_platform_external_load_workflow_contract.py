@@ -1282,6 +1282,49 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
         self.assertTrue(may_configure_ssh(cleanup_identity_status="0"))
         self.assertFalse(may_configure_ssh(cleanup_identity_status="1"))
         self.assertFalse(may_configure_ssh(cleanup_identity_status=""))
+        self._check_private_ready_stop()
+
+    def _check_private_ready_stop(self) -> None:
+        finalizer = self.jobs["fixture-finalize"]
+        signal = _step_script(finalizer, "Signal fixture completion and collect origin evidence")
+        cleanup = _step_script(finalizer, "Exact cleanup of external fixture")
+        gate = cleanup.split('if [[ "$CLEANUP_IDENTITY_STATUS" == 0', 1)[1].split("; then", 1)[0]
+        self.assertIn("SUPERVISOR_STOPPED: ${{ steps.external-finalize.outputs.recovery_stopped }}", finalizer)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = root / "external-input"
+            inputs.mkdir()
+            payload = inputs / "platform-production-external-load-input.json"
+            payload.write_text("{}")
+            for name in ("config", "id_ed25519"):
+                (root / name).write_text("synthetic")
+            output = root / "output"
+            env = dict(
+                PATH="/usr/bin:/bin", RUNNER_TEMP=temporary, GITHUB_RUN_ID="123456", GITHUB_RUN_ATTEMPT="1",
+                PROFILE_ID="ready-vote-slo-v2", PRIVATE_RECOVERY="ready", HOST_TOOLS_SHA="a" * 40,
+                SSH_DIR=temporary, GITHUB_OUTPUT=str(output), HANDOFF_STATUS="0", TIMEOUT_DIAGNOSTICS="false",
+                PROD_SSH_HOST="test.invalid", PROD_SSH_USER="synthetic", CLEANUP_IDENTITY_STATUS="0",
+                input_path=str(payload), ssh_dir=temporary,
+            )
+            stubs = """
+                ssh() { [[ "${!#}" == external-finalize ]] || exit 81; return "$SIGNAL_EXIT"; }
+                scp() { [[ "${!#}" == */supervisor.exit ]] || exit 82; printf '%s\\n' "$MARKER" > "${!#}"; }
+            """
+            for status, marker, stopped in (("0", "0", "1"), ("0", "2", "1"), ("0", "02", "0"), ("1", "0", "0")):
+                output.write_text("")
+                result = subprocess.run(
+                    ["/bin/bash", "-c", stubs + signal], check=False, capture_output=True, timeout=5,
+                    env=dict(env, SIGNAL_EXIT=status, MARKER=marker),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("recovery_stopped=" + stopped, output.read_text())
+                self.assertIn("observer_ready=0", output.read_text())
+                self.assertIn("finalize_status=1", output.read_text())
+                allowed = subprocess.run(
+                    ["/bin/bash", "-c", '[[ "$CLEANUP_IDENTITY_STATUS" == 0' + gate],
+                    env=dict(env, SUPERVISOR_STOPPED=stopped), check=False, capture_output=True, timeout=5,
+                )
+                self.assertEqual(allowed.returncode == 0, stopped == "1", allowed.stderr)
 
     def test_fault_injection_truth_table_rejects_each_phase_failure(self) -> None:
         passing = {
@@ -1389,6 +1432,231 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
         self.assertIn("cleanup_status=1", cleanup)
         self.assertIn("cleanup_remote_diagnostic_status", cleanup)
 
+    def _check_private_ready_receipt(self, workflow, projection, sanitizer) -> None:
+        jobs = workflow["jobs"]
+        revalidate = next(step for step in jobs["fixture-setup"]["steps"] if step.get("id") == "validate-setup")
+        self.assertEqual(
+            revalidate["env"]["PRIVATE_READY_ELIGIBLE"],
+            "${{ github.run_attempt == '1' && inputs.confirmation == 'RUN-PRODUCTION-EXTERNAL-LOAD' && "
+            "!inputs.timeout_diagnostics && (!inputs.cpu_diagnostic_pair || inputs.profile_id == 'authenticated-page-load-v1') "
+            "&& !inputs.cpu_diagnostic_only && !inputs.ssr_capacity_diagnostic_only }}",
+        )
+        client_guard = jobs["load-client"]["if"]
+        self.assertIn("needs.fixture-setup.result == 'success' &&", client_guard)
+        self.assertIn("needs.fixture-setup.outputs.private_ready_descriptor != ''", client_guard)
+        self.assertEqual(
+            jobs["fixture-setup"]["outputs"]["private_ready_descriptor"],
+            "${{ steps.describe-fixture.outputs.private_ready_descriptor }}",
+        )
+        for job in ("fixture-finalize", "evaluate-load"):
+            self.assertEqual(
+                jobs[job]["env"]["PRIVATE_READY_DESCRIPTOR"],
+                "${{ needs.fixture-setup.outputs.private_ready_descriptor }}",
+            )
+        setup = next(step for step in jobs["fixture-setup"]["steps"] if step.get("id") == "describe-fixture")
+        describe = setup["run"].split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+        project = projection.split("project_cleanup_summary() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+        runner, app = "a" * 40, "b" * 40
+        noop = {
+            "schema": 1, "binding_mode": "verified-noop", "runner_sha": runner, "app_target_sha": app,
+            "baseline_identity": {
+                "schema": 1, "source_sha": app, "release_slug": "gha-123456-1-" + app[:12],
+                "release_json_sha256": "c" * 64, "current_link_dev": 100, "current_link_ino": 101,
+                "release_dev": 100, "release_ino": 102, "pending_operation": False,
+            },
+            "receipt_document_sha256": "e" * 64, "receipt_artifact_id": "456789",
+            "receipt_artifact_name": "platform-production-noop-source-receipt-123456-2",
+            "receipt_artifact_digest": "sha256:" + "d" * 64, "receipt_archive_sha256": "d" * 64,
+            "cumulative_manifest_sha256": "f" * 64,
+            "source_security_run_id": "234567", "source_security_run_attempt": "1",
+            "autodeploy_run_id": "345678", "autodeploy_run_attempt": "3",
+            "production_deploy_run_id": "123456", "production_deploy_run_attempt": "2",
+        }
+        for count, profile, source in (
+            (1, "ready-vote-slo-v2", None), (40, "ready-vote-saturation-ramp-v4", noop),
+        ):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                inputs = root / "external-input"
+                inputs.mkdir(mode=0o700)
+                payload = inputs / "platform-production-external-load-input.json"
+                descriptor = inputs / "fixture-descriptor.json"
+                manifest, output = root / "manifest", root / "output"
+                raw, projected, matrix = root / "raw", root / "cleanup", root / "matrix"
+                matrix.write_text('{"passed":true}')
+                target = app if source else runner
+                env = {
+                    "RUNNER_TEMP": temporary, "GITHUB_OUTPUT": str(output), "PROFILE_ID": profile,
+                    "GITHUB_RUN_ID": "123456", "GITHUB_RUN_ATTEMPT": "3", "SOURCE_GIT_SHA": runner,
+                    "TARGET_SHA": runner, "APP_TARGET_SHA": target, "TIMEOUT_DIAGNOSTICS": "false",
+                    "CPU_DIAGNOSTIC_ONLY": "false", "SSR_CAPACITY_DIAGNOSTIC_ONLY": "false",
+                }
+
+                def check(code, *paths, valid=True, **changes):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", code, *paths], cwd=REPO_ROOT, env=env | changes,
+                        capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+                    self.assertNotIn("fixture-control", result.stdout + result.stderr)
+
+                sample = _fixture_descriptor(
+                    run_id="123456", attempt="3", runner_sha=runner, app_sha=target, binding=source,
+                )
+                handoff = {
+                    **sample["input"], "control_email": "fixture-control@example.invalid",
+                    "confirmation": "RUN-PRODUCTION-EXTERNAL-LOAD", "setup_concurrency": "20",
+                    "tournament_count": str(count), "users_per_tournament": "500",
+                }
+                population = {
+                    **sample["manifest"], "tournaments": [{"user_count": 500}] * count, "users": [{}] * (count * 500),
+                }
+                args = payload, manifest, descriptor, "123456", "3", runner, target
+                for bad_input, bad_manifest in (
+                    (handoff, dict(population, users=population["users"][:-1])),
+                    (dict(handoff, confirmation="RUN-PRODUCTION-TIMEOUT-DIAGNOSTICS"), population),
+                ):
+                    payload.write_text(json.dumps(bad_input))
+                    manifest.write_text(json.dumps(bad_manifest))
+                    check(describe, *args, valid=False)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(descriptor.exists())
+                payload.write_text(json.dumps(handoff))
+                manifest.write_text(json.dumps(population))
+                check(describe, *args)
+                proof = output.read_text().strip()
+                self.assertRegex(proof, r"^private_ready_descriptor=[0-9a-f]{64}:[0-9a-f]{64}$")
+                env["PRIVATE_READY_DESCRIPTOR"] = proof.split("=", 1)[1]
+                keys = 1_007 * count
+                cache = {"keys_expected": keys, "keys_deleted": 73, "keys_remaining": 0}
+                clean = {
+                    "ok": True, "control_account_preserved": True, "markers": 1,
+                    "users_deleted": count * 500, "tournaments_deleted": count, "read_models": cache,
+                    "remaining_users": 0, "remaining_tournaments": 0, "remaining_sessions": 0, "remaining_audit_logs": 0,
+                }
+                raw.write_text(json.dumps(clean))
+                check(project, raw, projected)
+                self.assertEqual(json.loads(projected.read_text()), clean)
+                check(sanitizer, matrix, projected)
+                if count == 1:
+                    continue
+                self.assertEqual(keys, 40_280)
+                for change in (
+                    {"markers": True}, {"users_deleted": 0}, {"tournaments_deleted": 39},
+                    {"remaining_sessions": False}, {"remaining_audit_logs": 1}, {"remaining_tournaments": 1},
+                    {"remaining_users": 0.0}, {"partial_run_root_removed": True}, {"already_cleaned": True},
+                    {"extra": "fixture-control"}, {"control_account_preserved": 1},
+                    {"read_models": {**cache, "keys_expected": 20_140}},
+                    {"read_models": {**cache, "keys_deleted": keys + 1}},
+                    {"read_models": {**cache, "keys_remaining": False}},
+                    {"read_models": {**cache, "keys_remaining": 1}},
+                    {"read_models": {**cache, "extra": 0}},
+                ):
+                    raw.write_text(json.dumps(clean | change))
+                    check(project, raw, projected, valid=False)
+                    self.assertFalse(json.loads(projected.read_text())["ok"])
+                    self.assertNotIn("fixture-control", projected.read_text())
+                    check(sanitizer, matrix, raw, valid=False)
+                raw.write_text('{"ok":false,' + json.dumps(clean)[1:])
+                check(project, raw, projected, valid=False)
+                check(sanitizer, matrix, raw, valid=False)
+                raw.write_text(json.dumps(clean))
+                for drift in (
+                    dict(GITHUB_RUN_ATTEMPT="4"), dict(APP_TARGET_SHA=runner), dict(PROFILE_ID="ready-vote-slo-v2"),
+                    dict(PRIVATE_READY_DESCRIPTOR=""), dict(TIMEOUT_DIAGNOSTICS="true"),
+                    dict(CPU_DIAGNOSTIC_ONLY="true"), dict(SSR_CAPACITY_DIAGNOSTIC_ONLY="true"),
+                    dict(PROFILE_ID="read-mix-concurrency-ramp-v1"),
+                ):
+                    check(project, raw, projected, valid=False, **drift)
+                    check(sanitizer, matrix, raw, valid=False, **drift)
+                for change in (
+                    dict(confirmation="RUN-PRODUCTION-TIMEOUT-DIAGNOSTICS"), dict(tournament_count="1"),
+                    dict(fixture_schedule="read-mix-concurrency-ramp-v1"), dict(timeout_diagnostics="true"),
+                ):
+                    payload.write_text(json.dumps(handoff | change))
+                    check(project, raw, projected, valid=False)
+                mutated = json.loads(descriptor.read_text())
+                mutated["manifest"]["sha256"] = "0" * 64
+                descriptor.write_text(json.dumps(mutated))
+                check(sanitizer, matrix, raw, valid=False)
+                # The trusted setup scope precedes seeding and the descriptor.
+                setup_check = _step_script(self.jobs["fixture-setup"], "Revalidate external handoff and exact target SHA")
+                setup_code = setup_check.split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+                recovery = dict(
+                    GITHUB_RUN_ATTEMPT="1", EXPECTED_PROFILE_ID=profile, PRIVATE_READY_ELIGIBLE="true",
+                    PRIVATE_READY_DESCRIPTOR="", GITHUB_STEP_SUMMARY=str(root / "summary"),
+                )
+                output.unlink()
+                payload.write_text(json.dumps(handoff))
+                check(setup_code, payload, runner, "123456", target, **recovery)
+                self.assertRegex(output.read_text().strip(), r"^private_ready_handoff=[0-9a-f]{64}$")
+                recovery["PRIVATE_READY_HANDOFF"] = output.read_text().strip().split("=", 1)[1]
+                partial = dict(recovery, PRIVATE_RECOVERY="partial")
+                ready = dict(recovery, PRIVATE_RECOVERY="ready")
+                revalidate = _step_script(self.jobs["fixture-finalize"], "Revalidate finalizer handoffs")
+                identity = revalidate.split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+                control = root / "platform-production-control-email"
+                control.write_text(handoff["control_email"] + "\n")
+                control.chmod(0o600)
+                reduced = root / "cleanup-identity"
+                check(identity, reduced, payload, runner, target, "123456", **partial)
+                self.assertEqual(json.loads(reduced.read_bytes())["load_run_id"], "123456")
+                reduced.unlink()
+                for change in (
+                    dict(tournament_count="1"), dict(profile="other"), dict(control_email="other@example.invalid"),
+                    dict(timeout_diagnostics="true"), dict(confirmation="RUN-PRODUCTION-TIMEOUT-DIAGNOSTICS"),
+                    dict(fixture_schedule="read-mix-concurrency-ramp-v1"),
+                ):
+                    payload.write_text(json.dumps(handoff | change))
+                    check(identity, reduced, payload, runner, target, "123456", valid=False, **ready)
+                    self.assertFalse(reduced.exists())
+                payload.write_text(json.dumps(handoff))
+                check(identity, reduced, payload, runner, target, "123456", **ready)
+                raw.write_text(json.dumps(clean))
+                check(project, raw, projected, **ready)
+                check(sanitizer, matrix, projected, valid=False, **ready)
+                partial_clean = dict(clean, users_deleted=500, tournaments_deleted=0,
+                                     read_models=dict(cache, keys_expected=1_000))
+                raw.write_text(json.dumps(partial_clean))
+                check(project, raw, projected, valid=False, **ready)
+                check(project, raw, projected, **partial)
+                check(sanitizer, matrix, projected, valid=False, **partial)
+                for drift in (dict(users_deleted=499), dict(tournaments_deleted=1), dict(read_models=cache)):
+                    raw.write_text(json.dumps(partial_clean | drift))
+                    check(project, raw, projected, valid=False, **partial)
+                empty = dict(clean, users_deleted=0, tournaments_deleted=0,
+                             read_models=dict(cache, keys_expected=0, keys_deleted=0))
+                raw.write_text(json.dumps(empty))
+                check(project, raw, projected, valid=False, **partial)
+                raw.write_text(json.dumps(dict(empty, already_cleaned=True)))
+                check(project, raw, projected, **partial)
+                root_only = dict(ok=True, markers=0, users_deleted=0, tournaments_deleted=0,
+                                 control_account_preserved=True, partial_run_root_removed=True)
+                raw.write_text(json.dumps(root_only))
+                check(project, raw, projected, **partial)
+                self.assertEqual(json.loads(projected.read_text()), root_only)
+                check(sanitizer, matrix, projected, valid=False, **partial)
+                check(project, raw, projected, valid=False, **ready)
+                check(project, raw, projected, valid=False)
+                for change in (
+                    dict(PRIVATE_READY_HANDOFF="f" * 64), dict(GITHUB_RUN_ATTEMPT="2"),
+                    dict(PRIVATE_READY_DESCRIPTOR=env["PRIVATE_READY_DESCRIPTOR"]),
+                    dict(CPU_DIAGNOSTIC_ONLY="true"), dict(TIMEOUT_DIAGNOSTICS="true"),
+                ):
+                    check(project, raw, projected, valid=False, **(partial | change))
+                for change in (
+                    dict(markers=1), dict(markers=False), dict(users_deleted=500), dict(tournaments_deleted=1),
+                    dict(partial_run_root_removed=False), dict(already_cleaned=True), dict(read_models=empty["read_models"]),
+                    dict(control_account_preserved=False), dict(ok=False), dict(remaining_users=0),
+                ):
+                    raw.write_text(json.dumps(root_only | change))
+                    check(project, raw, projected, valid=False, **partial)
+                summary = (root / "summary").read_text()
+                self.assertIn("500 users, 0 tournaments and 1000 keys", summary)
+                self.assertIn("Partial run root removed. Zero markers and no data deleted.", summary)
+                self.assertIn("No load credit", summary)
+                self.assertNotIn("fixture-control", summary)
+
     def test_cleanup_evidence_flows_through_origin_archive_and_sanitizer(self) -> None:
         workflow = yaml.safe_load(self.source)
         finalizer = workflow["jobs"]["fixture-finalize"]
@@ -1420,6 +1688,11 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
             flags=re.DOTALL,
         )
         self.assertIsNotNone(sanitizer_match)
+        self._check_private_ready_receipt(workflow, cleanup_step["run"], sanitizer_match.group(1))
+        scheduled = {
+            "PROFILE_ID": "read-mix-concurrency-ramp-v1", "TIMEOUT_DIAGNOSTICS": "false",
+            "CPU_DIAGNOSTIC_ONLY": "false", "SSR_CAPACITY_DIAGNOSTIC_ONLY": "false",
+        }
         with tempfile.TemporaryDirectory(prefix="external-load-final-cleanup-guard-") as temporary:
             root = Path(temporary)
             matrix_path = root / "matrix.json"
@@ -1434,6 +1707,7 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
             self.assertEqual(
                 subprocess.run(
                     [sys.executable, "-c", script, str(matrix_path), str(cleanup_path)],
+                    env={**os.environ, **scheduled},
                     capture_output=True,
                     check=False,
                 ).returncode,
@@ -1449,6 +1723,7 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                     self.assertNotEqual(
                         subprocess.run(
                             [sys.executable, "-c", script, str(matrix_path), str(cleanup_path)],
+                            env={**os.environ, **scheduled},
                             capture_output=True,
                             check=False,
                         ).returncode,
@@ -1521,7 +1796,7 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                 "GITHUB_RUN_ATTEMPT": "1",
                 "TARGET_SHA": "a" * 40,
                 "APP_TARGET_SHA": "b" * 40,
-                "PROFILE_ID": "ready-vote-slo-v2",
+                **scheduled,
                 "HOST_TOOLS_SHA": "a" * 40,
                 "CLEANUP_IDENTITY_STATUS": "0",
                 "PROD_SSH_USER": "fixture-user",
@@ -1585,7 +1860,7 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                         **os.environ,
                         "RUNNER_TEMP": str(evaluator_temp),
                         "GITHUB_OUTPUT": str(github_output),
-                        "TIMEOUT_DIAGNOSTICS": "false",
+                        **scheduled,
                     },
                     capture_output=True,
                     text=True,
@@ -1908,8 +2183,8 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
             input_path = input_dir / "platform-production-external-load-input.json"
             input_path.write_text(json.dumps(payload), encoding="ascii")
 
-            def run_case(attempt: str, pipe: bool, marker: str = "missing"):
-                case = root / f"case-{attempt}-{pipe}-{marker}"
+            def run_case(attempt: str, pipe: bool, marker: str = "missing", *, private=False):
+                case = root / f"case-{attempt}-{pipe}-{marker}-{private}"
                 case.mkdir(mode=0o700)
                 env = {
                     **os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin",
@@ -1927,8 +2202,13 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                     "SSH_CAPTURE": str(case / "ssh-capture.json"),
                     "SCP_REQUESTS": str(case / "scp-requests"),
                 }
+                command = script
+                if private:
+                    env["PRIVATE_READY_HANDOFF"] = "b" * 64
+                    command = script.replace("( true == true || false == true", "( false == true || false == true")
+                    self.assertNotEqual(command, script)
                 result = subprocess.run(
-                    ["/bin/bash", "-c", script], env=env, capture_output=True,
+                    ["/bin/bash", "-c", command], env=env, capture_output=True,
                     text=True, check=False, timeout=5,
                 )
                 capture_path = case / "ssh-capture.json"
@@ -1987,6 +2267,14 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
             self.assertEqual(requests, ["ready", "supervisor.exit"])
             self.assertIn("supervisor_exit_status=2", output)
             self.assertNotIn("pre_candidate_cleanup_allowed=1", output)
+
+            for attempt, pipe, marker, allowed in (
+                ("1", True, "nonzero", True), ("1", False, "stale", True),
+                ("1", True, "invalid", False), ("2", True, "nonzero", False),
+            ):
+                failed, _, _, output = run_case(attempt, pipe, marker, private=True)
+                self.assertEqual(failed.returncode, 1)
+                self.assertIn(f"pre_candidate_cleanup_allowed={int(allowed)}", output)
 
     def test_evaluator_uses_declared_source_sha_for_artifact_and_candidate_binding(self) -> None:
         workflow = yaml.safe_load(self.source)
@@ -2565,6 +2853,84 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
                     self.assertNotIn(valid_inputs["control_email"], result.stdout)
                     self.assertNotIn(valid_inputs["control_email"], result.stderr)
 
+    def _check_manual_cleanup_receipts(self, dispatch, steps) -> None:
+        project = dispatch.split("project_cleanup_summary() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+        summary = next(step["run"] for step in steps if step.get("name") == "Write cleanup summary")
+        render = summary.split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+        empty = dict(ok=True, markers=0, users_deleted=0, tournaments_deleted=0, control_account_preserved=True)
+        never = empty | dict(never_started=True, load_run_id="567890", load_run_attempt="2", load_source_sha="d" * 40)
+        proof = dict(remaining_users=0, remaining_tournaments=0, remaining_sessions=0, remaining_audit_logs=0)
+
+        def inventory(users, tournaments, expected, deleted=0):
+            return empty | proof | dict(
+                markers=1, users_deleted=users, tournaments_deleted=tournaments,
+                read_models=dict(keys_expected=expected, keys_deleted=deleted, keys_remaining=0),
+            )
+
+        full = inventory(20_000, 40, 40_280, 73)
+        replay = inventory(0, 0, 40_280) | dict(already_cleaned=True)
+        with tempfile.TemporaryDirectory() as temporary:
+            raw, public = Path(temporary) / "raw", Path(temporary) / "public"
+
+            def project_receipt(receipt, *, valid=True):
+                raw.write_text(receipt if isinstance(receipt, str) else json.dumps(receipt))
+                public.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", project, str(raw), str(public), "567890", "2", "d" * 40],
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0 if valid else 1)
+                self.assertEqual(result.stdout + result.stderr, b"")
+                projected = json.loads(public.read_text())
+                if valid:
+                    self.assertEqual(projected, {"schema": 1} | receipt)
+                else:
+                    self.assertEqual(projected, empty | dict(
+                        schema=1, ok=False, control_account_preserved=False, error_class="cleanup_summary_invalid",
+                    ))
+
+            for receipt in (
+                inventory(500, 0, 1000), inventory(20_000, 39, 40_273),
+                inventory(0, 0, 0) | dict(already_cleaned=True),
+                inventory(10_000, 20, 20_140), inventory(500, 16, 64),
+                inventory(0, 0, 20_140, 3) | dict(already_cleaned=True),
+                never, inventory(0, 0, 0) | never, empty | dict(partial_run_root_removed=True),
+                empty | dict(schema=1, markers=1, users_deleted=2, tournaments_deleted=3),
+            ):
+                project_receipt(receipt)
+            for receipt, keys in ((full, "40280/73/0"), (replay, "40280/0/0")):
+                project_receipt(receipt)
+                rendered = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", render, str(public)],
+                    capture_output=True, text=True, timeout=5, check=True,
+                ).stdout
+                self.assertIn("0/0/0/0", rendered)
+                self.assertIn(keys, rendered)
+                self.assertEqual("Prior cleanup revalidated" in rendered, receipt is replay)
+                self.assertIn("No load-completion credit", rendered)
+
+            for receipt in (
+                full | dict(markers=False), full | dict(markers=0), full | dict(control_account_preserved=1),
+                full | dict(remaining_users=False), full | dict(remaining_audit_logs=0.0),
+                full | dict(remaining_tournaments=1), full | dict(remaining_sessions=1),
+                full | dict(private={"id": "redacted"}), full | dict(already_cleaned=False),
+                {key: value for key, value in full.items() if key != "remaining_users"},
+                {key: value for key, value in full.items() if key != "read_models"},
+                inventory(500, 1, 1006), inventory(20_000, 40, 40_281),
+                replay | dict(users_deleted=1), replay | dict(tournaments_deleted=1),
+                replay | dict(read_models=replay["read_models"] | dict(keys_deleted=1)),
+                never | dict(load_source_sha="e" * 40), never | dict(partial_run_root_removed=True),
+                json.dumps(full).replace('"markers":', '"markers": 1, "markers":'),
+                json.dumps(full).replace('"keys_deleted":', '"keys_deleted": 73, "keys_deleted":'),
+                json.dumps(full) + " " * 65536,
+            ):
+                project_receipt(receipt, valid=False)
+            for change in (
+                dict(keys_deleted=40_281), dict(keys_remaining=1), dict(keys_deleted=True),
+                dict(keys_remaining=0.0), dict(url="https://invalid.example"), dict(keys_expected=-1),
+            ):
+                project_receipt(full | dict(read_models=full["read_models"] | change), valid=False)
+
     def test_retained_cleanup_identity_uses_event_file_and_private_stdin_handoff(self) -> None:
         workflow = (
             REPO_ROOT / ".github/workflows/platform-production-retained-load-cleanup.yml"
@@ -2599,6 +2965,7 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
             if step.get("name") == "Clean the exact retained load run on production"
         )
         self.assertNotIn("HOST_TOOLS_SHA", cleanup_dispatch.get("env", {}))
+        self._check_manual_cleanup_receipts(cleanup_dispatch["run"], cleanup_job["steps"])
         self.assertNotIn("steps.resolve_retained_load_host_tools", workflow)
         external_workflow = yaml.safe_load(self.source)
         finalize_job = external_workflow["jobs"]["fixture-finalize"]

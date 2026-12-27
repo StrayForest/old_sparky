@@ -316,7 +316,10 @@ test("live player completes the accelerated tournament journey through visible c
         organizerPage,
         (timeout) => organizerPage.goto(bracketRoute, { timeout }),
       ),
-      openBracketLink.click(),
+      navigatePageAfterPendingPostFetches(
+        playerPage,
+        (timeout) => openBracketLink.click({ timeout }),
+      ),
     ]);
     await expect(playerPage).toHaveURL(`${origin}${playerBracketHref}`);
     await expect(playerPage.getByTestId("bracket-shell")).toBeVisible();

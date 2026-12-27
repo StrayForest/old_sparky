@@ -1,4 +1,5 @@
 import type { BrowserContext, Page, Request } from "@playwright/test";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const LIVE_USER_BROWSER_GATE_ATTACHMENT_NAME = "live-user-browser-gate-v3";
 export const LIVE_USER_PAGE_ACTION_TIMEOUT_MS = 15_000;
@@ -9,6 +10,7 @@ const REPORT_ONLY_FRAME_ANCESTORS_WARNING =
 const MAX_EVENTS = 32;
 const MAX_COUNT = 255;
 const PAGE_POST_FETCH_STABLE_TURNS = 2;
+const PAGE_POST_FETCH_QUIET_MS = 500;
 
 type PendingPagePostFetch = {
   settled: Promise<void>;
@@ -151,6 +153,11 @@ async function waitForPendingPagePostFetches(page: Page, deadline: number) {
     }
 
     const generationBeforeTurn = pagePostFetchGenerations.get(page) ?? 0;
+    if (stableEmptyTurns > 0 && page.url() !== "about:blank") {
+      // The player's browser clock can advance before real network events arrive.
+      // A POST starting or settling between the two fences invalidates both.
+      await withinDeadline(delay(PAGE_POST_FETCH_QUIET_MS));
+    }
     await withinDeadline(page.evaluate(async () => {
       const nextBrowserTask = () => new Promise<void>((resolve) => {
         const channel = new MessageChannel();
@@ -176,7 +183,7 @@ async function waitForPendingPagePostFetches(page: Page, deadline: number) {
   throw new Error(timeoutMessage);
 }
 
-/** Run a document navigation after the page's already-started POST fetches settle. */
+/** Share one action deadline between page-local POST readiness and navigation. */
 export async function navigatePageAfterPendingPostFetches<T>(
   page: Page,
   navigate: (timeoutMs: number) => Promise<T>,

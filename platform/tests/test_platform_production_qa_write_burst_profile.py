@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import nullcontext
+import hashlib
 import inspect
 from io import BytesIO
 import json
@@ -781,6 +782,7 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(fixture.lifecycle, "ROOT", Path(directory)),
             patch.object(fixture.os, "geteuid", return_value=0),
+            patch.object(fixture, "_private_owner", return_value=True),
             patch.dict(fixture.os.environ),
             patch.object(fixture, "load_env_file") as load,
             patch.object(fixture, "session_factory", side_effect=AssertionError("unexpected fixture DB")),
@@ -789,13 +791,19 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
             patch.object(qa_module.httpx, "AsyncClient", side_effect=AssertionError("unexpected HTTP")),
         ):
             root = Path(directory) / "gha-42" / "external-vote"
+            root.parent.mkdir(mode=0o700)
+            intent_path = root.parent / "private-ready-attempt.json"
+            control_id = str(uuid4())
             args = SimpleNamespace(
-                origin=fixture.PUBLIC_ORIGIN, local_origin=fixture.LOCAL_API_ORIGIN, private_ready=True,
+                origin=fixture.PUBLIC_ORIGIN, local_origin=fixture.LOCAL_API_ORIGIN,
+                private_ready=["42", "1", "c" * 64],
                 report_path=root / "external-vote.json", manifest_path=root / "manifest.json",
                 env_file=root / "env", tournament_count=2, users_per_tournament=14,
                 concurrency=3, http_timeout=1, runner_sha="b" * 40,
             )
             for invalid in (
+                {"private_ready": []}, {"private_ready": True}, {"private_ready": ["42", "2", "c" * 64]},
+                {"private_ready": ["43", "1", "c" * 64]}, {"private_ready": ["42", "1", "x" * 64]},
                 {"runner_sha": None}, {"fixture_schedule": fixture.READ_MIX_SCHEDULE_PROFILE},
                 {"lifecycle": ["1", "1", "x"]}, {"verify_lifecycle": True},
                 {"manifest_path": root / "other.json"}, {"users_per_tournament": 13},
@@ -814,7 +822,10 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
                 (control, 0), (control, 2),
             ):
                 stream = BytesIO(raw)
-                db = SimpleNamespace(scalar=AsyncMock(return_value=matches), add=Mock(), commit=AsyncMock())
+                db = SimpleNamespace(
+                    scalar=AsyncMock(return_value=True), add=Mock(), commit=AsyncMock(),
+                    scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [control_id] * (matches or 0))),
+                )
                 with (
                     patch.object(fixture.sys, "stdin", SimpleNamespace(buffer=stream)),
                     patch.object(fixture, "session_factory", lambda: lambda: nullcontext(db)),
@@ -824,27 +835,71 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
                     await fixture.prepare(args)
                 self.assertEqual(stream.tell(), min(len(raw), 256))
                 self.assertEqual(db.scalar.await_count, int(matches is not None))
+                self.assertEqual(db.scalars.await_count, int(matches is not None))
                 self.assertEqual(str(caught.exception), "Private Ready Check fixture preparation failed")
                 self.assertIsNone(caught.exception.__context__)
                 db.add.assert_not_called()
                 db.commit.assert_not_awaited()
                 new_client.assert_not_awaited()
                 self.assertFalse(root.exists())
+                self.assertFalse(intent_path.exists())
+            for busy in (True, False):
+                db = SimpleNamespace(
+                    scalar=AsyncMock(side_effect=[not busy, None]), add=Mock(),
+                    scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [control_id])),
+                    commit=AsyncMock(side_effect=TimeoutError("commit acknowledgement unavailable")),
+                )
+                with (
+                    patch.object(fixture.sys, "stdin", SimpleNamespace(buffer=BytesIO(control))),
+                    patch.object(fixture, "session_factory", lambda: lambda: nullcontext(db)),
+                    patch.object(qa_type, "new_client") as new_client,
+                    self.assertRaises(fixture.QaFailure),
+                ):
+                    await fixture.prepare(args)
+                locked = db.scalar.await_args_list[0].args[0].compile(dialect=postgresql.dialect())
+                self.assertIn("pg_try_advisory_xact_lock", str(locked))
+                digest = hashlib.sha256(b"oldsparky:retained-load:42").digest()
+                self.assertEqual(list(locked.params.values()), [int.from_bytes(digest[:8], "big", signed=True)])
+                self.assertEqual(db.commit.await_count, int(not busy))
+                self.assertEqual(db.add.call_count, int(not busy))
+                self.assertEqual(root.exists(), not busy)
+                self.assertEqual(intent_path.exists(), not busy)
+                new_client.assert_not_awaited()
+            self.assertEqual(list(root.iterdir()), [])
+            original = intent_path.read_bytes()
+            root.rmdir()
+            with self.assertRaises(fixture.QaFailure):
+                await fixture.prepare(args)
+            self.assertEqual(intent_path.read_bytes(), original)
+            intent_path.unlink()
             for failure in ("visibility", "owner", "missing", "transport", "join", None):
                 requests, snapshots, sql = [], [], []
                 control_checks = []
                 db = SimpleNamespace(commit=AsyncMock())
 
                 def add(row):
+                    intent = json.loads(intent_path.read_bytes())
+                    self.assertEqual(intent["preprod_run_id"], row.id)
+                    self.assertEqual(intent["control_user_id"], control_id)
+                    self.assertEqual(intent["marker"], row.marker)
+                    self.assertEqual(intent["report_path"], str(args.report_path))
+                    self.assertEqual(intent_path.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(list(root.iterdir()), [])
                     db.run = row
                     row.report = json.loads(json.dumps(row.report))
                     snapshots.append(dict(row.report))
 
+                async def scalars(statement):
+                    compiled = statement.compile(dialect=postgresql.dialect())
+                    self.assertIn("lower(platform.users.email)", str(compiled))
+                    control_checks.append([v for v in compiled.params.values() if isinstance(v, str)])
+                    return SimpleNamespace(all=lambda: [control_id])
+
                 async def scalar(statement):
                     compiled = statement.compile(dialect=postgresql.dialect())
-                    if "lower(platform.users.email)" in str(compiled):
-                        control_checks.append(list(compiled.params.values()))
-                        return 1
+                    if "pg_try_advisory_xact_lock" in str(compiled):
+                        return True
                     if statement.is_update:
                         sql.append(str(compiled))
                         delta, = [value for value in compiled.params.values() if isinstance(value, dict)]
@@ -855,7 +910,7 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
                         return db.run.id
                     return db.run if "FOR UPDATE" in str(compiled) else None
 
-                db.add, db.scalar = add, scalar
+                db.add, db.scalar, db.scalars = add, scalar, scalars
                 db.execute = AsyncMock(return_value=[
                     (uid, role) for uid in ids[::14] for role in ("player", "authenticated_user")
                 ])
@@ -914,8 +969,11 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
                 client.aclose.assert_awaited_once()
                 self.assertEqual(control_checks, [["control@example.org"]])
                 self.assertNotIn("control@example.org", json.dumps(snapshots).lower())
+                self.assertNotIn(control_id, json.dumps(snapshots))
+                self.assertNotIn("control@example.org", intent_path.read_text().lower())
                 for file in root.glob("*.json"):
                     self.assertNotIn("control@example.org", file.read_text().lower())
+                    self.assertNotIn(control_id, file.read_text())
                 first = snapshots[0]
                 self.assertEqual((first["created_users"], first["user_ids"], first["tournament_ids"]), (0, [], []))
                 self.assertEqual(first["tournament_visibility"], "invite_only")
@@ -937,6 +995,9 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
                     self.assertEqual(db.run.tournaments_created, int(failure == "join"))
                     self.assertFalse(any(row[1].endswith("/start") for row in requests))
                     args.report_path.unlink()
+                    (root / "fixture-timing.json").unlink()
+                    root.rmdir()
+                    intent_path.unlink()
                     continue
                 self.assertEqual(len(requests), 2 * (1 + 1 + 14 + 1 + 1))
                 self.assertEqual([row["tournament_ids"] for row in snapshots[2:]], [tournaments[:1], tournaments])

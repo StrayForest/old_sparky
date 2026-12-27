@@ -1357,12 +1357,24 @@ jobs:
           def write_fallback() -> None:
               destination_path.write_text(json.dumps(fallback, sort_keys=True) + chr(10), encoding="utf-8")
 
+          def unique_object(pairs):
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise ValueError("duplicate key")
+              return result
+
           try:
-              source = json.loads(source_path.read_text(encoding="utf-8"))
-          except (OSError, UnicodeError, json.JSONDecodeError):
+              if source_path.is_symlink() or not source_path.is_file():
+                  raise ValueError("source")
+              with source_path.open("rb") as stream:
+                  raw = stream.read(65537)
+              if len(raw) > 65536:
+                  raise ValueError("size")
+              source = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+          except (OSError, ValueError, RecursionError):
               write_fallback()
               raise SystemExit(1)
-          if not isinstance(source, dict) or not isinstance(source.get("ok"), bool):
+          if not isinstance(source, dict) or source.get("ok") is not True or source.get("control_account_preserved") is not True:
               write_fallback()
               raise SystemExit(1)
 
@@ -1381,6 +1393,11 @@ jobs:
                   "tournaments_deleted": bounded_count("tournaments_deleted"),
                   "control_account_preserved": source["control_account_preserved"] is True,
               }
+              markers = projection["markers"]
+              users = projection["users_deleted"]
+              tournaments = projection["tournaments_deleted"]
+              if "schema" in source and (type(source["schema"]) is not int or source["schema"] != 1):
+                  raise ValueError("schema")
               if "never_started" in source:
                   load_run_id = source.get("load_run_id")
                   load_run_attempt = source.get("load_run_attempt")
@@ -1403,12 +1420,52 @@ jobs:
                   projection["load_run_id"] = load_run_id
                   projection["load_run_attempt"] = load_run_attempt
                   projection["load_source_sha"] = load_source_sha
-              elif any(key in source for key in ("load_run_id", "load_run_attempt", "load_source_sha")):
-                  raise ValueError("unbound never_started receipt")
-              if "partial_run_root_removed" in source:
-                  if not isinstance(source["partial_run_root_removed"], bool):
+              elif "partial_run_root_removed" in source:
+                  if source["partial_run_root_removed"] is not True or markers or users or tournaments:
                       raise ValueError("partial_run_root_removed")
-                  projection["partial_run_root_removed"] = source["partial_run_root_removed"]
+                  projection["partial_run_root_removed"] = True
+              elif not 1 <= markers <= 20:
+                  raise ValueError("markers")
+              elif "already_cleaned" in source:
+                  if source["already_cleaned"] is not True or users or tournaments:
+                      raise ValueError("already_cleaned")
+                  projection["already_cleaned"] = True
+
+              # Only the legacy schema-1 aggregate and the two no-data receipts
+              # can lack a DB/Redis proof. Manual recovery has no target totals.
+              if "read_models" in source:
+                  if "partial_run_root_removed" in projection:
+                      raise ValueError("unexpected proof")
+                  for key in ("remaining_users", "remaining_tournaments", "remaining_sessions", "remaining_audit_logs"):
+                      if bounded_count(key) != 0:
+                          raise ValueError(key)
+                      projection[key] = 0
+                  cache = source["read_models"]
+                  if (not isinstance(cache, dict) or set(cache) != {"keys_expected", "keys_deleted", "keys_remaining"}
+                          or any(type(v) is not int or v < 0 for v in cache.values())):
+                      raise ValueError("read_models")
+                  expected, deleted = cache["keys_expected"], cache["keys_deleted"]
+                  if cache["keys_remaining"] or not deleted <= expected <= 40_280:
+                      raise ValueError("read model residuals")
+                  if "never_started" in projection:
+                      if expected:
+                          raise ValueError("never_started inventory")
+                  elif "already_cleaned" in projection:
+                      # Only private Ready can exceed lifecycle's 20,140 keys.
+                      # Its replay verifies the stored inventory without deleting.
+                      if expected > 20_140 and (deleted or markers != 1):
+                          raise ValueError("replay inventory")
+                  else:
+                      legacy = tournaments <= 64 * markers and expected == 4 * tournaments
+                      expanded = (markers == 1 and tournaments <= 40 and 14 * tournaments <= users <= 20_000
+                                  and expected == 2 * users + 7 * tournaments)
+                      if not users or not (legacy or expanded):
+                          raise ValueError("cleanup inventory")
+                  projection["read_models"] = cache
+              elif "already_cleaned" in projection or not {"schema", "never_started", "partial_run_root_removed"} & source.keys():
+                  raise ValueError("missing proof")
+              if set(source) | {"schema"} != set(projection):
+                  raise ValueError("unexpected fields")
           except (KeyError, ValueError, TypeError):
               write_fallback()
               raise SystemExit(1)
@@ -2109,6 +2166,16 @@ jobs:
           print(f"- Tournaments deleted: {payload.get('tournaments_deleted', 0)}")
           if payload.get("never_started") is True:
               print("- Fixture state: verified never started; zero data deleted")
+          if payload.get("partial_run_root_removed") is True:
+              print("- Partial run root removed. Zero markers and no data deleted.")
+          if payload.get("already_cleaned") is True:
+              print("- Prior cleanup revalidated. No new database deletions.")
+          if "read_models" in payload:
+              cache = payload["read_models"]
+              print(f"- Remaining users/tournaments/sessions/audit logs: {payload['remaining_users']}/"
+                    f"{payload['remaining_tournaments']}/{payload['remaining_sessions']}/{payload['remaining_audit_logs']}")
+              print(f"- Redis keys expected/deleted/remaining: {cache['keys_expected']}/{cache['keys_deleted']}/{cache['keys_remaining']}")
+          print("- Cleanup evidence only. No load-completion credit.")
           print(f"- Control account preserved: `{payload.get('control_account_preserved')}`")
           PY
 
@@ -2151,4 +2218,6 @@ jobs:
           payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           if payload.get("ok") is not True:
               raise SystemExit("cleanup-summary.json does not report ok=true")
+          if payload.get("control_account_preserved") is not True:
+              raise SystemExit("cleanup-summary.json does not confirm control preservation")
           PY

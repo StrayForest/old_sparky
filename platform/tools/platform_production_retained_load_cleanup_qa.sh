@@ -251,7 +251,17 @@ test "$platform_origin" = "$EXPECTED_ORIGIN" || {
 
 CLEANUP_STAGE="run_root"
 run_root="$RUN_ROOT_BASE/gha-$load_run_id"
-if [[ -f "$run_root/lifecycle-attempt.json" || ! -e "$run_root" ]]; then
+private_intent="$run_root/private-ready-attempt.json"
+private_empty="$run_root/private-ready-empty.json"
+partial_empty="$run_root/partial-root-empty.json"
+private_attempt=0
+if [[ -e "$private_intent" || -L "$private_intent" ]]; then
+  private_attempt=1
+elif [[ -e "$private_empty" || -L "$private_empty" ]]; then
+  exit 1
+fi
+if [[ "$private_attempt" == "1" || -f "$run_root/lifecycle-attempt.json" || ! -e "$run_root" \
+      || -e "$run_root/external-vote" || -L "$run_root/external-vote" ]]; then
   # A release lock alone cannot exclude a reparented observer or setup child.
   "$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" \
     --verify-no-active-run "$load_run_id" >/dev/null || exit 1
@@ -341,7 +351,7 @@ test ! -L "$run_root" || {
 }
 run_root_uid="$(stat -c '%u' -- "$run_root")"
 run_root_mode="$(stat -c '%a' -- "$run_root")"
-if [[ "$run_root_uid" == "0" ]]; then
+if [[ "$run_root_uid" == "0" && "$private_attempt" == "0" ]]; then
   # Recovery fixtures created by the pre-0700 supervisor may have inherited
   # the default mode on an intermediate directory. Normalize that exact,
   # already root-owned non-symlink path before enforcing the invariant.
@@ -362,18 +372,71 @@ shopt -u nullglob
 recovery_profile=""
 profile_count=0
 for candidate_profile in read-mix write-burst external-vote; do
+  if [[ -L "$run_root/$candidate_profile" || ( -e "$run_root/$candidate_profile" && ! -d "$run_root/$candidate_profile" ) ]]; then
+    exit 1
+  fi
   if [[ -d "$run_root/$candidate_profile" ]]; then
     profile_count=$((profile_count + 1))
     recovery_profile="$candidate_profile"
   fi
 done
+if [[ -d "$run_root/external-vote" && "$profile_count" != "1" ]]; then
+  exit 1
+fi
+if [[ "$profile_count" != "0" && "$recovery_profile" != "external-vote" \
+      && ( -e "$run_root/diagnostic-abort-binding.json" || -L "$run_root/diagnostic-abort-binding.json" \
+      || -e "$run_root/observer-progress.json" || -L "$run_root/observer-progress.json" ) ]]; then
+  exit 1
+fi
+if [[ -e "$partial_empty" || -L "$partial_empty" ]]; then
+  [[ "$profile_count" == "0" && "$private_attempt" == "0" ]] || exit 1
+fi
+if [[ "$private_attempt" == "1" || ( "$profile_count" == "0" && -e "$run_root/observer-progress.json" ) ]]; then
+  # Authenticate the original run against the already validated dispatcher
+  # tuple before invoking the unchanged, isolated recovery payload.
+  [[ "$profile_count" == "0" || ( "$profile_count" == "1" && "$recovery_profile" == "external-vote" ) ]] || exit 1
+  recovery_profile="external-vote"
+  "$SYSTEM_PYTHON" -I -B - "$run_root" "$load_run_id" "$target_sha" "$app_target_sha" "$source_binding_b64" "$private_attempt" 2>/dev/null <<'PY' || exit 1
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "/opt/oldsparky/platform/current/tools")
+from platform_abort_retained_load import _closed_root_json
+from platform_noop_source_binding import validate_active_runtime_binding_argument
+
+root = Path(sys.argv[1])
+run, runner, app, encoded, private = sys.argv[2:]
+intent = _closed_root_json(root / "private-ready-attempt.json", maximum=4096)
+progress = _closed_root_json(root / "observer-progress.json", maximum=4096)
+digest = None
+if encoded:
+    binding = validate_active_runtime_binding_argument(encoded, expected_runner_sha=runner)
+    canonical = json.dumps(binding, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
+if (
+    not progress or root.name != f"gha-{run}" or private not in {"0", "1"}
+    or (runner == app) != (digest is None)
+    or progress["run_id"] != run or progress["run_attempt"] != "1"
+    or progress["source_sha"] != runner or progress["profile_id"] != "external-vote"
+    or (private == "0" and intent is not None)
+    or (private == "1" and (
+        not intent or intent["external_run_id"] != run or intent["external_run_attempt"] != "1"
+        or intent["runner_sha"] != runner or intent["app_target_sha"] != app
+        or intent["source_binding_sha256"] != digest
+    ))
+):
+    raise SystemExit(1)
+PY
+fi
 recovery_needed=0
 if (( ${#summaries[@]} != 1 )); then
   recovery_needed=1
 elif (( profile_count == 1 )) && [[ ! -f "$run_root/$recovery_profile/$recovery_profile.json" ]]; then
   recovery_needed=1
 fi
-if (( recovery_needed == 1 )) || {
+if [[ "$private_attempt" == "1" ]] || (( profile_count == 0 || recovery_needed == 1 )) || {
   [[ "$recovery_profile" == "external-vote" ]] && (( profile_count == 1 ));
 }; then
   # A coordinator can fail before publishing its cleanup inventory (for
@@ -382,16 +445,29 @@ if (( recovery_needed == 1 )) || {
   # exists.  A published control or report always follows the manifest path
   # below and still requires the full identity-checked cleanup.
   partial_root=0
-  if (( profile_count == 1 )) && [[ "$recovery_profile" == "external-vote" \
+  if [[ "$private_attempt" == "1" ]]; then
+    run_external_vote_recovery
+    if [[ -f "$private_empty" && ! -L "$private_empty" ]]; then
+      partial_root=1
+    fi
+  elif (( profile_count == 1 )) && [[ "$recovery_profile" == "external-vote" \
       && -f "$run_root/lifecycle-attempt.json" ]]; then
     rm -f -- "$run_root/lifecycle-empty.json"
     run_external_vote_recovery
     if [[ -f "$run_root/lifecycle-empty.json" && ! -L "$run_root/lifecycle-empty.json" ]]; then
       partial_root=1
     fi
-  elif (( profile_count == 0 )) && [[ ! -e "$run_root/lifecycle-attempt.json" \
-    && ! -e "$run_root/control.json" && ! -e "$run_root/event-triggered.json" \
-    && ! -e "$run_root/matrix-summary.json" ]]; then
+  elif (( profile_count == 0 )); then
+    [[ ! -e "$run_root/lifecycle-attempt.json" && ! -e "$run_root/control.json" \
+       && ! -e "$run_root/event-triggered.json" && ! -e "$run_root/matrix-summary.json" \
+       && ! -e "$run_root/diagnostic-abort-binding.json" && ${#summaries[@]} == 0 ]] || exit 1
+    "$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" \
+      --verify-no-active-run "$load_run_id" >/dev/null || exit 1
+    # No directory alone can prove that the first transaction did not
+    # commit. The same pinned payload checks the entire exact run prefix.
+    recovery_profile="external-vote"
+    run_external_vote_recovery
+    [[ -f "$partial_empty" && ! -L "$partial_empty" ]] || exit 1
     partial_root=1
   fi
   if (( partial_root == 1 )); then
@@ -424,7 +500,7 @@ if (( recovery_needed == 1 )) || {
     echo "No fixture inventory was published; removed the exact partial run root."
     exit 0
   fi
-  if (( profile_count == 1 )) && [[ ! -f "$run_root/lifecycle-attempt.json" ]]; then
+  if (( profile_count == 1 )) && [[ "$private_attempt" == "0" && ! -f "$run_root/lifecycle-attempt.json" ]]; then
     run_external_vote_recovery
   fi
   shopt -s nullglob

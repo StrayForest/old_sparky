@@ -2,7 +2,7 @@
 
 - Status: Active how-to and reference
 - Owner: Production operator
-- Last reviewed: 2026-12-26
+- Last reviewed: 2026-12-27
 
 ## Runtime checks
 
@@ -216,13 +216,11 @@ in the existing API journal. Check coverage before attributing elapsed time.
 
 ### Live production external load
 
-For public capacity testing use the external-runner workflow, not a generator
-running beside the API on the VPS. The workflow keeps fixture preparation and
-exact cleanup on the origin, while the measured HTTP client runs on a
-GitHub-hosted runner outside Cloudflare's origin network. It supports the
-current `ready-vote`, `read-mix` and authenticated `page-load` profiles and collects a
-parallel origin observer report. Temporary session/CSRF credentials are never
-published as an artifact.
+Run authorized public HTTPS measurements only through the external-load
+workflow. The origin prepares and removes the fixture and runs the observer.
+A GitHub-hosted client outside the origin network drives Ready Vote, read mix,
+authenticated page loads or the separate production lifecycle. Only encrypted
+fixture input and manifest bytes may cross Actions artifacts.
 The [SSR capacity diagnostic runbook](ssr-capacity-diagnostic-runbook.md)
 contains the exact zero-credit composite dispatch, source bindings, completion
 criteria, and abort/cleanup commands. It sends the control account through
@@ -295,9 +293,9 @@ an SSR timing experiment.
 For the standard full read-path stress run, select `read-mix-stress-v2`.
 It provisions 40 marked tournaments with 500 users each (20,000 authenticated
 virtual users), runs the read mix at HTTP concurrency 128, and includes 10,000
-conditional manual refreshes. This is an external HTTP load test, not 20,000
-browser processes. The fixture supervisor creates marker-qualified public
-names; do not reuse a static tournament name between runs.
+conditional manual refreshes. The [ordinary private setup](performance-external-load-safety.md#private-ready-check-setup)
+creates invite-only tournaments with unique marked names per run. The HTTP
+generator measures requests independently of browser coverage.
 
 ```bash
 set -euo pipefail
@@ -307,7 +305,9 @@ python3 - <<'PY' | gh api --method POST \
 import getpass
 import json
 import sys
+import warnings
 
+warnings.simplefilter("error", getpass.GetPassWarning)
 json.dump({"ref": "dev", "inputs": {
     "confirmation": "RUN-PRODUCTION-EXTERNAL-LOAD",
     "control_email": getpass.getpass("Control account email: "),
@@ -334,12 +334,12 @@ gh run watch <browser-run-id> --repo StrayForest/old_sparky --exit-status
 
 `expected_target_sha` binds the current `dev` runner commit; the launch workflow separately authenticates the active app source, which may differ during a docs-only/no-op state.
 
-For the full lifecycle at scale, use the QA/preprod owner route and an
-explicitly reviewed harness plan: 20 tournaments × 500 users (10,000 users),
-concurrent lifecycle waves, bracket match reports, conditional reads, terminal
-`completed` state and exact cleanup. Lifecycle has no selectable placeholder in
-the production load-profile registry and is intentionally not dispatchable
-through the production external-load workflow. The canonical harness command is:
+For a production lifecycle use only the authorized [`tournament-lifecycle-10k-v1` workflow](performance-external-load-safety.md#tournament-lifecycle-host-contract)
+and its [dedicated confirmation and measurements](origin-traffic.md). It requires a quiet
+window, terminal proof and exact cleanup. The [disposable Actions workflow](isolated-tournament-load.md)
+provides isolated diagnostics. Separately, a reviewed QA/preprod plan can exercise
+20 × 500 users in concurrent waves through bracket reports, conditional reads,
+terminal `completed` state and exact cleanup with the following harness.
 
 ```bash
 python3 platform/tools/platform_production_qa.py \

@@ -8975,6 +8975,21 @@ cleanup
             'fixture_source_binding_args+=(--lifecycle "$run_id" "$run_attempt" "$input_handoff_sha256")',
             supervisor,
         )
+        self.assertIn(
+            'elif [[ "$private_ready" == "1" ]]; then\nfixture_stdin="$control_email"\n'
+            'fixture_source_binding_args+=(--private-ready "$run_id" "$run_attempt" "$input_handoff_sha256")\nfi',
+            shell_commands(supervisor),
+        )
+        self.assertIn('[[ "$run_attempt" == "1" && -n "$input_handoff_sha256" ]] || {', supervisor)
+        self.assertIn(
+            'if [[ "$private_ready" != "1" ]]; then\n'
+            'install -d -o root -g root -m 0700 "$external_vote_root"\nfi',
+            shell_commands(supervisor),
+        )
+        self.assertLess(supervisor.index("validate_fixture_confirmation || exit 1"),
+                        supervisor.index('fixture_source_binding_args+=(--private-ready'))
+        self.assertIn('if [[ "$qa_status" == "0" ]]; then\n: > "$external_vote_ready"', shell_commands(supervisor))
+        self.assertIn('printf \'%s\\n\' "$supervisor_status" > "$supervisor_exit_path"', supervisor)
         self.assertNotIn("platform_external_tournament_lifecycle", supervisor)
         self.assertNotIn("--mode external-tournament-lifecycle", supervisor)
         self.assertNotIn('--mode read-mix', supervisor)
@@ -9044,22 +9059,54 @@ cleanup
             '[[ "$recovery_profile" == "external-vote" ]] && (( profile_count == 1 ))',
             cleanup_supervisor,
         )
+        commands = shell_commands(cleanup_supervisor)
         self.assertIn(
-            'if (( profile_count == 1 )) && [[ "$recovery_profile" == "external-vote" '
+            'if [[ "$private_attempt" == "1" || -f "$run_root/lifecycle-attempt.json" || ! -e "$run_root" '
+            '|| -e "$run_root/external-vote" || -L "$run_root/external-vote" ]]; then\n'
+            '# A release lock alone cannot exclude a reparented observer or setup child.\n'
+            '"$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" '
+            '--verify-no-active-run "$load_run_id" >/dev/null || exit 1\nfi',
+            commands,
+        )
+        self.assertIn(
+            'if [[ -d "$run_root/external-vote" && "$profile_count" != "1" ]]; then\nexit 1\nfi',
+            commands,
+        )
+        self.assertIn(
+            'if [[ "$private_attempt" == "1" ]]; then\nrun_external_vote_recovery\n'
+            'if [[ -f "$private_empty" && ! -L "$private_empty" ]]; then\npartial_root=1\nfi\n'
+            'elif (( profile_count == 1 )) && [[ "$recovery_profile" == "external-vote" '
             '&& -f "$run_root/lifecycle-attempt.json" ]]; then\n'
             'rm -f -- "$run_root/lifecycle-empty.json"\nrun_external_vote_recovery\n'
             'if [[ -f "$run_root/lifecycle-empty.json" && ! -L "$run_root/lifecycle-empty.json" ]]; then\n'
             'partial_root=1\nfi\n'
-            'elif (( profile_count == 0 )) && [[ ! -e "$run_root/lifecycle-attempt.json" '
+            'elif (( profile_count == 0 )); then\n[[ ! -e "$run_root/lifecycle-attempt.json" '
             '&& ! -e "$run_root/control.json" && ! -e "$run_root/event-triggered.json" '
-            '&& ! -e "$run_root/matrix-summary.json" ]]; then\npartial_root=1\nfi',
-            shell_commands(cleanup_supervisor),
+            '&& ! -e "$run_root/matrix-summary.json" && ! -e "$run_root/diagnostic-abort-binding.json" '
+            '&& ${#summaries[@]} == 0 ]] || exit 1\n'
+            '"$SYSTEM_PYTHON" -I -B "$TOOLS_DIR/platform_abort_retained_load.py" '
+            '--verify-no-active-run "$load_run_id" >/dev/null || exit 1',
+            commands,
         )
         self.assertIn(
-            'if (( profile_count == 1 )) && [[ ! -f "$run_root/lifecycle-attempt.json" ]]; then\n'
-            'run_external_vote_recovery\nfi',
-            shell_commands(cleanup_supervisor),
+            'recovery_profile="external-vote"\nrun_external_vote_recovery\n'
+            '[[ -f "$partial_empty" && ! -L "$partial_empty" ]] || exit 1\n'
+            'partial_root=1\nfi\nif (( partial_root == 1 )); then',
+            commands,
         )
+        self.assertIn(
+            'if (( profile_count == 1 )) && [[ "$private_attempt" == "0" && ! -f "$run_root/lifecycle-attempt.json" ]]; then\n'
+            'run_external_vote_recovery\nfi',
+            commands,
+        )
+        recovery = (REPO_ROOT / "platform/tools/platform_recover_retained_report.py").read_text()
+        self.assertIn('_require_private((private is not None) == (private_intent is not None))', recovery)
+        self.assertIn('PreprodTestRun.report_path.startswith(f"{run_root}/", autoescape=True)', recovery)
+        self.assertLess(commands.index("--verify-no-active-run"), commands.index("partial_root=0"))
+        self.assertLess(commands.index('[[ -f "$partial_empty" && ! -L "$partial_empty" ]] || exit 1'),
+                        commands.index('rm -rf -- "$run_root"'))
+        self.assertIn('trap cleanup_exit_report EXIT', cleanup_supervisor)
+        self.assertIn('printf \'PRODUCTION_RETAINED_LOAD_CLEANUP_EXIT_CODE=0\\n\'', cleanup_supervisor)
         self.assertIn("recovery_profile/$recovery_profile.json", cleanup_supervisor)
         self.assertNotIn("manifest.json\n", workflow.split("Publish external load evidence", 1)[1])
         self.assertIn("ThreadPoolExecutor", external_client)

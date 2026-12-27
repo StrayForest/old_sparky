@@ -198,6 +198,8 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
             "(" + " ".join(skipped_expression.group(1).split()) + ")",
         )
         substitutions = {
+            "steps.private-recovery.outputs.mode == 'partial'": "private_partial",
+            "steps.private-recovery.outputs.mode == 'ready'": "private_ready",
             "inputs.profile_id == 'tournament-lifecycle-10k-v1'": "lifecycle",
             "needs['cpu-diagnostic-pair'].result == 'skipped'": "pair_skipped",
             "needs.namespace-containment-barrier.outputs.namespace_closed_status == '0'": "namespace_closed",
@@ -219,6 +221,8 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
 
         def allows_cleanup(*, signal: bool = False, **overrides: bool) -> bool:
             values = {
+                "private_partial": False,
+                "private_ready": False,
                 "lifecycle": False,
                 "always_true": True,
                 "namespace_closed": False,
@@ -241,6 +245,64 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
             setup_success=True, manifest_ready=True,
         ))
         self.assertTrue(allows_cleanup(namespace_closed=True, manual_clear=True, cleanup_flag=False))
+        classifier = finalizer.split("id: private-recovery\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("LOAD_RESULT: ${{ needs.load-client.result }}", classifier)
+        self.assertIn("PAIR_RESULT: ${{ needs['cpu-diagnostic-pair'].result }}", classifier)
+        self.assertIn("NORMAL_CONFIRMATION: ${{ inputs.confirmation == 'RUN-PRODUCTION-EXTERNAL-LOAD' }}", classifier)
+        classify = textwrap.dedent(classifier.split("run: |\n", 1)[1])
+        initial = dict(
+            GITHUB_RUN_ATTEMPT="1", VALIDATION_RESULT="success", NORMAL_CONFIRMATION="true",
+            LOAD_RESULT="skipped", PAIR_RESULT="skipped", CANDIDATE_ARTIFACT_ID="", PAIR_ARTIFACT_ID="",
+            CPU_PAIR="false", CPU_DIAGNOSTIC_ONLY="false", SSR_CAPACITY_DIAGNOSTIC_ONLY="false",
+            TIMEOUT_DIAGNOSTICS="false", PROFILE_ID="ready-vote-slo-v2", PRIVATE_READY_HANDOFF="b" * 64,
+            PRIVATE_READY_DESCRIPTOR="", SETUP_STATUS="1", MANIFEST_READY="0", PRE_CANDIDATE="1", SUPERVISOR_EXIT="2",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "outputs"
+
+            def authorize(expected, **changes):
+                output.write_text("")
+                env = {**initial, **changes, "GITHUB_OUTPUT": str(output)}
+                result = subprocess.run(
+                    ["/bin/bash", "-c", classify], env=env, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), f"mode={expected}\n" if expected else "")
+                state = dict(
+                    cpu_only=False, private_partial=expected == "partial", private_ready=expected == "ready",
+                    manifest_ready=env["MANIFEST_READY"] == "1", load_skipped=env["LOAD_RESULT"] == "skipped",
+                    pair_skipped=env["PAIR_RESULT"] == "skipped",
+                )
+                self.assertEqual(allows_cleanup(**state), bool(expected))
+                self.assertEqual(allows_cleanup(signal=True, **state), expected == "ready")
+
+            complete = dict(SETUP_STATUS="0", MANIFEST_READY="1", PRE_CANDIDATE="0", SUPERVISOR_EXIT="")
+            authorize("partial")
+            authorize("ready", **complete)
+            paired = dict(CPU_PAIR="true", PROFILE_ID="authenticated-page-load-v1")
+            authorize("partial", **paired)
+            authorize("ready", **complete, **paired)
+            authorize("", CPU_PAIR="true")
+            authorize("", **complete, CPU_PAIR="true")
+            for drift in (
+                dict(GITHUB_RUN_ATTEMPT="2"), dict(VALIDATION_RESULT="failure"), dict(NORMAL_CONFIRMATION="false"),
+                dict(CPU_PAIR=""), dict(CPU_DIAGNOSTIC_ONLY="true"), dict(SSR_CAPACITY_DIAGNOSTIC_ONLY="true"),
+                dict(TIMEOUT_DIAGNOSTICS="true"), dict(PROFILE_ID="read-mix-concurrency-ramp-v1"),
+                dict(PROFILE_ID="tournament-lifecycle-10k-v1"), dict(PRIVATE_READY_HANDOFF=""),
+                dict(CANDIDATE_ARTIFACT_ID="10"), dict(PAIR_ARTIFACT_ID="20"),
+                *({job: status} for job in ("LOAD_RESULT", "PAIR_RESULT") for status in ("", "success", "failure", "cancelled")),
+            ):
+                authorize("", **drift)
+                authorize("", **complete, **drift)
+                authorize("", **(paired | drift))
+                authorize("", **(paired | complete | drift))
+            for marker in ("", "0", "02", "invalid", "256"):
+                authorize("", SUPERVISOR_EXIT=marker)
+                authorize("", **paired, SUPERVISOR_EXIT=marker)
+            authorize("", PRE_CANDIDATE="0")
+            authorize("", PRIVATE_READY_DESCRIPTOR="unexpected")
+            authorize("", SETUP_STATUS="0")
+            authorize("", MANIFEST_READY="1")
         lifecycle = {"lifecycle": True, "cpu_only": False, "ssr_only": False}
         self.assertTrue(allows_cleanup(**lifecycle))
         self.assertFalse(allows_cleanup(signal=True, **lifecycle))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import importlib.util
 import json
@@ -81,6 +82,203 @@ class RetainedWriteBurstReportRecoveryTests(unittest.TestCase):
         report["user_ids"] = {"complete_inventory_in_final_report": True, "count": 20_000}
         with self.assertRaises((RuntimeError, ValueError)):
             recovery.build_recovered_summary(report, **args, load_run_id="25")
+        self._check_private_preseed_recovery()
+        self._check_no_profile_recovery()
+
+    def _check_no_profile_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_root = root / "gha-25"
+            run_root.mkdir(mode=0o700)
+            witness = run_root / "partial-root-empty.json"
+            control_id = str(uuid4())
+            args = SimpleNamespace(
+                run_root=run_root, mode="external-vote", load_run_id="25", control_email="control@example.invalid",
+            )
+            settings = SimpleNamespace(platform_environment="production", platform_web_origin=recovery.EXPECTED_ORIGIN)
+
+            def execute(*, blocked=False, row=None, control=True):
+                db = AsyncMock()
+                db.__aenter__.return_value = db
+                db.scalar.side_effect = [not blocked, row]
+                db.scalars.return_value = SimpleNamespace(all=lambda: [control_id] if control else [])
+                with patch.object(recovery, "session_factory", return_value=lambda: db):
+                    try:
+                        return asyncio.run(recovery.recover(args))
+                    finally:
+                        db.commit.assert_not_awaited()
+                        if blocked:
+                            db.scalars.assert_not_awaited()
+                            db.scalar.assert_awaited_once()
+                        if len(db.scalar.await_args_list) == 2:
+                            locked, lookup = [call.args[0].compile() for call in db.scalar.await_args_list]
+                            self.assertIn("pg_try_advisory_xact_lock", str(locked))
+                            digest = hashlib.sha256(b"oldsparky:retained-load:25").digest()
+                            self.assertEqual(list(locked.params.values()), [int.from_bytes(digest[:8], "big", signed=True)])
+                            self.assertIn("preprod_test_runs.report_path LIKE", str(lookup))
+                            self.assertIn(str(run_root), lookup.params.values())
+                            self.assertIn(f"{run_root}/".replace("/", "//").replace("_", "/_"), lookup.params.values())
+
+            with (
+                patch.object(recovery, "RUN_ROOT_PATTERN", re.compile(re.escape(str(root)) + r"/gha-(?P<run_id>25)")),
+                patch.object(recovery, "get_settings", return_value=settings),
+                patch.object(recovery, "validate_platform_settings"),
+            ):
+                for kwargs in ({"row": str(uuid4())}, {"control": False}, {"blocked": True}):
+                    with self.assertRaises(RuntimeError):
+                        execute(**kwargs)
+                    self.assertFalse(witness.exists())
+                for name in ("diagnostic-abort-binding.json", "private-ready-empty.json", "manifest.json",
+                             "lifecycle-attempt.json", "matrix-summary.json", "event-triggered.json", "unknown"):
+                    extra = run_root / name
+                    recovery._write_root_json(extra, {"fixture_kind": "external_load"}, canonical=True)
+                    with self.assertRaises(RuntimeError):
+                        execute()
+                    extra.unlink()
+                mixed = run_root / "read-mix"
+                mixed.mkdir(mode=0o700)
+                with self.assertRaises(RuntimeError):
+                    execute()
+                mixed.rmdir()
+                (run_root / "cleanup-recovery-25-123.stderr").touch(mode=0o600)
+                self.assertEqual(execute(), {"users": 0, "tournaments": 0})
+                self.assertEqual(json.loads(witness.read_bytes()), {
+                    "schema": 1, "empty": True, "passed": False, "external_run_id": "25",
+                })
+                with self.assertRaises(RuntimeError):
+                    execute(row=str(uuid4()))  # A previous witness cannot replace a fresh lookup.
+                self.assertFalse((run_root / "external-vote").exists())
+                self.assertFalse((run_root / "matrix-summary.json").exists())
+
+    def _check_private_preseed_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_root = root / "gha-25"
+            run_root.mkdir(mode=0o700)
+            path, summary = recovery._recovery_paths(run_root, "external-vote")
+            attempt = run_root / "private-ready-attempt.json"
+            proof = run_root / "private-ready-empty.json"
+            marker = "preprod261222000001abcd"
+            control_id = str(uuid4())
+            intent = {
+                "schema": 1, "fixture_kind": "external_ready_private_v1", "external_run_id": "25",
+                "external_run_attempt": "1", "input_handoff_sha256": "c" * 64, "marker": marker,
+                "runner_sha": "a" * 40, "app_target_sha": "a" * 40, "source_binding_sha256": None,
+                "report_path": str(path), "tournament_count": 1, "users_per_tournament": 14,
+                "control_user_id": control_id, "preprod_run_id": str(uuid4()),
+            }
+            args = SimpleNamespace(
+                run_root=run_root, mode="external-vote", load_run_id="25", control_email="control@example.invalid",
+            )
+            progress = {
+                "run_id": "25", "run_attempt": "1", "profile_id": "external-vote", "source_sha": "a" * 40,
+                "phase": "fixture_setup_requested", "stop_marker_seen": False,
+            }
+            settings = SimpleNamespace(platform_environment="production", platform_web_origin=recovery.EXPECTED_ORIGIN)
+
+            def execute(*, busy=False, control=control_id, rows=(), user=None, tournament=None):
+                db = AsyncMock()
+                db.__aenter__.return_value = db
+                db.scalar.side_effect = [not busy, user, tournament]
+                db.scalars.side_effect = [
+                    *([SimpleNamespace(all=lambda: [control] if control else [])] if attempt.exists() else []),
+                    SimpleNamespace(all=lambda: rows),
+                ]
+                with patch.object(recovery, "session_factory", return_value=lambda: db):
+                    try:
+                        return asyncio.run(recovery.recover(args))
+                    finally:
+                        db.commit.assert_not_awaited()
+                        if busy:
+                            db.scalars.assert_not_awaited()
+                            self.assertIn("pg_try_advisory_xact_lock", str(db.scalar.await_args.args[0]))
+
+            def reject(**kwargs):
+                with self.assertRaises((ValueError, RuntimeError, OSError)):
+                    execute(**kwargs)
+                self.assertFalse(proof.exists())
+                self.assertFalse(summary.exists())
+
+            with (
+                patch.object(recovery.lifecycle, "ROOT", root),
+                patch.object(recovery, "RUN_ROOT_PATTERN", re.compile(re.escape(str(root)) + r"/gha-(?P<run_id>25)")),
+                patch.object(recovery, "get_settings", return_value=settings),
+                patch.object(recovery, "validate_platform_settings"), patch("builtins.print"),
+            ):
+                path.parent.mkdir(mode=0o700)
+                reject()  # An unbound directory alone never proves an empty run.
+                recovery._write_root_json(attempt, intent, canonical=True)
+                progress_path = run_root / "observer-progress.json"
+                recovery._write_root_json(progress_path, progress, canonical=True)
+                for kwargs in (
+                    {"busy": True}, {"user": "found"}, {"tournament": "found"},
+                    {"control": None}, {"control": str(uuid4())},
+                ):
+                    reject(**kwargs)
+                for change in (
+                    {"external_run_attempt": "2"}, {"external_run_id": "26"}, {"schema": True},
+                    {"fixture_kind": "external_load"}, {"users_per_tournament": 501},
+                    {"runner_sha": "b" * 40}, {"input_handoff_sha256": None}, {"unknown": True},
+                    {"report_path": str(summary)}, {"source_binding_sha256": "f" * 64},
+                ):
+                    recovery._write_root_json(attempt, {**intent, **change}, canonical=True)
+                    reject()
+                recovery._write_root_json(attempt, intent, canonical=True)
+                for unexpected in (
+                    run_root / "lifecycle-attempt.json", run_root / "diagnostic-abort-binding.json",
+                    run_root / "matrix-summary.json", run_root / "control.json", path, path.parent / "manifest.json",
+                ):
+                    unexpected.touch(mode=0o600)
+                    reject()
+                    unexpected.unlink()
+                path.parent.chmod(0o755)
+                reject()
+                path.parent.chmod(0o700)
+                attempt.chmod(0o644)
+                reject()
+                attempt.chmod(0o600)
+                path.parent.rmdir()  # Interrupted after intent, before mkdir.
+                self.assertEqual(execute(), {"users": 0, "tournaments": 0})
+                path.parent.mkdir(mode=0o700)
+                self.assertEqual(execute(), {"users": 0, "tournaments": 0})
+                self.assertIs(json.loads(proof.read_bytes())["passed"], False)
+                self.assertNotIn(control_id, proof.read_text())
+                self.assertFalse(summary.exists())
+                with self.assertRaises(RuntimeError):
+                    execute(user="replay detected a new user")
+                proof.unlink()
+                # The producer lost its COMMIT response. The fresh SELECT
+                # must recognize a durable zero-user row and recover it.
+                stored = {
+                    "marker": marker, "origin_class": "production_origin", "mode": "write-burst",
+                    "report_path": str(path), "tournament_visibility": "invite_only",
+                    "user_ids": [], "tournament_ids": [], "requested_users": 14, "created_users": 0,
+                    "runner_sha": "a" * 40, "app_target_sha": "a" * 40, "source_binding_sha256": None,
+                    "external_vote": {
+                        "fixture_kind": "external_ready_private_v1", "tournament_count": 1, "users_per_tournament": 14,
+                        "preparation_origin": "http://127.0.0.1:8010", "measurement_origin": recovery.EXPECTED_ORIGIN,
+                    },
+                }
+                run = SimpleNamespace(
+                    id=str(uuid4()), report_path=str(path), origin=recovery.EXPECTED_ORIGIN, marker=marker,
+                    requested_users=14, created_users=0, tournaments_created=0, report=stored,
+                )
+                reject(rows=[run])
+                run.id = intent["preprod_run_id"]
+                attempt.unlink()
+                reject(rows=[run])
+                recovery._write_root_json(path, stored, canonical=True)
+                reject(rows=[run])
+                path.unlink()
+                diagnostic = run_root / "diagnostic-abort-binding.json"
+                recovery._write_root_json(diagnostic, {"fixture_kind": "external_load"}, canonical=True)
+                reject(rows=[run])
+                diagnostic.unlink()
+                recovery._write_root_json(attempt, intent, canonical=True)
+                self.assertEqual(execute(rows=[run])["users"], 0)
+                self.assertFalse(proof.exists())
+                self.assertFalse(json.loads(summary.read_bytes())["passed"])
+                self.assertNotIn(control_id, path.read_text())
 
     def _check_missing_private_reports(self, report: dict) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -93,9 +291,20 @@ class RetainedWriteBurstReportRecoveryTests(unittest.TestCase):
                 requested_users=report["requested_users"], created_users=report["created_users"],
                 tournaments_created=0, report=dict(report, report_path=str(path)),
             )
+            path.parent.mkdir(mode=0o700)
+            control_id = str(uuid4())
+            intent = {
+                "schema": 1, "fixture_kind": "external_ready_private_v1", "external_run_id": "25",
+                "external_run_attempt": "1", "input_handoff_sha256": "c" * 64, "marker": run.marker,
+                "runner_sha": "a" * 40, "app_target_sha": "a" * 40, "source_binding_sha256": None,
+                "report_path": str(path), "tournament_count": 40, "users_per_tournament": 500,
+                "control_user_id": control_id, "preprod_run_id": run.id,
+            }
+            recovery._write_root_json(run_root / "private-ready-attempt.json", intent, canonical=True)
             db = AsyncMock()
             db.__aenter__.return_value = db
-            db.scalars.return_value = SimpleNamespace(all=lambda: [run])
+            db.scalar.return_value = True
+            db.scalars.side_effect = [SimpleNamespace(all=lambda: [control_id]), SimpleNamespace(all=lambda: [run])]
             args = SimpleNamespace(
                 run_root=run_root, mode="external-vote", load_run_id="25", control_email="control@example.invalid",
             )

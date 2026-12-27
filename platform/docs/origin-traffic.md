@@ -67,7 +67,10 @@ import sys
 import warnings
 
 profile = sys.argv[1]
-if profile not in {"ready-vote-slo-v2", "read-mix-human-v2", "ready-vote-transport-pair-v1", "tournament-lifecycle-10k-v1"}:
+if profile not in {
+    "ready-vote-slo-v2", "read-mix-human-v2", "ready-vote-transport-pair-v1",
+    "ready-vote-capacity-ramp-v2", "ready-vote-saturation-ramp-v4", "tournament-lifecycle-10k-v1",
+}:
     raise SystemExit("Select the approved profile")
 warnings.simplefilter("error", getpass.GetPassWarning)
 json.dump({"ref": "dev", "inputs": {
@@ -96,21 +99,32 @@ gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
 
 4. Verify the exact `platform-production-external-load-<run-id>-<attempt>`
    artifact identity, size and digest before opening its private ZIP.
-   Require the cleanup summary to confirm control account preservation.
-   In sanitized `external-load.json`, verify the profile ID and digest,
+   Require successful teardown and the [exact cleanup proof](retained-load-and-web-verification.md#verify-cleanup-evidence)
+   for the selected fixture, including control preservation. In sanitized
+   `external-client/external-load.json`, verify the profile ID and digest,
    `run_window_status=complete`, `phase_windows_status=complete`, full
-   timing populations and zero dropped
-   work. Use the selected phase's UTC `started_at` and `finished_at`. Reject
-   extra, missing or unordered windows. Keep the workflow's acceptance
-   result and record synthetic attempts, errors, retries and latency from
-   the corresponding client phase separately.
+   timing populations and zero dropped work. Reject extra, missing or unordered
+   windows and partial or recovery-only results. Use the selected window's UTC
+   `started_at` and `finished_at`. Record client attempts, errors, retries and
+   latency separately and retain the workflow's acceptance decision.
 
 | Supported profile | Ordered public phase windows | Measured client phase |
 | --- | --- | --- |
-| `ready-vote-slo-v2` | `write_burst`, `write_burst` | `phases.primary` with its raw HTTP and logical summaries. Exclude duplicate votes and follow-up state reads. |
+| `ready-vote-slo-v2` | `write_burst`, `write_burst` | First window only, `phases.primary` with its raw HTTP and logical summaries. Exclude duplicate votes and follow-up state reads. |
+| [`ready-vote-capacity-ramp-v2`](../performance/profiles/ready-vote-capacity-ramp-v2.json) | Seven `write_burst` windows then one duplicate `write_burst` | `rate_20`, `rate_30`, `rate_40`, `rate_50`, `rate_60`, `rate_70`, `rate_80` in order (10,500 logical actions). |
+| [`ready-vote-saturation-ramp-v4`](../performance/profiles/ready-vote-saturation-ramp-v4.json) | Four `write_burst` windows then one duplicate `write_burst` | `rate_120`, `rate_125`, `rate_130`, `rate_135` in order (15,300 logical actions). |
 | `read-mix-human-v2` | `read_mix_c128` | `phases.read_mix` |
-| `ready-vote-transport-pair-v1` | `write_external_vote_close_a`, `write_external_vote_keepalive_b`, `write_external_vote_keepalive_c`, `write_external_vote_close_d` | Compare `close_a`, `keepalive_b`, `keepalive_c` and `close_d` individually. |
+| `ready-vote-transport-pair-v1` | `write_external_vote_close_a`, `write_external_vote_keepalive_b`, `write_external_vote_keepalive_c`, `write_external_vote_close_d`, `write_burst` | Compare `close_a`, `keepalive_b`, `keepalive_c` and `close_d` individually. |
 | `tournament-lifecycle-10k-v1` | All 36 `traffic.phases[].name` values in the exact [profile](../performance/profiles/tournament-lifecycle-10k-v1.json) order | Use `registration_join` for the primary comparison. Compare `ready_vote`, `initial_bracket`, `teammate_profile`, `opponent_profile` and `completed_workspace` separately. |
+
+For both ramps and the transport pair, map the ordered profile names
+to `phases.ramp.phases` by replacing hyphens with underscores. Verify each
+window falls inside its matching row's UTC bounds. Require `complete=true`,
+`configured_actions=submitted_actions` equal to the profile's logical actions,
+`missing_actions=0` and complete logical and raw HTTP timings in every row.
+The last window is the zero-action duplicate pass. Exclude it and the state
+reads. Compare each measured step separately with the same setup and cleanup
+bounds. A complete stress comparison cannot establish supported capacity.
 
 For lifecycle stress evidence verify that each `phase_windows[].phase`
 matches its profile name and the corresponding `phases` entry. Require

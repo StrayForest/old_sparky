@@ -2,22 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import unittest
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from traceback import extract_tb
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
 from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from unittest.mock import patch
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services import tournament_workflow, tournament_write_serialization
 from apps.platform_api.app.services.tournament_workflow import transition_locked_tournament_status
 from apps.platform_api.app.services import tournament_profile_access
+from apps.platform_api.app.services.profile_read_models import profile_read_model_key
+from apps.platform_api.app.services.tournament_read_models import read_model_key
+from apps.platform_api.app.services.user_account_read_models import user_account_read_model_key
 from python_packages.platform_domain.tournaments import TournamentWorkflowError
 from python_packages.platform_infra.config import get_settings
 from python_packages.platform_infra.csrf import csrf_cookie_name
@@ -25,6 +34,8 @@ from python_packages.platform_infra.db import dispose_engine, engine, session_fa
 from python_packages.platform_infra.models import (
     AuditLog,
     DeadlockProfile,
+    PreprodTestRun,
+    Role,
     Tournament,
     TournamentDeadlockAssignmentRun,
     TournamentDeadlockCaptainRound,
@@ -33,9 +44,12 @@ from python_packages.platform_infra.models import (
     TournamentParticipant,
     TournamentParticipantSlot,
     User,
+    UserRole,
+    UserSession,
     new_uuid,
 )
 from python_packages.platform_infra.redis import redis_client
+from python_packages.platform_infra.security import session_token_digest
 from tests.platform_async_case import (
     PlatformIsolatedAsyncioTestCase,
     next_test_asgi_peer,
@@ -45,12 +59,14 @@ from tests.platform_integration_password import (
     INTEGRATION_PASSWORD,
     patch_integration_registration_hash,
 )
+from tools.platform_test_runner import validate_test_resource_configuration
 
 INACTIVE_PARTICIPANT_STATUSES = ("withdrawn", "disqualified")
 
 
 class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        validate_test_resource_configuration(get_settings())
         self.prefix = f"it-as03-{uuid4().hex[:8]}"
         self.password = INTEGRATION_PASSWORD
         self.base_url = "https://testserver"
@@ -348,6 +364,231 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
                 await release.wait()
             await db_session.commit()
             self.assertEqual(transition.to_status, "registration_closed")
+
+    async def test_private_ready_fixture_cleanup_and_durable_replay(self) -> None:
+        control = User(
+            email=f"{self.prefix}-control@example.com",
+            display_name="Control",
+            email_verified_at=datetime.now(UTC),
+        )
+        async with session_factory()() as db:
+            db.add(control)
+            await db.commit()
+        for lost_response in (False, True):
+            with self.subTest(lost_response=lost_response), TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                report_path = root / "gha-12345" / "external-vote" / "external-vote.json"
+                try:
+                    try:
+                        await self._exercise_private_ready(control, report_path, lost_response)
+                    finally:
+                        await self._remove_private_ready_test_data(report_path)
+                except Exception as exc:
+                    # Do not let request bodies, SQL parameters or credential files
+                    # escape into CI diagnostics, even on a failed assertion.
+                    frames = extract_tb(exc.__traceback__)
+                    frame = next(f for f in reversed(frames) if f.filename == __file__)
+                    raise AssertionError(
+                        f"Private fixture {type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}"
+                    ) from None
+
+    @staticmethod
+    def _private_ready_keys(ids: list[str], tournament: Tournament) -> list[str]:
+        keys = [key(uid) for uid in ids for key in (profile_read_model_key, user_account_read_model_key)]
+        keys.extend([
+            tournament_profile_access.profile_access_key(tournament.slug),
+            tournament_profile_access.profile_roster_key(tournament.slug),
+            tournament_profile_access.profile_viewers_key(tournament.slug),
+        ])
+        keys.extend(read_model_key(tournament.id, kind) for kind in (
+            "teams", "workspace_detail", "bracket_summary", "bracket_full",
+        ))
+        return keys
+
+    async def _remove_private_ready_test_data(self, report_path: Path) -> None:
+        # Also remove the exact synthetic scope if setup or a pre-clean assertion failed.
+        async with session_factory()() as db:
+            run = await db.scalar(select(PreprodTestRun).where(PreprodTestRun.report_path == str(report_path)))
+            if run is None:
+                return
+            emails = [f"{run.marker}-{label}@example.com" for label in (
+                "organizer", *(f"p{i:05d}" for i in range(1, 14)),
+            )]
+            ids = list(await db.scalars(select(User.id).where(User.email.in_(emails))))
+            tournaments = await db.scalars(select(Tournament).where(Tournament.organizer_user_id.in_(ids)))
+            for tournament in tournaments:
+                await redis_client(shared=True).delete(*self._private_ready_keys(ids, tournament))
+                await db.execute(delete(Tournament).where(Tournament.id == tournament.id))
+            await db.execute(delete(AuditLog).where(AuditLog.actor_user_id.in_(ids)))
+            await db.execute(delete(User).where(User.id.in_(ids)))
+            await db.delete(run)
+            await db.commit()
+
+    async def _prepare_private_ready(self, fixture, args, control: User, lost_response: bool) -> dict:
+        run_root = args.report_path.parent.parent
+        run_root.mkdir(mode=0o700)
+        intent_path = run_root / "private-ready-attempt.json"
+        intents = []
+        created = False
+
+        def capture_intent(_conn, _cursor, statement, *_args):
+            if "insert into platform.preprod_test_runs " in statement.lower():
+                self.assertEqual(intent_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(args.report_path.parent.stat().st_mode & 0o777, 0o700)
+                intents.append(json.loads(intent_path.read_text()))
+
+        async def after_response(response: httpx.Response) -> None:
+            nonlocal created
+            if response.request.url.path == "/api/v1/tournaments" and response.status_code == 201:
+                created = True
+                if lost_response:
+                    raise httpx.ReadError("Dropped successful creation response")
+
+        async def asgi_client(qa, origin):
+            self.assertEqual(origin, fixture.LOCAL_API_ORIGIN)
+            qa.request_origin = get_settings().platform_web_origin
+            client = await self._new_client()
+            client.base_url = f"{self.base_url}/api/v1"
+            client.event_hooks["response"].append(after_response)
+            return client
+
+        # Scope the CLI identity checks to this module and the test runner's UID.
+        # Never change host permissions or the application settings.
+        local_os = SimpleNamespace(**(vars(os) | {"geteuid": lambda: 0, "environ": {}}))
+        stdin = SimpleNamespace(buffer=BytesIO(f"{control.email}\n".encode("ascii")))
+        with (
+            patch.object(fixture, "os", local_os),
+            patch.object(fixture, "_private_owner", lambda metadata: metadata.st_uid == os.geteuid()),
+            patch.object(fixture, "sys", SimpleNamespace(stdin=stdin)),
+            patch.object(fixture.ProductionQa, "new_client", asgi_client),
+        ):
+            sync_engine = engine().sync_engine
+            event.listen(sync_engine, "before_cursor_execute", capture_intent)
+            try:
+                if lost_response:
+                    with self.assertRaises(httpx.ReadError):
+                        await fixture._prepare(args)
+                else:
+                    await fixture._prepare(args)
+            finally:
+                event.remove(sync_engine, "before_cursor_execute", capture_intent)
+        self.assertTrue(created)
+        self.assertEqual(len(intents), 1)
+        return intents[0]
+
+    async def _exercise_private_ready(self, control: User, report_path: Path, lost_response: bool) -> None:
+        from tools import platform_cleanup_retained_matrix as cleanup
+        from tools import platform_cleanup_retained_orphan as orphan
+        from tools import platform_prepare_external_vote_fixture as fixture
+
+        root = report_path.parents[2]
+        args = SimpleNamespace(
+            private_ready=["12345", "1", "b" * 64], tournament_count=1, users_per_tournament=14,
+            concurrency=2, http_timeout=30, origin=fixture.PUBLIC_ORIGIN, local_origin=fixture.LOCAL_API_ORIGIN,
+            runner_sha="a" * 40, env_file=root / "unused", report_path=report_path,
+            manifest_path=report_path.with_name("manifest.json"),
+        )
+        with patch.object(fixture.lifecycle, "ROOT", root), patch.object(orphan, "RUN_ROOT_BASE", root):
+            intent = await self._prepare_private_ready(fixture, args, control, lost_response)
+            async with session_factory()() as db:
+                run_query = select(PreprodTestRun).where(PreprodTestRun.report_path == str(report_path))
+                run = (await db.scalars(run_query)).one()
+                self.assertTrue(intent == {
+                    "schema": 1, "fixture_kind": "external_ready_private_v1",
+                    "external_run_id": "12345", "external_run_attempt": "1", "input_handoff_sha256": "b" * 64,
+                    "runner_sha": args.runner_sha, "app_target_sha": args.runner_sha, "source_binding_sha256": None,
+                    "marker": run.marker, "report_path": str(report_path), "tournament_count": 1, "users_per_tournament": 14,
+                    "control_user_id": control.id, "preprod_run_id": run.id,
+                })
+                self.assertTrue(run.report == json.loads(report_path.read_text()))
+                self.assertEqual(run.status, "failed" if lost_response else "passed")
+                ids = run.report["user_ids"]
+                self.assertEqual(len(set(ids)), 14)
+                users = (await db.scalars(select(User).where(User.id.in_(ids)))).all()
+                by_email = {user.email: user.id for user in users}
+                labels = ["organizer", *(f"p{i:05d}" for i in range(1, 14))]
+                self.assertTrue(ids == [by_email[f"{run.marker}-{label}@example.com"] for label in labels])
+                self.assertTrue(all(u.public_tournament_credits == u.private_tournament_credits == 0 for u in users))
+                roles = await db.execute(select(UserRole.user_id, Role.slug).join(Role).where(UserRole.user_id.in_(ids)))
+                self.assertTrue(set(roles) == {(uid, role) for uid in ids for role in ("authenticated_user", "player")})
+                sessions = (await db.scalars(select(UserSession).where(UserSession.user_id.in_(ids)))).all()
+                self.assertEqual(len(sessions), 14)
+                self.assertTrue({s.user_id for s in sessions} == set(ids))
+                tournament = (await db.scalars(select(Tournament).where(Tournament.organizer_user_id.in_(ids)))).one()
+                tid = tournament.id
+                self.assertTrue(tournament.organizer_user_id == ids[0])
+                self.assertEqual(tournament.visibility, "invite_only")
+                self.assertTrue(tournament.slug == f"wb01-{run.marker[-10:]}-exter")
+                self.assertTrue(run.report["tournament_ids"] == ([] if lost_response else [tid]))
+                invite = (await db.scalars(select(TournamentInvite).where(TournamentInvite.tournament_id == tid))).one()
+                self.assertTrue(args.manifest_path.exists() == (not lost_response))
+                public_receipts = report_path.read_text() + report_path.with_name("fixture-timing.json").read_text()
+                if not lost_response:
+                    manifest = json.loads(args.manifest_path.read_text())
+                    self.assertTrue([item["user_id"] for item in manifest["users"]] == ids)
+                    self.assertTrue([item["id"] for item in manifest["tournaments"]] == [tid])
+                    self.assertTrue({s.user_id: s.token_digest for s in sessions} == {
+                        item["user_id"]: session_token_digest(item["session_token"]) for item in manifest["users"]
+                    })
+                    self.assertTrue(all(item[key] not in public_receipts for item in manifest["users"]
+                                        for key in ("session_token", "csrf_token")))
+                    public_receipts += args.manifest_path.read_text()
+                    ready = (await db.scalars(select(TournamentDeadlockReadyRound).where(
+                        TournamentDeadlockReadyRound.tournament_id == tid,
+                    ))).one()
+                    self.assertTrue(ready.status == "active" and set(ready.eligible_user_ids) == set(ids))
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(TournamentParticipantSlot).where(
+                        TournamentParticipantSlot.tournament_id == tid, TournamentParticipantSlot.participant_id.is_not(None),
+                    )), 14)
+                self.assertTrue(invite.code not in public_receipts and control.email not in public_receipts)
+                audit_ids = list(await db.scalars(select(AuditLog.id).where(AuditLog.actor_user_id.in_(ids))))
+                self.assertTrue(audit_ids)
+
+            anonymous = await self._new_client()
+            listing = await anonymous.get("/api/v1/tournaments", params={"search": tournament.name})
+            self.assertEqual(listing.status_code, 200)
+            self.assertTrue(all(item["slug"] != tournament.slug for item in listing.json()))
+            redis = redis_client(shared=True)
+            keys = self._private_ready_keys(ids, tournament)
+            self.assertEqual(len(set(keys)), 35)
+            if lost_response:
+                await redis.delete(*keys)
+            else:
+                await redis.mset(dict.fromkeys(keys, "fixture"))
+            expected_deleted = 0 if lost_response else 35
+            self.assertEqual(await redis.exists(*keys), expected_deleted)
+            bridge = SimpleNamespace(platform_environment="production", platform_web_origin=cleanup.EXPECTED_ORIGIN)
+            for replay in (False, True):
+                async with session_factory()() as db:
+                    current = (await db.scalars(run_query)).one()
+                    durable = orphan.build_durable_manifest(
+                        current, load_run_id="12345", control_email=control.email, allow_already_cleaned=replay,
+                    )
+                with (
+                    patch.object(cleanup, "get_settings", return_value=bridge),
+                    patch.object(cleanup, "validate_platform_settings", lambda _: validate_test_resource_configuration(get_settings())),
+                ):
+                    result = await cleanup.cleanup_manifest(durable)
+                self.assertIs(result.get("already_cleaned", False), replay)
+                self.assertEqual(result["users_deleted"], 0 if replay else 14)
+                self.assertEqual(result["tournaments_deleted"], 0 if replay else 1)
+                self.assertEqual(result["read_models"], {
+                    "keys_expected": 35, "keys_deleted": 0 if replay else expected_deleted, "keys_remaining": 0,
+                })
+                self.assertEqual(await redis.exists(*keys), 0)
+                async with session_factory()() as db:
+                    cleaned = (await db.scalars(run_query)).one()
+                    self.assertTrue(cleaned.status == "cleaned" and cleaned.report == run.report)
+                    self.assertTrue(cleaned.cleanup_state["private_ready_owned"] == {tid: tournament.slug})
+                    self.assertEqual(cleaned.cleanup_state["read_models"]["keys_deleted"], expected_deleted)
+                    self.assertTrue((await db.get(User, control.id)).email == control.email)
+                    for column, values in (
+                        (User.id, ids), (UserSession.user_id, ids), (UserRole.user_id, ids),
+                        (AuditLog.id, audit_ids), (Tournament.id, [tid]), (TournamentInvite.tournament_id, [tid]),
+                        (TournamentParticipant.tournament_id, [tid]), (TournamentParticipantSlot.tournament_id, [tid]),
+                        (TournamentDeadlockReadyRound.tournament_id, [tid]),
+                    ):
+                        self.assertIsNone(await db.scalar(select(column).where(column.in_(values)).limit(1)))
 
     async def test_join_waits_for_close_and_cannot_commit_after_registration_closes(
         self,

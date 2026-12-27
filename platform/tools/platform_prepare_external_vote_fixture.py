@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Iterator
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 try:
     from platform_production_qa import (
@@ -120,8 +120,11 @@ class FixtureStageTimings:
         return {name: dict(stage) for name, stage in self._stages.items()}
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int, canonical: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def atomic_write_json(
+    path: Path, payload: dict[str, Any], *, mode: int, canonical: bool = False, exclusive: bool = False,
+) -> None:
+    if not exclusive:
+        path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         dir=path.parent,
@@ -139,6 +142,10 @@ def atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int, canonic
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+        # The retained supervisor holds the exclusive run lock and the parent
+        # directory is private. Never reuse an earlier attempt's identity.
+        if exclusive and os.path.lexists(path):
+            raise QaFailure("Private Ready Check attempt already exists")
         os.replace(temporary_path, path)
         os.chmod(path, mode)
     finally:
@@ -540,7 +547,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runner-sha")
     parser.add_argument("--source-binding-base64")
     parser.add_argument("--fixture-schedule", choices=(READ_MIX_SCHEDULE_PROFILE,))
-    parser.add_argument("--private-ready", action="store_true")
+    parser.add_argument("--private-ready", nargs=3, metavar=("RUN", "ATTEMPT", "HANDOFF"))
     parser.add_argument("--lifecycle", nargs=3, metavar=("RUN", "ATTEMPT", "HANDOFF"))
     parser.add_argument("--verify-lifecycle", action="store_true")
     return parser.parse_args()
@@ -751,6 +758,17 @@ async def _lifecycle(
     return report
 
 
+def _private_owner(metadata: os.stat_result) -> bool:
+    return metadata.st_uid == metadata.st_gid == 0
+
+
+def _check_private_directory(path: Path) -> os.stat_result:
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o700 or not _private_owner(metadata):
+        raise QaFailure("Invalid private Ready Check directory")
+    return metadata
+
+
 class _PrivateReadyRun:
     """Keep ordered, exact recovery inventory for the unscheduled private fixture."""
 
@@ -758,7 +776,7 @@ class _PrivateReadyRun:
         self.qa = qa
         self.run_id = str(uuid4())
 
-    async def start(self) -> None:
+    async def start(self, attempt: list[str]) -> None:
         qa = self.qa
         # Match the lifecycle stdin framing. Read one extra byte to detect
         # overflow and never carry the control identity into fixture evidence.
@@ -776,15 +794,48 @@ class _PrivateReadyRun:
             or LIVE_MARKER_RE.fullmatch(local.rsplit("+", 1)[-1])
         ):
             raise QaFailure("Invalid private Ready Check control identity")
+        run_root = qa.report_path.parent.parent
+        root_identity = _check_private_directory(run_root)
         async with session_factory()() as db:
-            if await db.scalar(select(func.count()).select_from(m.User).where(
+            # A disconnected client may still have a server-side COMMIT in
+            # flight. Empty recovery must acquire the same transaction key.
+            # Derive it from the immutable dispatcher run, independent of
+            # the presence of the intent file and the synthetic row UUID.
+            digest = hashlib.sha256(f"oldsparky:retained-load:{attempt[0]}".encode("ascii")).digest()
+            key = int.from_bytes(digest[:8], "big", signed=True)
+            if await db.scalar(select(func.pg_try_advisory_xact_lock(key))) is not True:
+                raise QaFailure("Private Ready Check transaction unavailable")
+            control_ids = (await db.scalars(select(m.User.id).where(
                 func.lower(m.User.email) == control
-            )) != 1:
+            ).limit(2))).all()
+            if len(control_ids) != 1:
                 raise QaFailure("Private Ready Check control account is unavailable")
             if await db.scalar(select(m.PreprodTestRun.id).where(
-                m.PreprodTestRun.report_path == str(qa.report_path)
+                (m.PreprodTestRun.report_path == str(qa.report_path)) | (m.PreprodTestRun.marker == qa.marker)
             )) is not None:
                 raise QaFailure("Private Ready Check run already exists")
+            if not os.path.samestat(root_identity, _check_private_directory(run_root)):
+                raise QaFailure("Private Ready Check run directory changed")
+            intent = {
+                "schema": 1, "fixture_kind": PRIVATE_READY_KIND, "external_run_id": attempt[0],
+                "external_run_attempt": attempt[1], "input_handoff_sha256": attempt[2],
+                "marker": qa.marker, "report_path": str(qa.report_path),
+                "preprod_run_id": self.run_id, "control_user_id": str(UUID(str(control_ids[0]))),
+                **{k: qa.report[k] for k in ("runner_sha", "app_target_sha", "source_binding_sha256")},
+                **{k: qa.report["external_vote"][k] for k in ("tournament_count", "users_per_tournament")},
+            }
+            atomic_write_json(
+                run_root / "private-ready-attempt.json", intent, mode=0o600, canonical=True, exclusive=True,
+            )
+            qa.report_path.parent.mkdir(mode=0o700)
+            _check_private_directory(qa.report_path.parent)
+            directory = os.open(run_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if not os.path.samestat(root_identity, os.fstat(directory)):
+                    raise QaFailure("Private Ready Check run directory changed")
+                os.fsync(directory)
+            finally:
+                os.close(directory)
             db.add(m.PreprodTestRun(
                 id=self.run_id, marker=qa.marker, status="running", origin=PUBLIC_ORIGIN,
                 requested_users=qa.scale_users, created_users=0, tournaments_created=0,
@@ -879,7 +930,7 @@ class _PrivateReadyRun:
 
 
 async def prepare(args: argparse.Namespace) -> dict[str, Any]:
-    if not getattr(args, "private_ready", False):
+    if getattr(args, "private_ready", None) is None:
         return await _prepare(args)
     try:
         return await _prepare(args)
@@ -937,16 +988,21 @@ async def _prepare(args: argparse.Namespace) -> dict[str, Any]:
     if total_users > MAX_USERS:
         raise QaFailure("external fixture exceeds the supported user bound")
     fixture_schedule = getattr(args, "fixture_schedule", None)
-    private_ready = getattr(args, "private_ready", False)
+    attempt = getattr(args, "private_ready", None)
+    private_ready = attempt is not None
     if private_ready and (
-        runner_sha is None or fixture_schedule is not None
+        not isinstance(attempt, list) or len(attempt) != 3 or not all(isinstance(item, str) for item in attempt)
+        or attempt[1] != "1" or not re.fullmatch(r"[a-f0-9]{64}", attempt[2])
+        or args.report_path.parent.parent.name != f"gha-{attempt[0]}"
+        or runner_sha is None or fixture_schedule is not None
         or getattr(args, "lifecycle", None) is not None or getattr(args, "verify_lifecycle", False)
         or args.report_path.parent.parent.parent != lifecycle.ROOT
         or args.report_path.parent.resolve() != args.report_path.parent
         or not re.fullmatch(r"gha-[1-9][0-9]{0,31}", args.report_path.parent.parent.name)
         or args.report_path.parent.name != "external-vote" or args.report_path.name != "external-vote.json"
         or args.manifest_path != args.report_path.with_name("manifest.json")
-        or any(path.exists() or path.is_symlink() for path in (args.report_path, args.manifest_path))
+        or os.path.lexists(args.report_path.parent)
+        or os.path.lexists(args.report_path.parent.parent / "private-ready-attempt.json")
     ):
         raise QaFailure("Invalid private Ready Check fixture binding")
     if fixture_schedule is not None and (
@@ -997,7 +1053,7 @@ async def _prepare(args: argparse.Namespace) -> dict[str, Any]:
             created_users=0, runner_sha=runner_sha, app_target_sha=app_target_sha,
             source_binding_sha256=source_binding_sha256,
         )
-        await private_run.start()
+        await private_run.start(attempt)
     fixture_timings = FixtureStageTimings()
     fixture_timing_path = args.report_path.with_name("fixture-timing.json")
     fixture_setup_http: dict[str, Any] | None = None

@@ -1375,8 +1375,9 @@ jobs:
                   "job_count", "failure_job_count", "projection_sha256",
               }
               controller = proof.get("terminal_controller") if isinstance(proof, dict) else None
+              terminal_kinds = {"tournament_lifecycle_10k_v1", "external_load"}
               allowed_fixture_kinds = {
-                      "tournament_lifecycle_10k_v1",
+                      *terminal_kinds,
                       "cpu_diagnostic_only_v1",
                       "ssr_capacity_diagnostic_v1",
                       "ssr_html_capacity_diagnostic_v1",
@@ -1411,7 +1412,7 @@ jobs:
               )
               legacy_ok = (
                   common_ok
-                  and set(proof) == (expected_v1 | {"terminal_controller"} if proof["fixture_kind"] == "tournament_lifecycle_10k_v1" else expected_v1)
+                  and set(proof) == (expected_v1 | {"terminal_controller"} if proof["fixture_kind"] in terminal_kinds else expected_v1)
                   and type(proof.get("schema")) is int
                   and proof.get("schema") == 1
                   and proof.get("supervisor_selector") == "fixed_script_paths_run_root_and_run_id"
@@ -1516,8 +1517,8 @@ jobs:
                   and proof.get("binding_revalidated") is True
                   and proof.get("active_release_sha") == target_sha
               )
-              if legacy_ok and proof["fixture_kind"] == "tournament_lifecycle_10k_v1" and not recovery_controller_ok:
-                  raise SystemExit("lifecycle abort requires the exact terminal controller")
+              if legacy_ok and proof["fixture_kind"] in terminal_kinds and not recovery_controller_ok:
+                  raise SystemExit("retained fixture abort requires the exact terminal controller")
               if not (legacy_ok or missing_exit_ok):
                   raise SystemExit("typed diagnostic abort proof binding or termination checks failed")
           PY

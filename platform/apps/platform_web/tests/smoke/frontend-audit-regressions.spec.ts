@@ -1240,7 +1240,9 @@ test("live UserQA keeps authenticated source pages and uses visible Next navigat
   expect(deterministicRandomPatch).toBeGreaterThanOrEqual(0);
   expect(deterministicRandomPatch).toBeLessThan(bracketReadPageCreation);
   expect(journey).toContain("const openBracketLink = playerPage.locator(`a[href=\"${playerBracketHref}\"]`);");
-  expect(journey).toContain("openBracketLink.click(),");
+  expect(journey).toMatch(
+    /navigatePageAfterPendingPostFetches\(\s*playerPage,\s*\(timeout\) => openBracketLink\.click\(\{ timeout \}\),/u,
+  );
   const bracketLinkStart = detailView.indexOf('<Link\n            aria-disabled={!bracketReady}');
   const bracketLinkEnd = detailView.indexOf('>\n            {t("tournament.openBracket")}', bracketLinkStart);
   expect(bracketLinkStart).toBeGreaterThanOrEqual(0);
@@ -1250,6 +1252,9 @@ test("live UserQA keeps authenticated source pages and uses visible Next navigat
   expect(journey).not.toContain("organizerPage.reload(");
   expect(journey.match(/playerPage\.reload\(/gu)).toHaveLength(1);
   const manualBracketRefresh = journey.slice(journey.indexOf("async function assertManualBracketRefresh"));
+  expect(manualBracketRefresh).toMatch(
+    /await playerPage\.clock\.runFor\(2_000\);\s*expect\(backgroundBracketRequests\)\.toBe\(0\);\s*await navigatePageAfterPendingPostFetches\(\s*playerPage,\s*\(timeout\) => playerPage\.reload\(\{ timeout \}\),/u,
+  );
   expect(manualBracketRefresh).toContain("playerPage.reload({ timeout })");
   expect(manualBracketRefresh).toContain("`${origin}/tournaments/${encodeURIComponent(slug)}/bracket`");
 });

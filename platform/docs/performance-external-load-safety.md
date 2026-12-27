@@ -4,21 +4,31 @@
 - Owner: Platform performance
 - Last reviewed: 2026-12-27
 
-## Tournament lifecycle host contract
+## Production fixture prerequisites
 
-Use only the [external production workflow](../../.github/workflows/platform-production-external-load.yml)
-from reviewed `dev` after the automatic release, post-deploy checks and a
-fresh FULL readiness receipt for the active and previous releases and v5
-host generations. Use the [operator procedure](origin-traffic.md) for the
-quiet window, hidden control identity, dispatch and traffic measurements.
-Never substitute `external-vote`, schedule a run or invoke a helper directly.
-Run one attempt at a time. Stop if the active generation or app changes.
+Use the [external production workflow](../../.github/workflows/platform-production-external-load.yml) from reviewed `dev` after automatic release, post-deploy checks and a fresh FULL readiness receipt covering the active and previous releases and v5 host generations.
+Follow the [operator procedure](origin-traffic.md) for a quiet window, hidden control identity, dispatch and traffic measurements.
+Run one attempt at a time. Never schedule a run or invoke a helper directly. Stop if the active generation or app changes.
 
 Before fixture SSH, require successful input validation and host-tools resolution with a published generation. The secret-free resolver uses full Git history to validate the runner pin, then compares `platform/contracts/host_tools_pin.json` at `TARGET_SHA` and the authenticated `APP_TARGET_SHA`. Even a verified no-op requires the same regular Git blob and mode so setup and export cleanup agree on the generation. Stop before setup if resolution fails or either pin is absent, nonregular or different.
 
 After a pin refusal, verify that GitHub Actions reports `fixture-setup` as `skipped` for that exact run and attempt. Only then is there no fixture to abort, even if the namespace barrier reports `manual_required=1`. Award no load credit. If setup started or its status is uncertain, keep all containment and cleanup barriers in force and follow the retained-fixture emergency procedure.
 
-The private external handoff must carry these exact string values.
+## Private Ready Check setup
+
+Select a [compatible profile](../performance/README.md#canonical-profiles) on attempt 1 with `RUN-PRODUCTION-EXTERNAL-LOAD`. Omit `fixture_schedule`. Keep `timeout_diagnostics`, `cpu_diagnostic_only` and `ssr_capacity_diagnostic_only` false. Only `authenticated-page-load-v1` may add the paired CPU diagnostic. Other diagnostic modes and scheduled fixtures retain separate setup and may create public tournaments.
+
+The encrypted input uses `profile=external-vote`, `fixture_kind=external_load`, `timeout_diagnostics=false` and the selected profile's exact counts and setup concurrency. Require schema 1 with matching runner and app SHAs or schema 2 with authenticated `verified-noop` binding.
+
+The active dispatcher receives the validated JSON on stdin with `external-fixture --run-id <run> --run-attempt 1`. The ordinary kind is implicit in the supervisor arguments. Only the supervisor supplies `--private-ready <run> 1 <handoff-sha256>` with the canonical input digest to the producer. Pass the single validated non-synthetic control email on stdin only. Never fall back to public setup.
+
+After recording observer progress and verifying the control account, the producer records [private intent](retained-load-and-web-verification.md#private-ready-check-recovery) before the first database write. It creates each tournament as `invite_only`, joins the cohort with a fresh per-tournament invite in the request body and starts Ready Check after closing registration. Keep invite codes out of the manifest, reports and logs.
+
+Require matching manifest and report digests in the private abort binding. Check the credential-free descriptor and its scope against the exact profile, run, attempt, runner, app, public input and every cohort size. Keep the descriptor digest and its scope digest distinct from the earlier input-only scope proof used for interrupted setup. Only the [full cleanup receipt](retained-load-and-web-verification.md#verify-cleanup-evidence) can support acceptance.
+
+## Tournament lifecycle host contract
+
+Apply the [production prerequisites](#production-fixture-prerequisites). Never substitute `external-vote`. The private external handoff must carry these exact string values.
 
 | Field | Value |
 | --- | --- |
@@ -229,19 +239,20 @@ still runs with `always()` and owns fixture cleanup; only the later evaluation,
 sanitization and exact cleanup gates can produce a successful evidence
 artifact.
 
-The fixture producer and load-client consumer share a closed JSON handoff.
-`fixture_kind` is required and must be `external_load`,
-`cpu_diagnostic_only_v1`, `ssr_capacity_diagnostic_v1`, or
-`ssr_html_capacity_diagnostic_v1`; diagnostic kinds are bound to their
-confirmation and fixed fixture dimensions. The typed HTML capacity workload
-also binds its workload ID and may use only its own 8/16/32/64 concurrency
-presets with a fixed 14-actor cohort; the existing workspace capacity profile
-uses eight actors and remains limited to concurrency 8/16. Both exercise the
-authenticated tournament document over HTTP/1.1 keep-alive, but have different
-acceptance semantics and are not comparable as performance A/B arms. SSR
-capacity concurrency is present only for those two SSR diagnostics. The consumer also binds
-the handoff to the exact target SHA, run ID and fixture source manifest before
-starting the candidate.
+The host and client share a closed JSON handoff. Require the exact target SHA,
+run ID, attempt and manifest binding before the candidate starts. The descriptor
+uses `fixture_kind=external_load` for ordinary, scheduled and timeout setups.
+The lifecycle uses `tournament_lifecycle_10k_v1`. Each diagnostic kind requires
+its own confirmation and fixed fixture dimensions. Only SSR kinds carry capacity concurrency.
+
+| Diagnostic kind | Compatible workload |
+| --- | --- |
+| `cpu_diagnostic_only_v1` | Standalone CPU diagnostic |
+| `ssr_capacity_diagnostic_v1` | Workspace, eight actors, concurrency 8 or 16 |
+| `ssr_html_capacity_diagnostic_v1` | Bound HTML workload, 14 actors, concurrency 8, 16, 32 or 64 |
+| `ssr_html_capacity_composite_diagnostic_v1` | Bound 120-second HTML and 20-second CPU workload, concurrency 32 |
+
+The workspace and HTML workloads use authenticated HTTP/1.1 keep-alive with separate acceptance rules. Do not compare them as A/B arms.
 
 The SSR diagnostic's exact API/web plan pair expires at the requested
 `on_end_ms`; the remote helper refuses prepare while either plan exists and
@@ -474,13 +485,10 @@ digests, edge IP/location, Cloudflare ray values, cookies, authorization or
 SQL text. Unknown route/error/backend values collapse to `other`; control
 account state is only `control_account_preserved: bool`.
 
-For production external-load runs, the fixture `matrix-summary.json` is a
-pre-cleanup measurement/setup receipt. The lifecycle receipt contains only
-its schema, result and bound terminal counts. Other fixture receipts leave
-control-account preservation false. The later `cleanup-summary.json` is the
-authoritative preservation receipt. Run-bound cleanup verifies
-the designated control account remains and the synthetic fixture is removed.
-Keep those stage-specific booleans separate when reviewing artifacts.
+Treat `matrix-summary.json` as setup evidence only. The lifecycle receipt
+contains its schema, result and bound terminal counts. Other fixture summaries
+cannot prove control preservation. Require the exact `cleanup-summary.json`
+to confirm removal of the synthetic fixture and preservation of the control.
 
 CPU profile projection is capped at 32 profile summaries and 100 function rows
 per profile. It keeps only the availability flag, a restricted Python symbol
@@ -497,13 +505,13 @@ accepted latency percentiles, throughput/goodput, status/error classes, pool
 waits, DB wait-state counts, CPU/RSS, and observer completion/binding checks
 remain mandatory acceptance inputs.
 
-The tournament-lifecycle QA contour is intentionally separate from this
-registry and is executed only by `platform_production_qa.py` against the
-configured QA/preprod origin. It has no selectable production-load profile and
-must not invoke the external 15k/20k workflows. The harness reports each
-lifecycle phase with full HTTP request/success/error/percentile/throughput/
-goodput/response-byte metrics plus the existing system sampler and diagnostic
-`request_perf` data.
+Keep the [QA/preprod harness](operations-runbook.md#live-production-external-load)
+and [disposable workflow](isolated-tournament-load.md) separate from the
+[hosted production lifecycle](#tournament-lifecycle-host-contract). Never run
+the harness on production or substitute the external 15k/20k workflows.
+Each harness phase records HTTP request, success and error counts, percentiles,
+throughput, goodput and response bytes alongside the system sampler and
+diagnostic `request_perf` data.
 
 When API request-performance logging is enabled, `request_perf` retains its
 existing slow, error and diagnostic triggers and also emits every sixteenth
@@ -544,19 +552,14 @@ The v2 SLO profile applies the supported-load contract: accepted request
 p50/p90/p95/p99 of 250/400/600/1000 ms, logical p95/p99 of 600/1000 ms,
 final logical failure below 0.5%, and effectively zero overload shedding. A
 capacity ramp reports SLO capacity and maximum stable goodput separately.
-Stress and spike profiles deliberately do not inherit the final-failure SLO;
-they evaluate bounded latency, retry amplification, shedding, minimum useful
-goodput, origin CPU/DB pool/wait evidence, durable correctness and cleanup. A
-stress result may end
-with many logical failures and still conclude `STRESS BEHAVIOR PASS`; that is
-not a capacity-target pass.
+Stress and spike profiles assess bounded latency, retry amplification,
+shedding, minimum useful goodput, origin CPU/DB pool/wait evidence, durable
+correctness and cleanup. They do not inherit the final-failure SLO.
+`STRESS BEHAVIOR PASS` can include many logical failures and grants no capacity credit.
 
-The capacity runner allocates unique fixture users across rate phases and
-paces each phase for its declared steady duration. The spike runner preserves
-phase boundaries so pressure entry, peak latency, shedding, goodput, retry
-amplification and recovery can be compared instead of hidden in one aggregate.
-Capacity reports explicitly distinguish `experiment_complete` from
-`target_passed`; a complete run with a failed target is not green.
+The capacity runner uses distinct users across rate phases paced for their declared durations.
+Compare spike entry, peak latency, shedding, goodput, retry amplification and recovery
+by phase. Require both `experiment_complete` and `target_passed` for capacity success.
 
 The measured HTTP generator runs only on the GitHub-hosted runner. The
 production origin may prepare marked fixtures, collect lightweight pressure

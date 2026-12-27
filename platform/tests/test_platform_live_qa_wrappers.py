@@ -3233,6 +3233,223 @@ class LiveQaWrapperContractTests(unittest.TestCase):
                 "CPU_DIAGNOSTIC_PLAN status=prepared targets=3 release_slug=release-123456789012\n",
             )
 
+    def _check_private_fixture_supervisor(self, source: str) -> None:
+        normalize = source.index('if [[ -z "$fixture_kind" ]]; then')
+        decision = source.index("private_ready=0\n")
+        arguments = source.index("fixture_source_binding_args=(--runner-sha")
+        script = "\n".join((
+            "set -eu",
+            "control_email=fixture-control@example.invalid",
+            source[normalize:source.index("\nfi", normalize) + 3],
+            source[decision:source.index('\nif [[ "$fixture_kind" == "cpu_diagnostic_only_v1"', decision)],
+            source[arguments:source.index("\nset +e", arguments)],
+            '[[ "${fixture_source_binding_args[*]}" != *"$control_email"* ]]',
+            '[[ "$private_ready" == "$expected" ]]',
+            'if [[ "$expected" == 1 ]]; then',
+            '  [[ "$fixture_stdin" == "$control_email" ]]',
+            '  [[ "${fixture_source_binding_args[*]}" == "--runner-sha $target_sha --private-ready $run_id $run_attempt $input_handoff_sha256" ]]',
+            'else',
+            '  [[ "${fixture_source_binding_args[*]}" != *--private-ready* ]]',
+            '  [[ "$fixture_kind" == "$LIFECYCLE_KIND" || -z "$fixture_stdin" ]]',
+            'fi',
+        ))
+        env = {
+            "fixture_kind": "", "fixture_schedule": "", "timeout_diagnostics": "false",
+            "target_sha": "a" * 40, "run_id": "456", "run_attempt": "1",
+            "source_binding_b64": "", "input_handoff_sha256": "b" * 64,
+            "confirmation": "external", "EXTERNAL_CONFIRMATION": "external",
+            "LIFECYCLE_KIND": "tournament_lifecycle_10k_v1", "expected": "1",
+        }
+        for overrides, status in (
+            ({}, 0), ({"fixture_kind": "external_load"}, 0),
+            ({"run_attempt": ""}, 1), ({"run_attempt": "2"}, 1), ({"input_handoff_sha256": ""}, 1),
+            ({"fixture_schedule": "read-mix-concurrency-ramp-v1", "expected": "0"}, 0),
+            ({"timeout_diagnostics": "true", "expected": "0"}, 0),
+            ({"fixture_kind": "cpu_diagnostic_only_v1", "expected": "0"}, 0),
+            ({"fixture_kind": "ssr_capacity_diagnostic_v1", "expected": "0"}, 0),
+            ({"fixture_kind": env["LIFECYCLE_KIND"], "expected": "0"}, 0),
+        ):
+            result = subprocess.run(["bash", "-c", script], env={**env, **overrides}, capture_output=True)
+            self.assertEqual(result.returncode, status, overrides)
+            self.assertNotIn(b"fixture-control", result.stdout + result.stderr)
+        self.assertIn('2>&1 <<< "$fixture_stdin"', source)
+        self.assertIn('if [[ "$private_ready" != "1" ]]; then\n  install -d -o root -g root -m 0700 "$external_vote_root"', source)
+        self.assertIn('if ! record_progress "fixture_setup_requested" false && [[ "$private_ready" == "1" ]]', source)
+        cleanup = (PLATFORM_ROOT / "tools/platform_production_retained_load_cleanup_qa.sh").read_text()
+        scanner = cleanup.index('--verify-no-active-run "$load_run_id"')
+        guarded = cleanup.index('if [[ "$private_attempt" == "1" ]]; then\n    run_external_vote_recovery')
+        self.assertLess(cleanup.index('if [[ "$private_attempt" == "1" || -f'), scanner)
+        self.assertLess(cleanup.index('|| -e "$run_root/external-vote" || -L "$run_root/external-vote"'), scanner)
+        self.assertLess(scanner, guarded)
+        self.assertLess(guarded, cleanup.index('if [[ -f "$private_empty" && ! -L "$private_empty" ]]'))
+        self.assertIn('if [[ "$run_root_uid" == "0" && "$private_attempt" == "0" ]]', cleanup)
+        zero = cleanup.index("elif (( profile_count == 0 )); then")
+        no_process = cleanup.index('--verify-no-active-run "$load_run_id"', zero)
+        recovery = cleanup.index("run_external_vote_recovery", no_process)
+        witness = cleanup.index('[[ -f "$partial_empty" && ! -L "$partial_empty" ]] || exit 1', recovery)
+        self.assertLess(witness, cleanup.index("partial_root=1", zero))
+        self.assertLess(witness, cleanup.index('rm -rf -- "$run_root"'))
+        self.assertIn('recovery_profile="external-vote"', cleanup[no_process:recovery])
+        self.assertNotIn("mkdir", cleanup[zero:witness])
+        self._check_private_cleanup_source(cleanup)
+        failure = source.index("Typed fixture abort binding could not be published safely.")
+        rejected = source.index("qa_status=1", failure)
+        export = source.index('if [[ "$qa_status" == "0" ]]; then\n    install ', rejected)
+        observer = source.index('if [[ "$qa_status" == "0" && -n "$fixture_marker" ]]', export)
+        ready = source.index('if [[ "$qa_status" == "0" ]]; then\n    : > "$external_vote_ready"', observer)
+        self.assertLess(ready, source.index("PRODUCTION_EXTERNAL_LOAD_READY="))
+        selection = source.index("shopt -s nullglob\nsummaries=")
+        select_summary = source[selection:source.index('\nif [[ "$progress_enabled"', selection)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = root / "external-vote" / "matrix-summary.json"
+            summary.parent.mkdir()
+            options = {
+                "private_ready": "1", "qa_status": "1", "run_root": directory,
+                "external_vote_summary": str(summary),
+            }
+            for existing in (False, True):
+                if existing:
+                    summary.write_text("unchanged", encoding="ascii")
+                result = subprocess.run(
+                    ["bash", "-c", "set -eu\n" + select_summary + '\n[[ "$summary_path" == "$external_vote_summary" ]]'],
+                    env=options, capture_output=True,
+                )
+                self.assertEqual(result.returncode, int(existing))
+                self.assertFalse((root / "matrix-summary.json").exists())
+                self.assertEqual(summary.exists(), existing)
+            self.assertEqual(summary.read_text(encoding="ascii"), "unchanged")
+
+    def _check_private_cleanup_source(self, cleanup: str) -> None:
+        start = cleanup.index("\nimport hashlib\n", cleanup.index("# Authenticate the original run"))
+        code = compile(cleanup[start:cleanup.index("\nPY\n", start)], "private-cleanup-source", "exec")
+        sha = "a" * 40
+        argv = ["-", "/synthetic/gha-456", "456", sha, sha, "", "1"]
+        attempt = {
+            "external_run_id": "456", "external_run_attempt": "1",
+            "runner_sha": sha, "app_target_sha": sha, "source_binding_sha256": None,
+        }
+        progress = {"source_sha": sha, "run_id": "456", "run_attempt": "1", "profile_id": "external-vote"}
+        guard = SimpleNamespace(_closed_root_json=Mock())
+        verifier = SimpleNamespace(validate_active_runtime_binding_argument=Mock())
+        with (
+            patch.object(sys, "path", list(sys.path)), patch.object(sys, "argv", argv),
+            patch.dict(sys.modules, {"platform_abort_retained_load": guard, "platform_noop_source_binding": verifier}),
+        ):
+            for record, observed in (
+                (None, progress), ({**attempt, "external_run_attempt": "2"}, progress),
+                ({**attempt, "runner_sha": "f" * 40}, progress), (attempt, None),
+                (attempt, {**progress, "run_attempt": "3"}), (attempt, {**progress, "run_id": "44"}),
+            ):
+                guard._closed_root_json.side_effect = [record, observed]
+                with self.assertRaises(SystemExit):
+                    exec(code, {})
+            guard._closed_root_json.side_effect = [attempt, progress]
+            exec(code, {})
+            verifier.validate_active_runtime_binding_argument.assert_not_called()
+            argv[-1] = "0"
+            guard._closed_root_json.side_effect = [None, progress]
+            exec(code, {})
+            for record, observed in ((attempt, progress), (None, {**progress, "source_sha": "f" * 40})):
+                guard._closed_root_json.side_effect = [record, observed]
+                with self.assertRaises(SystemExit):
+                    exec(code, {})
+            argv[4:] = ["d" * 40, "fixture-only", "1"]
+            binding = {"app_target_sha": argv[4], "runner_sha": sha}
+            verifier.validate_active_runtime_binding_argument.return_value = binding
+            canonical = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
+            attempt.update(app_target_sha=argv[4], source_binding_sha256=hashlib.sha256(canonical).hexdigest())
+            guard._closed_root_json.side_effect = [attempt, progress]
+            exec(code, {})
+            verifier.validate_active_runtime_binding_argument.assert_called_once_with("fixture-only", expected_runner_sha=sha)
+            guard._closed_root_json.side_effect = [{**attempt, "source_binding_sha256": "f" * 64}, progress]
+            with self.assertRaises(SystemExit):
+                exec(code, {})
+
+    def _check_private_fixture_binding(self, source: str) -> None:
+        from tools import platform_abort_retained_load as abort
+
+        def root_owned(record):
+            fields = list(record)
+            fields[4] = fields[5] = 0
+            return os.stat_result(fields)
+
+        def write(path: Path, payload: dict, *, padding: int = 0) -> None:
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+            path.write_bytes(raw + b" " * padding + b"\n")
+            path.chmod(0o600)
+
+        lstat, fstat = Path.lstat, os.fstat
+        sha, marker = "a" * 40, "preprod123456789012abcd"
+        ids = [f"00000000-0000-4000-8000-{index:012d}" for index in range(15)]
+        slug = f"wb01-{marker[-10:]}-exter"
+        begin = source.index("\nimport hashlib\n", source.index("write_fixture_summary()"))
+        publish = compile(source[begin:source.index("\nPY\n", begin)], "publish-private-binding", "exec")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "gha-456"
+            root.mkdir(mode=0o700)
+            vote = root / "external-vote"
+            vote.mkdir(mode=0o700)
+            manifest_path = vote / "manifest.json"
+            report_path = vote / "external-vote.json"
+            receipt = root / "diagnostic-abort-binding.json"
+            report = {
+                "mode": "write-burst", "marker": marker, "origin_class": "production_origin",
+                "runner_sha": sha, "app_target_sha": sha, "source_binding_sha256": None,
+                "report_path": str(report_path), "passed": True, "tournament_visibility": "invite_only",
+                "invite_code_present": True, "requested_users": 14, "created_users": 14,
+                "tournament_ids": ids[:1], "user_ids": ids[1:],
+                "external_vote": {
+                    "fixture_kind": "external_ready_private_v1", "tournament_count": 1,
+                    "users_per_tournament": 14, "manifest_user_count": 14,
+                    "measurement_origin": "https://old-sparky.com", "preparation_origin": "http://127.0.0.1:8010",
+                },
+            }
+            manifest = {
+                "schema": 2, "purpose": "external_ready_vote", "origin": "https://old-sparky.com",
+                "marker": marker, "runner_sha": sha, "app_target_sha": sha, "source_binding": None,
+                "source_binding_sha256": None, "created_at": "2026-01-01T00:00:00+00:00",
+                "session_cookie_name": "session", "csrf_cookie_name": "csrf",
+                "tournaments": [{"id": ids[0], "slug": slug, "user_count": 14}],
+                "users": [{"user_id": uid, "tournament_slug": slug, "session_token": "fixture",
+                           "csrf_token": "fixture"} for uid in ids[1:]],
+            }
+            argv = ["-", str(root), str(manifest_path), "456", "2", sha, sha, "b" * 64, "external_load", "1", "14"]
+            write(report_path, report)
+            with (
+                patch.object(abort, "RUN_ROOT_BASE", Path(directory)),
+                patch.object(Path, "lstat", lambda path: root_owned(lstat(path))),
+                patch.object(os, "fstat", lambda fd: root_owned(fstat(fd))),
+                patch.object(sys, "argv", argv), patch.object(sys, "path", list(sys.path)),
+                patch.dict(sys.modules, {"platform_abort_retained_load": abort}),
+            ):
+                for bad in (
+                    {"users": list(reversed(manifest["users"]))}, {"source_binding": {}},
+                    {"fixture_schedule": "read-mix-concurrency-ramp-v1"}, {"runner_sha": "f" * 40},
+                ):
+                    write(manifest_path, {**manifest, **bad})
+                    with self.assertRaises(SystemExit):
+                        exec(publish, {})
+                    self.assertFalse(receipt.exists())
+                write(manifest_path, manifest, padding=1_048_576)
+                exec(publish, {})
+                binding = abort._diagnostic_abort_binding("456", "2", sha)
+                self.assertIsNotNone(binding)
+                self.assertEqual(binding["fixture_report_sha256"], hashlib.sha256(report_path.read_bytes()).hexdigest())
+                self.assertEqual(binding["fixture_manifest_sha256"], hashlib.sha256(manifest_path.read_bytes()).hexdigest())
+                self.assertIsNone(abort._diagnostic_abort_binding("456", "1", sha))
+                self.assertIsNone(abort._diagnostic_abort_binding("456", "2", "d" * 40))
+                write(manifest_path, manifest)
+                self.assertIsNone(abort._diagnostic_abort_binding("456", "2", sha))
+                manifest_path.unlink()
+                self.assertEqual(abort._diagnostic_abort_binding("456", "2", sha), binding)
+                for change in ({"passed": False}, {"created_users": 0}, {"tournament_visibility": "public"},
+                               {"user_ids": list(reversed(ids[1:]))}):
+                    write(report_path, {**report, **change})
+                    self.assertIsNone(abort._diagnostic_abort_binding("456", "2", sha))
+                report_path.unlink()
+                self.assertIsNone(abort._diagnostic_abort_binding("456", "2", sha))
+
     def test_external_fixture_forwards_control_identity_only_on_stdin(self) -> None:
         class CapturedInput:
             def __init__(self) -> None:
@@ -3346,6 +3563,8 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn('"fixture_kind": fixture_kind', helper_source)
             self.assertIn('destination = run_root / "diagnostic-abort-binding.json"', helper_source)
+            self._check_private_fixture_supervisor(helper_source)
+            self._check_private_fixture_binding(helper_source)
             confirmation_function = re.search(
                 r"(?ms)^validate_fixture_confirmation\(\) \{\n.*?^\}\n",
                 helper_source,
@@ -10146,14 +10365,16 @@ class LiveQaWrapperContractTests(unittest.TestCase):
             missing_exit.pop(legacy_only_field)
         self.assertNotEqual(execute(unavailable, missing_exit).returncode, 0)
         valid_absent = execute(unavailable, missing_exit, terminal_enabled=True)
-        lifecycle_kind = "tournament_lifecycle_10k_v1"
-        for variant in (proof, missing_exit):
-            bound = {**variant, "fixture_kind": lifecycle_kind, "terminal_controller": controller}
-            receipt = execute(unavailable, bound, terminal_enabled=True)
-            self.assertEqual(receipt.returncode, 0, receipt.stderr)
-            self.assertNotEqual(execute(unavailable, bound).returncode, 0)
-            del bound["terminal_controller"]
-            self.assertNotEqual(execute(unavailable, bound, terminal_enabled=True).returncode, 0)
+        for kind in ("tournament_lifecycle_10k_v1", "external_load"):
+            for variant in (proof, missing_exit):
+                bound = {**variant, "fixture_kind": kind, "terminal_controller": controller}
+                receipt = execute(unavailable, bound, terminal_enabled=True)
+                self.assertEqual(receipt.returncode, 0, receipt.stderr)
+                self.assertNotEqual(execute(unavailable, bound).returncode, 0)
+                del bound["terminal_controller"]
+                self.assertNotEqual(execute(unavailable, bound, terminal_enabled=True).returncode, 0)
+                bound["terminal_controller"] = {**controller, "actor_matches_abort_dispatch": False}
+                self.assertNotEqual(execute(unavailable, bound, terminal_enabled=True).returncode, 0)
         self.assertEqual(
             valid_absent.returncode,
             0,

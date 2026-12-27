@@ -1,5 +1,7 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Request } from "@playwright/test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
+  LIVE_USER_PAGE_ACTION_TIMEOUT_MS,
   createLiveUserBrowserGateCapture,
   installLiveUserBrowserGate,
   liveUserBrowserGateAttachment,
@@ -311,3 +313,65 @@ test("document navigation waits for pending POST fetches and keeps failures visi
     await context.close();
   }
 });
+
+for (const outcome of ["finished", "failed"] as const) {
+  test(`bracket reload waits for a delayed ${outcome} POST after the clock advances`, async ({ browser }) => {
+    const context = await browser.newContext();
+    const capture = createLiveUserBrowserGateCapture();
+    const endpoint = "https://pagead2.googlesyndication.com/fixture";
+    await installLiveUserBrowserGate(context, "local-bracket", origin, capture, new Set(), "player");
+    capture.checkpoint = "bracket";
+    const started = deferred();
+    await context.route("**/*", async (route) => {
+      const request = route.request();
+      if (request.url() === endpoint && request.method() === "POST") {
+        started.resolve();
+        await delay(100);
+        if (outcome === "failed") return route.abort("aborted");
+        return route.fulfill({ status: 200, headers: { "access-control-allow-origin": origin }, body: "ok" });
+      }
+      if (request.url() === `${origin}/`) {
+        return route.fulfill({ contentType: "text/html", body: '<a href="#bracket">Bracket</a>' });
+      }
+      return route.abort();
+    });
+
+    try {
+      const page = await context.newPage();
+      await page.goto(`${origin}/`);
+      await page.clock.install();
+      await navigatePageAfterPendingPostFetches(page, (timeout) => (
+        page.getByRole("link", { name: "Bracket" }).click({ timeout })
+      ));
+      await page.clock.runFor(2_000);
+      let settledAt = 0;
+      const markSettled = (request: Request) => {
+        if (request.url() === endpoint) settledAt = performance.now();
+      };
+      if (outcome === "finished") page.on("requestfinished", markSettled);
+      else page.on("requestfailed", markSettled);
+      // Real dispatch can lag behind browser tasks even after runFor completes.
+      const post = delay(75).then(() => page.evaluate((url) => {
+        void fetch(url, { method: "POST", body: "fixture" }).catch(() => undefined);
+      }, endpoint));
+      const reload = navigatePageAfterPendingPostFetches(page, async (timeout) => {
+        const quietMs = settledAt ? performance.now() - settledAt : 0;
+        // Model a POST starting between the readiness decision and document departure.
+        await started.promise;
+        await page.reload({ timeout });
+        return { quietMs, timeout };
+      });
+      const [, decision] = await Promise.all([post, reload]);
+      expect(capture.events).toEqual(outcome === "finished" ? [] : [expect.objectContaining({
+        kind: "request_failed", method: "POST", resource_type: "fetch", origin_family: "google_ads",
+        context_role: "player", checkpoint: "bracket",
+      })]);
+      expect(capture.failures).toEqual(outcome === "finished" ? [] : ["local-bracket:request_failed"]);
+      expect(decision.quietMs).toBeGreaterThanOrEqual(450);
+      expect(decision.timeout).toBeGreaterThan(0);
+      expect(decision.timeout).toBeLessThan(LIVE_USER_PAGE_ACTION_TIMEOUT_MS - 500);
+    } finally {
+      await context.close();
+    }
+  });
+}

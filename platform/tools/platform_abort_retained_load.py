@@ -341,6 +341,15 @@ def _project_server_observability(source: Path, destination: Path) -> None:
     )
 
 
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
 def _closed_root_json(path: Path, *, maximum: int) -> dict[str, object] | None:
     """Read one private root-owned canonical JSON record without following links."""
 
@@ -370,39 +379,138 @@ def _closed_root_json(path: Path, *, maximum: int) -> dict[str, object] | None:
             ):
                 return None
             raw = os.read(descriptor, maximum + 1)
+            if os.fstat(descriptor).st_ctime_ns != opened.st_ctime_ns or not os.path.samestat(opened, path.lstat()):
+                return None
         finally:
             os.close(descriptor)
         if len(raw) != before.st_size or len(raw) > maximum or not raw.endswith(b"\n"):
             return None
 
-        def reject_duplicate_keys(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError
-                result[key] = value
-            return result
-
-        payload = json.loads(raw.decode("ascii"), object_pairs_hook=reject_duplicate_keys)
+        payload = json.loads(raw.decode("ascii"), object_pairs_hook=_reject_duplicate_keys)
         if not isinstance(payload, dict):
             return None
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
         if canonical != raw:
             return None
         return payload
-    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
 LIFECYCLE_KIND = "tournament_lifecycle_10k_v1"
 LIFECYCLE_PROFILE = "tournament-lifecycle-10k-v1"
+PRIVATE_READY_KIND = "external_load"
+TERMINAL_FIXTURE_KINDS = frozenset({LIFECYCLE_KIND, PRIVATE_READY_KIND})
 ABORT_FIXTURE_KINDS = frozenset({
-    LIFECYCLE_KIND,
+    *TERMINAL_FIXTURE_KINDS,
     "cpu_diagnostic_only_v1",
     "ssr_capacity_diagnostic_v1",
     "ssr_html_capacity_diagnostic_v1",
     "ssr_html_capacity_composite_diagnostic_v1",
 })
+
+
+def _private_ready_report_digest(
+    run_root: Path,
+    runner_sha: str,
+    app_sha: str,
+    *,
+    manifest: dict[str, object] | None = None,
+    dimensions: tuple[int, int] | None = None,
+) -> str | None:
+    """Bind the completed private inventory, including after credential removal."""
+    path = run_root / "external-vote" / "external-vote.json"
+    report = _closed_root_json(path, maximum=1_048_576)
+    if not report or report.get("report_path") != str(path):
+        return None
+    meta = report.get("external_vote")
+    if not isinstance(meta, dict) or set(meta) != {
+        "fixture_kind", "tournament_count", "users_per_tournament", "manifest_user_count",
+        "preparation_origin", "measurement_origin",
+    }:
+        return None
+    count, width = meta["tournament_count"], meta["users_per_tournament"]
+    binding_digest = report.get("source_binding_sha256")
+    binding_valid = (
+        binding_digest is None if runner_sha == app_sha
+        else isinstance(binding_digest, str) and re.fullmatch(r"[a-f0-9]{64}", binding_digest)
+    )
+    marker = report.get("marker")
+    if (
+        report.get("passed") is not True or report.get("mode") != "write-burst"
+        or report.get("origin_class") != "production_origin"
+        or report.get("tournament_visibility") != "invite_only"
+        or report.get("invite_code_present") is not True
+        or report.get("runner_sha") != runner_sha or report.get("app_target_sha") != app_sha
+        or "source_binding_sha256" not in report or not binding_valid
+        or not isinstance(marker, str) or not re.fullmatch(r"preprod[0-9]{12}[0-9a-f]{4}", marker)
+        or meta["fixture_kind"] != "external_ready_private_v1"
+        or meta["measurement_origin"] != "https://old-sparky.com"
+        or meta["preparation_origin"] != "http://127.0.0.1:8010"
+        or type(count) is not int or not 1 <= count <= 40
+        or type(width) is not int or not 14 <= width <= 500
+        or (dimensions is not None and dimensions != (count, width))
+        or any(type(n) is not int or n != count * width for n in (
+            report.get("requested_users"), report.get("created_users"), meta["manifest_user_count"]
+        ))
+    ):
+        return None
+    for field, size in (("tournament_ids", count), ("user_ids", count * width)):
+        ids = report.get(field)
+        if (not isinstance(ids, list) or len(ids) != size
+                or not all(isinstance(uid, str) and re.fullmatch(
+                    r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", uid
+                ) for uid in ids) or len(set(ids)) != size):
+            return None
+    if manifest is not None:
+        if (
+            not isinstance(manifest, dict) or set(manifest) != {
+                "schema", "purpose", "origin", "session_cookie_name", "csrf_cookie_name",
+                "marker", "created_at", "tournaments", "users", "runner_sha", "app_target_sha",
+                "source_binding", "source_binding_sha256",
+            }
+            or type(manifest["schema"]) is not int or manifest["schema"] != 2
+            or manifest["purpose"] != "external_ready_vote" or manifest["origin"] != meta["measurement_origin"]
+            or manifest["runner_sha"] != runner_sha or manifest["app_target_sha"] != app_sha
+            or manifest["marker"] != marker or manifest["source_binding_sha256"] != binding_digest
+            or not isinstance(manifest["created_at"], str)
+            or any(not isinstance(manifest[k], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", manifest[k])
+                   for k in ("session_cookie_name", "csrf_cookie_name"))
+            or not isinstance(manifest["users"], list) or len(manifest["users"]) != count * width
+            or not isinstance(manifest["tournaments"], list) or len(manifest["tournaments"]) != count
+        ):
+            return None
+        binding = manifest["source_binding"]
+        if runner_sha == app_sha:
+            if binding is not None:
+                return None
+        else:
+            from tools.platform_noop_source_binding import read_active_release_identity, validate_active_runtime_tuple
+
+            try:
+                checked = validate_active_runtime_tuple(
+                    binding, read_active_release_identity(), expected_runner_sha=runner_sha,
+                )
+                canonical = json.dumps(checked, sort_keys=True, allow_nan=False, separators=(",", ":"))
+            except (OSError, RuntimeError, TypeError, ValueError):
+                return None
+            if checked["app_target_sha"] != app_sha or hashlib.sha256(canonical.encode("ascii")).hexdigest() != binding_digest:
+                return None
+        for index, row in enumerate(manifest["tournaments"]):
+            slug = f"wb{index + 1:02d}-{marker[-10:]}-exter"
+            if (row != {"id": report["tournament_ids"][index], "slug": slug, "user_count": width}
+                    or type(row["user_count"]) is not int):
+                return None
+            for offset in range(index * width, (index + 1) * width):
+                user = manifest["users"][offset]
+                if (not isinstance(user, dict)
+                        or set(user) != {"user_id", "tournament_slug", "session_token", "csrf_token"}
+                        or user["user_id"] != report["user_ids"][offset] or user["tournament_slug"] != slug
+                        or any(not isinstance(user[k], str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,1024}", user[k])
+                               for k in ("session_token", "csrf_token"))):
+                    return None
+    canonical = json.dumps(report, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _diagnostic_abort_binding(
@@ -430,10 +538,12 @@ def _diagnostic_abort_binding(
     ):
         return None
     marker = _closed_root_json(run_root / "diagnostic-abort-binding.json", maximum=4096)
+    private_ready = isinstance(marker, dict) and marker.get("fixture_kind") == PRIVATE_READY_KIND
     if not isinstance(marker, dict) or set(marker) != {
         "schema", "fixture_kind", "external_run_id", "external_run_attempt",
         "source_sha", "app_target_sha", "input_handoff_sha256",
         "fixture_manifest_sha256",
+        *({"fixture_report_sha256"} if private_ready else set()),
     }:
         return None
     if (
@@ -467,7 +577,12 @@ def _diagnostic_abort_binding(
 
     manifest_path = external_vote_root / "manifest.json"
     lifecycle = marker["fixture_kind"] == LIFECYCLE_KIND
-    limit = 24 * 1024 * 1024 if lifecycle else 1_048_576
+    limit = 24 * 1024 * 1024 if lifecycle or private_ready else 1_048_576
+    if private_ready and (
+        not isinstance(marker["fixture_report_sha256"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", marker["fixture_report_sha256"])
+    ):
+        return None
     attempt = None
     if lifecycle:
         attempt = _closed_root_json(run_root / "lifecycle-attempt.json", maximum=4096)
@@ -485,6 +600,10 @@ def _diagnostic_abort_binding(
         # then deliberately removes that manifest after observer capture.
         # The persisted marker is the durable abort binding; the raw session
         # credential is not required to stop the exact run-owned process tree.
+        if private_ready and _private_ready_report_digest(
+            run_root, expected_runner_sha, target_sha
+        ) != marker["fixture_report_sha256"]:
+            return None
         return marker
     except OSError:
         return None
@@ -516,18 +635,22 @@ def _diagnostic_abort_binding(
             while chunk := os.read(descriptor, min(65536, limit + 1 - len(pieces))):
                 digest.update(chunk)
                 pieces.extend(chunk)
-            if len(pieces) != opened.st_size or os.fstat(descriptor).st_ctime_ns != opened.st_ctime_ns:
+            if (len(pieces) != opened.st_size or os.fstat(descriptor).st_ctime_ns != opened.st_ctime_ns
+                    or not os.path.samestat(opened, manifest_path.lstat())):
                 return None
         finally:
             os.close(descriptor)
-        manifest = json.loads(pieces.decode("utf-8"))
-    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+        manifest = json.loads(pieces.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
     if (
         digest.hexdigest() != marker["fixture_manifest_sha256"]
         or not isinstance(manifest, dict)
         or manifest.get("runner_sha") != expected_runner_sha
         or manifest.get("app_target_sha") != target_sha
+        or (private_ready and _private_ready_report_digest(
+            run_root, expected_runner_sha, target_sha, manifest=manifest
+        ) != marker["fixture_report_sha256"])
         or (lifecycle and (
             manifest.get("schema") != 2 or manifest.get("purpose") != "external_tournament_lifecycle"
             or manifest.get("run_id") != run_id or manifest.get("run_attempt") != run_attempt
@@ -636,7 +759,12 @@ def _binding_matches_abort(
         and binding.get("external_run_attempt") == run_attempt
         and binding.get("source_sha") == expected_runner_sha
         and binding.get("app_target_sha") == target_sha
-        and binding.get("fixture_kind") in ABORT_FIXTURE_KINDS
+        and isinstance(binding.get("fixture_kind"), str)
+        and binding["fixture_kind"] in ABORT_FIXTURE_KINDS
+        and (binding["fixture_kind"] != PRIVATE_READY_KIND or (
+            isinstance(binding.get("fixture_report_sha256"), str)
+            and re.fullmatch(r"[a-f0-9]{64}", binding["fixture_report_sha256"]) is not None
+        ))
         and isinstance(binding.get("input_handoff_sha256"), str)
         and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("input_handoff_sha256")))
         is not None
@@ -1250,20 +1378,52 @@ def main() -> int:
         raise SystemExit("active production release does not match target_sha")
 
     roots, tree, scan_errors_before, identities_before = _process_state(args.load_run_id)
-    lifecycle = binding_before is not None and binding_before.get("fixture_kind") == LIFECYCLE_KIND
-    lifecycle_evidence = RUN_ROOT_BASE / f"gha-{args.load_run_id}" / "lifecycle-attempt.json"
+    kind = binding_before.get("fixture_kind") if binding_before else None
+    lifecycle = kind == LIFECYCLE_KIND
+    private_ready = kind == PRIVATE_READY_KIND
+    requires_controller = kind in TERMINAL_FIXTURE_KINDS
+    run_root = RUN_ROOT_BASE / f"gha-{args.load_run_id}"
+    lifecycle_evidence = run_root / "lifecycle-attempt.json"
+    commands = [cmdline(pid) for pid in roots]
     if lifecycle_evidence.exists() or lifecycle_evidence.is_symlink() or any(
-        LIFECYCLE_KIND in cmdline(pid) or LIFECYCLE_PROFILE in cmdline(pid) for pid in roots
+        LIFECYCLE_KIND in command or LIFECYCLE_PROFILE in command for command in commands
     ):
         if not lifecycle or scan_errors_before or terminal_controller is None:
             raise SystemExit("lifecycle abort requires the exact terminal attempt and manifest")
-    if lifecycle:
-        for pid in roots:
-            arguments = cmdline(pid)
+    if roots and not private_ready:
+        # Refuse an ordinary private run before any signal even if the caller
+        # omitted terminal evidence or setup has not yet published its marker.
+        marker = _closed_root_json(run_root / "diagnostic-abort-binding.json", maximum=4096)
+        report = _closed_root_json(run_root / "external-vote" / "external-vote.json", maximum=1_048_576)
+        meta = report.get("external_vote") if report else None
+        if (
+            (marker and marker.get("fixture_kind") == PRIVATE_READY_KIND)
+            or (isinstance(meta, dict) and meta.get("fixture_kind") == "external_ready_private_v1")
+            or any("--private-ready" in command or (
+                "RUN-PRODUCTION-EXTERNAL-LOAD" in command and "external-vote" in command
+                and "--fixture-schedule" not in command
+            ) for command in commands)
+        ):
+            raise SystemExit("private Ready abort requires the exact terminal attempt and manifest")
+    if requires_controller:
+        if scan_errors_before or terminal_controller is None:
+            raise SystemExit("retained abort terminal evidence is incomplete")
+        for arguments in commands:
+            if private_ready and (not arguments or any(path in arguments for path in SCRIPT_PATHS) and (
+                "--run-attempt" not in arguments or "--input-handoff-sha256" not in arguments
+                or "RUN-PRODUCTION-EXTERNAL-LOAD" not in arguments or "external-vote" not in arguments
+                or "--fixture-schedule" in arguments
+            )):
+                raise SystemExit("private Ready supervisor arguments are incomplete")
             if "--run-attempt" in arguments:
                 index = arguments.index("--run-attempt")
-                if arguments[index + 1:index + 2] != [args.load_run_attempt]:
-                    raise SystemExit("lifecycle abort process belongs to a different attempt")
+                if arguments.count("--run-attempt") != 1 or arguments[index + 1:index + 2] != [args.load_run_attempt]:
+                    raise SystemExit("retained abort process belongs to a different attempt")
+            if private_ready and "--input-handoff-sha256" in arguments:
+                index = arguments.index("--input-handoff-sha256")
+                if (arguments.count("--input-handoff-sha256") != 1
+                        or arguments[index + 1:index + 2] != [binding_before["input_handoff_sha256"]]):
+                    raise SystemExit("private Ready supervisor handoff differs")
     if not roots:
         # The exact supervisor may already be absent. Reconcile only the
         # current source/run/manifest binding, two fresh process scans, the
@@ -1278,9 +1438,9 @@ def main() -> int:
         exit_code = _supervisor_exit_code(args.load_run_id)
         lock_clear = _retained_lock_is_clear()
         if (
-            (binding is not None and binding.get("fixture_kind") == LIFECYCLE_KIND
-             and (not lifecycle or binding != binding_before))
-            or (lifecycle and binding_before != binding)
+            (binding is not None and binding.get("fixture_kind") in TERMINAL_FIXTURE_KINDS
+             and binding != binding_before)
+            or (requires_controller and binding_before != binding)
             or not _binding_matches_abort(
                 binding,
                 run_id=args.load_run_id,
@@ -1314,7 +1474,7 @@ def main() -> int:
             print(f"ABORT_ONLY_JSON={json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(',', ':'))}")
             return 0
         abort_only = {
-            **({"terminal_controller": terminal_controller} if lifecycle else {}),
+            **({"terminal_controller": terminal_controller} if requires_controller else {}),
             "schema": 1,
             "status": "safe_for_exact_fixture_cleanup",
             "fixture_kind": binding["fixture_kind"],
@@ -1353,10 +1513,10 @@ def main() -> int:
     print("Exact process snapshot:")
     print(snapshot, end="" if snapshot.endswith("\n") else "\n")
     termination_signals = ["SIGTERM"]
-    if lifecycle and binding_before != _diagnostic_abort_binding(
+    if requires_controller and binding_before != _diagnostic_abort_binding(
         args.load_run_id, args.load_run_attempt, args.target_sha, expected_runner_sha
     ):
-        raise SystemExit("lifecycle abort binding changed before signal")
+        raise SystemExit("retained abort binding changed before signal")
     signal_tree(tree, identities_before, signal.SIGTERM)
     deadline = time.monotonic() + 30.0
     remaining = alive(tree)
@@ -1364,6 +1524,10 @@ def main() -> int:
         time.sleep(0.25)
         remaining = alive(tree)
     if remaining:
+        if private_ready and binding_before != _diagnostic_abort_binding(
+            args.load_run_id, args.load_run_attempt, args.target_sha, expected_runner_sha
+        ):
+            raise SystemExit("private Ready abort binding changed before escalation")
         print(f"Escalating SIGKILL for exact remaining process(es): {len(remaining)}")
         termination_signals.append("SIGKILL")
         signal_tree(remaining, identities_before, signal.SIGKILL)
@@ -1382,10 +1546,10 @@ def main() -> int:
     exit_code = _supervisor_exit_code(args.load_run_id)
     lock_clear = _retained_lock_is_clear()
     abort_only = None
-    if (lifecycle and binding_before != binding) or (
-        binding is not None and binding.get("fixture_kind") == LIFECYCLE_KIND and not lifecycle
+    if binding_before != binding and (
+        requires_controller or (binding is not None and binding.get("fixture_kind") in TERMINAL_FIXTURE_KINDS)
     ):
-        raise RuntimeError("lifecycle abort binding changed")
+        raise RuntimeError("retained abort binding changed")
     if (
         exit_code is None
         and terminal_controller is not None
@@ -1433,7 +1597,7 @@ def main() -> int:
             "input_handoff_sha256": binding["input_handoff_sha256"],
             "fixture_manifest_sha256": binding["fixture_manifest_sha256"],
             "remote_stage": "supervisor_terminated",
-            **({"terminal_controller": terminal_controller} if lifecycle else {}),
+            **({"terminal_controller": terminal_controller} if requires_controller else {}),
             "supervisor_selector": "fixed_script_paths_run_root_and_run_id",
             "supervisor_roots_before": len(roots),
             "supervisor_tree_before": len(tree),

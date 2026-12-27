@@ -2,19 +2,40 @@
 
 - Status: Active reference and operator how-to
 - Owner: Performance and web verification owners
-- Last reviewed: 2026-11-04
+- Last reviewed: 2026-12-27
 
 This document owns the detailed retained-load cleanup, hermetic web verification, external-load workflow barrier and evidence-projection contracts. The
 [operations runbook](operations-runbook.md) owns the surrounding operator procedure and links here rather than duplicating these contracts.
 
 ## Retained-load cleanup and hermetic web verification
 
-The exact retained-load supervisor deletes each selected tournament's four rebuildable read-model keys (`teams`, `workspace_detail`, `bracket_summary`, `bracket_full`) and rechecks them; zero residual keys is mandatory. A Redis outage, failed delete or surviving key fails closed even though ordinary reads may treat Redis as optional. It also verifies zero fixture users, tournaments, sessions and audit rows while preserving the control account. The [cleanup tool](../tools/platform_cleanup_retained_matrix.py) calls `dispose_engine()` and `dispose_redis_clients()`; close warnings are failures, not harmless noise.
-Use the [canonical retained-load abort workflow](../../.github/workflows/platform-production-retained-load-abort.yml) for the exact run/attempt; see the [SSR diagnostic runbook](ssr-capacity-diagnostic-runbook.md) for dispatch inputs and Security identity. If `supervisor.exit` is absent, abort accepts only the latest exact failed run with reviewed source/workflow, matching actor and complete jobs; it rechecks the attempt around abort/normalization. Under release/retained locks, the helper revalidates the marker and requires two clean zero-process scans at least 100 ms apart. Its schema-2 receipt records missing exit, null code and `namespace_closed=false` but does not prove namespace closure; continue only after normalization and never create receipts by hand. Inspect the exact-run finalizer receipt first; dispatch cleanup only if it is missing or incomplete, not when it passed with zero residuals.
-For setup failure with one recognized profile directory but no manifest, use the same run-bound workflow after source/process/namespace barriers. The non-root dispatcher validates runner/app binding and invokes `/opt/oldsparky/platform/current/tools/platform_production_retained_load_cleanup_qa.sh` via `sudo`; root rechecks release/source and locks before inventory reconstruction. Require exactly one durable `PreprodTestRun` row at the exact report path (origin, mode, marker, scoped user count, tournament IDs); cleanup validates report and summary. Never synthesize manifests or use the empty-root no-op with fixture evidence.
-For private operator input, match the exact `control_email=value` key before `=` (not `:`), require one line, and validate it before forming the full JSON body. This is the existing stdin dispatch with a private-file producer instead of its hidden prompt; the email remains in pipes and process memory only:
+Inspect the exact finalizer and export receipts first. If cleanup passed with zero residuals, do not repeat it. For missing or incomplete cleanup stop new loads, verify source and containment and use only the [abort](../../.github/workflows/platform-production-retained-load-abort.yml) and [cleanup](../../.github/workflows/platform-production-retained-load-cleanup.yml) workflows for that run and attempt. Follow the [dispatch and Security identity procedure](ssr-capacity-diagnostic-runbook.md#abort-and-close-the-exact-fixture). Never create receipts or manifests by hand.
 
-Invoke the following from a checkout whose `HEAD` is the exact reviewed source `S`; the snippet resolves `platform/` dynamically, which does not establish source binding.
+For [private Ready Check](performance-external-load-safety.md#private-ready-check-setup) and lifecycle abort, require the authenticated terminal controller even with `supervisor.exit`. Verify the latest exact attempt is `completed` with conclusion `failure`, reviewed source and workflow, matching actor and complete jobs. Recheck the attempt around abort and normalization. Under release and retained locks the helper revalidates the binding and requires two clean process scans at least 100 ms apart for missing-exit proof. Its schema-2 receipt records a null exit code and `namespace_closed=false`. Require normalization and independent client closure wherever a client could have started.
+
+The non-root dispatcher validates runner/app binding and invokes `/opt/oldsparky/platform/current/tools/platform_production_retained_load_cleanup_qa.sh` via `sudo`. Under the retained-load host lock, root rechecks the active release against the bound source before running `--verify-no-active-run` for every `external-vote` root, even if intent is missing. Only missing-exit abort reconciliation takes both host locks. For ordinary report recovery without a manifest require one recognized profile and one matching durable `PreprodTestRun` at the exact report path, checking origin, mode, marker, user count, tournament IDs, report and summary. Follow the separate [lifecycle contract](performance-external-load-safety.md#tournament-lifecycle-host-contract) for lifecycle evidence.
+
+### Private Ready Check recovery
+
+- Before creating `external-vote/` or inserting the run row, the producer exclusively writes root-only `private-ready-attempt.json` (0600) under `gha-<run>` (0700). It binds `external_ready_private_v1`, run/attempt, canonical handoff digest, runner/app and no-op digest if applicable, dimensions, report path, marker and exact run/control IDs. Keep this identity local. Recovery validates the source and observer identity. Before checking the original control account or reading inventory, require the producer's nonblocking transaction advisory lock keyed by the exact load run ID. Stop on contention. When the run root survives, a private row or private abort binding without valid intent blocks recovery. If the entire run root is missing, follow the [durable `PreprodTestRun` orphan procedure](operations-runbook.md#ready-vote-admission-contract).
+- Require the exact ordered user batches and tournament prefix. A lost create response may add only the next provably owned cohort. Reject foreign rows, mixed profiles, ambiguous ownership, stale evidence or changed path types. A committed zero-user row follows durable cleanup with one marker, `already_cleaned=true` and zero DB and cache counts.
+- With intent but no row by run ID, marker or scoped path, require the original control, absent or empty `external-vote/`, no matching fixture users or tournaments and only permitted root evidence. Only then can `private-ready-empty.json` authorize partial-root removal.
+- With neither intent nor a profile directory, require no active run, only permitted pre-setup evidence, the same advisory lock and a unique non-synthetic control account. The authenticated recovery check must exclude every durable run row under the exact report prefix before issuing `partial-root-empty.json`. Reject diagnostic, abort or mixed evidence. Never treat a surviving unbound directory as empty.
+- Both no-data paths permit only exact root and export removal. `partial_run_root_removed=true` has zero markers and deletions. The separate `never_started` receipt requires absence proof for the original run, attempt and source. Both receipts carry no load credit. Neither substitutes for cleanup of a durable fixture.
+
+### Verify cleanup evidence
+
+Use the bound user count U and tournament count T. Require zero database and Redis residuals for private Ready data, even when Redis is optional for application reads. For interrupted setup follow [cleanup when both client jobs were skipped](#cleanup-when-both-client-jobs-were-skipped).
+
+- For a complete private run require `ok=true`, `control_account_preserved=true`, one marker, `users_deleted` and `tournaments_deleted` equal to the bound dimensions, and integer zero for `remaining_users`, `remaining_tournaments`, `remaining_sessions` and `remaining_audit_logs`.
+- Require `read_models.keys_expected = 2U + 7T` (up to 40,280), two keys per user, three per slug and four per tournament ID (`teams`, `workspace_detail`, `bracket_summary`, `bracket_full`). Require `0 ≤ keys_deleted ≤ keys_expected` and `keys_remaining=0`. Expired or absent keys need no deletion.
+- Manual cleanup reports actual counts only. Legacy tournament-only inventories use `4T`. Expanded inventories use the exact owned users and tournaments, including partial setup. Private `already_cleaned` replay verifies the stored inventory and reports zero new deletions. Keep historical schema-1 evidence separate. Manual, partial and replay receipts cannot establish the requested workload or a full pass.
+
+Stop on Redis outage, failed deletion, residuals or warnings from `dispose_engine()` or `dispose_redis_clients()` in the [cleanup tool](../tools/platform_cleanup_retained_matrix.py). Require exact private export and SSH removal.
+
+### SSR composite dispatch example
+
+Use a checkout at the exact reviewed source `S`. Resolving `platform/` does not prove that binding. Read exactly one `control_email=value` line using the first `=`, validate it, and pipe the full JSON body on stdin.
 
 ```bash
 set -euo pipefail
@@ -214,16 +235,9 @@ and SSH removal use `always()`, but any failed row below keeps the run failed:
 | handoffs/artifacts/SSH | exact SHA/run/attempt/digest; cleanup statuses `0` |
 | evaluation/projection | observer-bound accepted result, structurally complete profile-budget miss, or closed known-status failure; `sanitizer_status=0` |
 
-`load-client` runs `platform/tools/platform_load.py export-source-binding-env` against the exact input and manifest, keeping validated values in a private
-file for its same-step `env -i` call. `$GITHUB_ENV` affects later steps only.
-Diagnostic mode uses the no-secret `derive-diagnostic-source-binding` job after
-the exact same-run/attempt input and manifest are ready. It validates input
-run/runner identity and manifest, then exposes only the bounded binding and
-digest as outputs. Parent and sanitizer steps receive step-scoped env; SSH
-setup/cleanup do not. The worker uses its explicit allowlist. Never set values
-manually. Missing or mismatched binding stops acceptance; empty binding is valid
-only when runner and app SHAs match. See the [source-binding test contract](test-suite-governance.md#production-and-performance-boundaries)
-for required full-module verification and coverage.
+`load-client` validates the exact same-run/attempt descriptor and calls `platform/tools/platform_load.py export-source-binding-env` with that descriptor and the private manifest. Its same-step `env -i` call uses a private file because `$GITHUB_ENV` affects later steps only.
+The secret-free `derive-diagnostic-source-binding` job validates the descriptor against the run, attempt, runner and app. It exports only the bounded source binding and digest. Parent and sanitizer steps use step-local values. SSH setup and cleanup receive neither. The worker uses its explicit allowlist.
+Require the authenticated no-op binding for distinct SHAs and empty binding only for identical SHAs. Never supply overrides. See the [source-binding test contract](test-suite-governance.md#production-and-performance-boundaries).
 
 ### Retrieve a bounded SSR failure artifact
 
@@ -409,26 +423,17 @@ PY
 
 Keep this private evidence with the exact run; do not paste JSON into a ticket or job log.
 
-CPU-only and SSR-capacity fixture confirmations are accepted by the trusted
-origin supervisor only for the fixed one-tournament, fourteen-user fixture
-with timeout diagnostics disabled. The confirmation check runs after the
-run-bound export directory and its private `supervisor.exit` trap are created,
-but before fixture preparation. The runner polls the existing `ready` and
-manifest handoff first, then accepts only a bounded canonical exit status
-(`0`–`255`) from the exact run export. A nonzero status can authorize the
-separate exact cleanup attempt only when the manifest is absent and both the
-load-client and CPU/SSR candidate jobs are actually skipped. It never marks
-namespace closure or the manual barrier successful; the overall run remains
-failed, and the three-hour origin finalization poll is skipped without a
-manifest. Cleanup still uses the ordinary run-bound identity and control
-account-preservation checks. A missing, malformed or zero status without a
-manifest remains a manual-barrier failure.
+### Cleanup when both client jobs were skipped
 
-For a CPU-only or SSR-only diagnostic, the finalizer also permits exact cleanup
-after successful setup when both candidate jobs were skipped. Before SSH it
-validates the encrypted input, descriptor/source binding and run identity. If a
-candidate job ran, this route is unavailable; cleanup never proves namespace
-closure or grants phase credit, and the diagnostic remains failed.
+Automatic private Ready cleanup without client evidence requires successful input validation, the exact [attempt-1 setup](performance-external-load-safety.md#private-ready-check-setup) and its input scope digest. Both `load-client` and `cpu-diagnostic-pair` must be `skipped`, with neither candidate artifact ID. Revalidate the encrypted input, control and exact source binding. Check `setup_status:manifest_ready:pre_candidate_cleanup_allowed` before proceeding.
+
+- `1:0:1` requires `supervisor.exit` in 1–255 and no descriptor binding. Accept only the committed subset with its database and cache proof or the exact no-data partial-root receipt. Before the full user count, only complete 500-user batches with zero tournaments are eligible.
+- `0:1:0` requires absent or zero supervisor exit and a successful recovery stop signal before cleanup. Require full fixture counts. Neither path establishes namespace closure, manual-barrier success or load credit. Unknown state or a started client blocks these paths.
+
+CPU-only and SSR-capacity confirmations retain the fixed one-tournament, fourteen-user fixture with timeout diagnostics disabled. Validate after creating the run export and `supervisor.exit` trap and before preparation. Poll `ready` and the manifest first. Without a manifest, only canonical exit 1–255 with both clients skipped permits exact cleanup. Skip the three-hour origin poll. Missing, malformed or zero exit leaves the manual barrier failed.
+After successful CPU-only or SSR-only setup with both clients skipped, require the exact encrypted input, descriptor, source and run binding before SSH. Both diagnostic paths retain the control check and failed outcome without phase or containment credit.
+
+### Interpret measurement failures
 
 A structurally complete budget miss may pass through origin attachment and
 sanitization so its evidence is retained, but final workflow enforcement still
@@ -510,12 +515,10 @@ success envelope. Every report has mandatory boolean
 `namespace_closed`; only the parent may set it true after closure. A malformed
 or killed worker is represented by a failed report with partial/in-flight-
 unknown flags; the primary timeout/containment reason remains intact even when
-the child report is absent. The `always()` fixture finalizer has a separate
-fail-visible namespace barrier: cleanup never begins when the field is missing
-or false and a manual emergency action is required instead. Candidate report
-upload is independent of the client exit code, so a runtime timeout cannot
-skip cleanup or leave a background load mutating the fixture while cleanup
-begins.
+the child report is absent. If any client could have run, a missing or false
+closure field at the `always()` finalizer requires manual emergency action.
+Keep candidate upload independent of exit code. A runtime timeout must
+neither skip cleanup nor let cleanup race an active client.
 
 The hosted containment canary itself creates a TERM-ignoring `setsid`/double-
 fork/nested descendant tree, records each outer PID and `/proc` start-time, and
@@ -544,12 +547,8 @@ unknown identities remain fail-closed. The bounded
 `pidfd_signal_eperm_trusted_mediator_skipped` or
 `pidfd_signal_eperm_unclassified` without exposing PIDs or paths.
 
-Load/QA evidence is a fixed, privacy-bounded set: route classes/templates,
-numeric timings/counts/statuses and allowlisted error/backend/wait classes. It
-excludes control/operator email values, slugs, raw URLs/queries, request or
-diagnostic IDs, user digests, edge IP/location, Cloudflare ray values and raw
-PostgreSQL SQL. A control account is represented only by
-`control_account_preserved: bool`.
+Apply the [fixed evidence privacy boundary](performance-external-load-safety.md#evidence-privacy-boundary)
+to load and QA output. Expose only `control_account_preserved` for the control account.
 
 Remote output is redirected to a mode-0600 temporary file, reduced to one
 bounded canonical summary, and deleted before upload. External-load,

@@ -421,6 +421,19 @@ install -d -o root -g root -m 0700 "$run_root"
 export_dir_identity="$(/usr/bin/stat -c '%d:%i:%u:%g:%a:%h' -- "$export_dir")"
 export_created=1
 validate_fixture_confirmation || exit 1
+private_ready=0
+if [[ "$fixture_kind" == "external_load" && -z "$fixture_schedule" \
+      && "$timeout_diagnostics" == "false" && "$confirmation" == "$EXTERNAL_CONFIRMATION" ]]; then
+  # The dispatcher normalizes ordinary fixtures without a --fixture-kind pair.
+  # Never fall back to a public tournament if the attempt binding is missing.
+  [[ "$run_attempt" == "1" && -n "$input_handoff_sha256" ]] || {
+    echo "Private Ready Check fixture binding is incomplete." >&2
+    exit 1
+  }
+  private_ready=1
+  # A killed prepare command can leave its log before final permissions.
+  umask 077
+fi
 if [[ "$fixture_kind" == "cpu_diagnostic_only_v1" \
   || "$fixture_kind" == "ssr_capacity_diagnostic_v1" \
   || "$fixture_kind" == "ssr_html_capacity_diagnostic_v1" \
@@ -432,7 +445,9 @@ fi
 log_path="$run_root/canonical.log"
 server_observability_log="$run_root/server-observability.json"
 external_vote_root="$run_root/external-vote"
-install -d -o root -g root -m 0700 "$external_vote_root"
+if [[ "$private_ready" != "1" ]]; then
+  install -d -o root -g root -m 0700 "$external_vote_root"
+fi
 external_vote_report="$external_vote_root/external-vote.json"
 external_vote_timing="$external_vote_root/fixture-timing.json"
 external_vote_manifest="$external_vote_root/manifest.json"
@@ -489,11 +504,16 @@ fixture_stdin=""
 if [[ "$fixture_kind" == "$LIFECYCLE_KIND" ]]; then
   fixture_stdin="$control_email"
   fixture_source_binding_args+=(--lifecycle "$run_id" "$run_attempt" "$input_handoff_sha256")
+elif [[ "$private_ready" == "1" ]]; then
+  fixture_stdin="$control_email"
+  fixture_source_binding_args+=(--private-ready "$run_id" "$run_attempt" "$input_handoff_sha256")
 fi
 
 set +e
 if [[ "$progress_enabled" == "1" ]]; then
-  record_progress "fixture_setup_requested" false || true
+  if ! record_progress "fixture_setup_requested" false && [[ "$private_ready" == "1" ]]; then
+    exit 1
+  fi
 fi
 timeout --signal=TERM --kill-after=30s "$MAX_RUNTIME" \
   env PLATFORM_RUNTIME_SERVICE=qa \
@@ -521,13 +541,15 @@ set -e
 rm -f -- "$run_root/qa-command.log"
 test ! -e "$run_root/qa-command.log"
 
-if [[ "$fixture_kind" != "$LIFECYCLE_KIND" || "$qa_status" == "0" ]]; then
+write_fixture_summary() {
 "$SYSTEM_PYTHON" -I -B - "$external_vote_report" "$external_vote_summary" \
   "$qa_status" \
-  "$external_vote_tournament_count" "$external_vote_users_per_tournament" <<'PY'
+  "$external_vote_tournament_count" "$external_vote_users_per_tournament" "$private_ready" <<'PY'
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 
 (
     report_path,
@@ -535,6 +557,7 @@ import sys
     status,
     tournament_count,
     users_per_tournament,
+    private_ready,
 ) = sys.argv[1:]
 try:
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
@@ -546,6 +569,12 @@ marker = str(report.get("marker") or "")
 user_ids = report.get("user_ids") if isinstance(report.get("user_ids"), list) else []
 tournament_ids = report.get("tournament_ids") if isinstance(report.get("tournament_ids"), list) else []
 passed = int(status) == 0 and report.get("passed") is True
+if private_ready == "1" and (
+    not passed or not marker or report.get("report_path") != report_path
+    or len(tournament_ids) != int(tournament_count)
+    or len(user_ids) != int(tournament_count) * int(users_per_tournament)
+):
+    raise SystemExit("Private Ready Check completion report is incomplete")
 summary = {
     "mode": "write-burst",
     # This is emitted before cleanup.  Only the independent final cleanup
@@ -571,26 +600,46 @@ summary = {
         },
     }],
 }
-Path(summary_path).write_text(
-    json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
-    encoding="utf-8",
-)
+data = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
+if private_ready == "1":
+    # An interrupted write must not mask the exact durable recovery record.
+    destination = Path(summary_path)
+    tmp = tempfile.NamedTemporaryFile(dir=destination.parent, mode="w", encoding="utf-8", delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        # Exclusive retained lock, private run directory, no prior summary.
+        if os.path.lexists(destination):
+            raise SystemExit("Private Ready Check summary already exists")
+        os.rename(tmp.name, destination)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+else:
+    Path(summary_path).write_text(data, encoding="utf-8")
 PY
+}
+if [[ "$private_ready" == "1" ]]; then
+  if [[ ! -s "$external_vote_report" || ! -s "$external_vote_manifest" ]]; then
+    qa_status=1
+  fi
+elif [[ "$fixture_kind" != "$LIFECYCLE_KIND" || "$qa_status" == "0" ]]; then
+  write_fixture_summary
 fi
 
 if [[ "$qa_status" == "0" && -s "$external_vote_manifest" ]]; then
   # The manifest is temporary session credential material. It is exported
   # only to the dedicated artifact export and is never in a report or
   # Actions artifact.
-  install -o "$export_uid" -g "$export_gid" -m 0600 \
-    "$external_vote_manifest" "$export_dir/manifest.json"
-  if [[ "$fixture_kind" == "$LIFECYCLE_KIND" || "$fixture_kind" == "cpu_diagnostic_only_v1" \
+  if [[ "$private_ready" == "1" || "$fixture_kind" == "$LIFECYCLE_KIND" || "$fixture_kind" == "cpu_diagnostic_only_v1" \
     || "$fixture_kind" == "ssr_capacity_diagnostic_v1" \
     || "$fixture_kind" == "ssr_html_capacity_diagnostic_v1" \
     || "$fixture_kind" == "ssr_html_capacity_composite_diagnostic_v1" ]]; then
     /usr/bin/python3.12 -I -B - \
       "$run_root" "$external_vote_manifest" "$run_id" "$run_attempt" \
-      "$target_sha" "$app_target_sha" "$input_handoff_sha256" "$fixture_kind" <<'PY' || {
+      "$target_sha" "$app_target_sha" "$input_handoff_sha256" "$fixture_kind" \
+      "$external_vote_tournament_count" "$external_vote_users_per_tournament" 2>/dev/null <<'PY' || {
 import hashlib
 import json
 import os
@@ -600,14 +649,17 @@ import stat
 import sys
 
 run_root, manifest_path = (Path(value) for value in sys.argv[1:3])
-run_id, attempt, source_sha, app_sha, input_sha, fixture_kind = sys.argv[3:]
+run_id, attempt, source_sha, app_sha, input_sha, fixture_kind, count, width = sys.argv[3:]
+private_ready = fixture_kind == "external_load"
 if (
     re.fullmatch(r"[1-9][0-9]{0,31}", run_id) is None
+    or run_root.name != f"gha-{run_id}" or manifest_path != run_root / "external-vote" / "manifest.json"
     or re.fullmatch(r"[1-9][0-9]{0,8}", attempt) is None
     or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
     or re.fullmatch(r"[0-9a-f]{40}", app_sha) is None
     or re.fullmatch(r"[0-9a-f]{64}", input_sha) is None
     or fixture_kind not in {
+        "external_load",
         "cpu_diagnostic_only_v1",
         "tournament_lifecycle_10k_v1",
         "ssr_capacity_diagnostic_v1",
@@ -622,16 +674,25 @@ if not stat.S_ISDIR(root_meta.st_mode) or root_meta.st_uid != 0 or root_meta.st_
 vote_meta = (run_root / "external-vote").lstat()
 if not stat.S_ISDIR(vote_meta.st_mode) or vote_meta.st_uid != 0 or vote_meta.st_gid != 0 or stat.S_IMODE(vote_meta.st_mode) != 0o700:
     raise SystemExit(1)
-flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 fd = os.open(manifest_path, flags)
 try:
     meta = os.fstat(fd)
-    limit = 24 * 1024 * 1024 if fixture_kind == "tournament_lifecycle_10k_v1" else 1_048_576
+    limit = 24 * 1024 * 1024 if private_ready or fixture_kind == "tournament_lifecycle_10k_v1" else 1_048_576
     if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_gid != 0 or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o600 or not 0 < meta.st_size <= limit:
         raise SystemExit(1)
     digest = hashlib.sha256()
-    while chunk := os.read(fd, 65536):
+    remaining = meta.st_size
+    pieces = bytearray()
+    while chunk := os.read(fd, min(65536, remaining + 1)):
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise SystemExit(1)
         digest.update(chunk)
+        if private_ready:
+            pieces.extend(chunk)
+    if remaining or os.fstat(fd).st_ctime_ns != meta.st_ctime_ns or not os.path.samestat(meta, manifest_path.lstat()):
+        raise SystemExit(1)
     if fixture_kind == "tournament_lifecycle_10k_v1":
         from_check = json.loads((manifest_path.parent / "external-vote.json").read_bytes())
         if from_check.get("fixture_manifest_sha256") != digest.hexdigest():
@@ -648,6 +709,23 @@ record = {
     "input_handoff_sha256": input_sha,
     "fixture_manifest_sha256": digest.hexdigest(),
 }
+if private_ready:
+    # Use the same immutable-release validator as the staged abort reader.
+    sys.path.insert(0, "/opt/oldsparky/platform/current/tools")
+    from platform_abort_retained_load import _private_ready_report_digest, _reject_duplicate_keys
+
+    try:
+        manifest = json.loads(pieces.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        if not isinstance(manifest, dict):
+            raise ValueError
+        report_digest = _private_ready_report_digest(
+            run_root, source_sha, app_sha, manifest=manifest, dimensions=(int(count), int(width)),
+        )
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise SystemExit(1) from None
+    if report_digest is None:
+        raise SystemExit(1)
+    record["fixture_report_sha256"] = report_digest
 destination = run_root / "diagnostic-abort-binding.json"
 data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
 create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -667,6 +745,10 @@ PY
     qa_status=1
   }
   fi
+  if [[ "$qa_status" == "0" ]]; then
+    install -o "$export_uid" -g "$export_gid" -m 0600 \
+      "$external_vote_manifest" "$export_dir/manifest.json"
+  fi
   if [[ "$fixture_kind" == "$LIFECYCLE_KIND" ]]; then
     [[ ! -e "$external_vote_complete" && ! -L "$external_vote_complete" ]] || exit 1
   else
@@ -679,7 +761,7 @@ PY
   # exact, independently validated match prevents a stale/shared fixture from
   # being presented as origin evidence for this external run.
   fixture_marker=""
-  if ! fixture_marker="$($SYSTEM_PYTHON -I -B - "$external_vote_manifest" "$external_vote_report" <<'PY'
+  if [[ "$qa_status" == "0" ]] && ! fixture_marker="$($SYSTEM_PYTHON -I -B - "$external_vote_manifest" "$external_vote_report" 2>/dev/null <<'PY'
 import json
 import re
 from pathlib import Path
@@ -743,6 +825,9 @@ PY
     echo "External-load observer failed to start." >&2
     qa_status=1
   }
+  if [[ "$private_ready" == "1" && "$progress_write_failed" != "0" ]]; then
+    qa_status=1
+  fi
   if [[ "$qa_status" == "0" ]]; then
     : > "$external_vote_ready"
     chown "$export_uid:$export_gid" "$external_vote_ready"
@@ -850,10 +935,28 @@ PY
   fi
 fi
 
+if [[ "$private_ready" == "1" ]]; then
+  rm -f -- "$external_vote_manifest" "$export_dir/manifest.json" "$external_vote_ready"
+  if [[ "$qa_status" == "0" && "$progress_write_failed" == "0" ]]; then
+    write_fixture_summary
+  else
+    qa_status=1
+  fi
+fi
+
 shopt -s nullglob
 summaries=("$run_root"/*/matrix-summary.json)
 shopt -u nullglob
-if (( ${#summaries[@]} != 1 )); then
+if [[ "$private_ready" == "1" ]]; then
+  if [[ "$qa_status" == "0" ]]; then
+    [[ ${#summaries[@]} == 1 && "${summaries[0]}" == "$external_vote_summary" ]] || exit 1
+  else
+    # Let the timing projector emit its fixed failure shape. Only durable
+    # recovery may create the missing private inventory and cleanup summary.
+    [[ ${#summaries[@]} == 0 && ! -L "$external_vote_summary" ]] || exit 1
+  fi
+  summary_path="$external_vote_summary"
+elif (( ${#summaries[@]} != 1 )); then
   summary_path="$run_root/matrix-summary.json"
   "$SYSTEM_PYTHON" -I -B - "$summary_path" "$run_id" "$qa_status" <<'PY'
 import json

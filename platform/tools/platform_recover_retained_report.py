@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import UTC, datetime
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -33,6 +35,7 @@ from python_packages.platform_infra import retained_tournament_lifecycle as life
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.models import PreprodTestRun, Tournament, User
 from tools.platform_cleanup_retained_matrix import private_ready_identity, validate_private_inventory
+from tools.platform_workflow_input_guard import LIVE_MARKER_RE, validate_control_email
 
 
 EXPECTED_ORIGIN = "https://old-sparky.com"
@@ -190,17 +193,16 @@ async def _recover_progress_user_ids(
     return _uuid_list(sorted(user_ids), field="user_ids")
 
 
-def _write_root_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_root_json(path: Path, payload: dict[str, Any], *, canonical: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise RuntimeError(f"refusing to write through symlink: {path}")
     temporary = path.with_name(f".{path.name}.recovery-tmp")
     if temporary.exists() or temporary.is_symlink():
         raise RuntimeError(f"recovery temporary path already exists: {temporary}")
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) if canonical
+            else json.dumps(payload, indent=2, ensure_ascii=False))
+    temporary.write_text(data + "\n", encoding="utf-8")
     temporary.chmod(0o600)
     temporary.replace(path)
 
@@ -358,6 +360,148 @@ def _build_recovered_detail_report(
     return recovered
 
 
+def _require_private(condition: bool) -> None:
+    if not condition:
+        raise RuntimeError("private Ready Check recovery evidence is inconsistent")
+
+
+def _private_metadata(path: Path, *, directory: bool = False) -> os.stat_result:
+    record = path.lstat()
+    _require_private(record.st_uid == record.st_gid == 0)
+    if directory:
+        _require_private(stat.S_ISDIR(record.st_mode) and stat.S_IMODE(record.st_mode) == 0o700)
+    else:
+        _require_private(stat.S_ISREG(record.st_mode) and record.st_nlink == 1
+                         and stat.S_IMODE(record.st_mode) == 0o600)
+    return record
+
+
+def _private_record(path: Path) -> dict[str, Any]:
+    meta = _private_metadata(path)
+    _require_private(0 < meta.st_size <= 4096)
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+        _require_private(os.path.samestat(meta, os.fstat(src.fileno())))
+        raw = src.read(4097)
+    current = _private_metadata(path)
+    _require_private(os.path.samestat(meta, current) and meta.st_ctime_ns == current.st_ctime_ns)
+    data = json.loads(raw.decode("ascii"))
+    _require_private(isinstance(data, dict) and len(raw) == meta.st_size
+                     and raw == json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+    return data
+
+
+def _private_intent(run_root: Path, load_run_id: str, report_path: Path) -> dict[str, Any]:
+    _private_metadata(run_root, directory=True)
+    _require_private(run_root.resolve() == run_root and not os.path.lexists(run_root / "lifecycle-attempt.json"))
+    intent = _private_record(run_root / "private-ready-attempt.json")
+    _require_private(set(intent) == {
+        "schema", "fixture_kind", "external_run_id", "external_run_attempt", "input_handoff_sha256",
+        "runner_sha", "app_target_sha", "source_binding_sha256", "marker", "report_path",
+        "tournament_count", "users_per_tournament", "preprod_run_id", "control_user_id",
+    })
+    _require_private(
+        type(intent["schema"]) is int and intent["schema"] == 1
+        and intent["fixture_kind"] == "external_ready_private_v1"
+        and intent["external_run_id"] == load_run_id and intent["external_run_attempt"] == "1"
+        and intent["report_path"] == str(report_path)
+        and type(intent["tournament_count"]) is int and type(intent["users_per_tournament"]) is int
+        and isinstance(intent["input_handoff_sha256"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", intent["input_handoff_sha256"]) is not None
+        and all(isinstance(intent[k], str) and str(UUID(intent[k])) == intent[k]
+                for k in ("preprod_run_id", "control_user_id"))
+    )
+    # Validate the exact same bounds, source pair, marker and path as durable
+    # private cleanup. The empty inventory is used for validation only.
+    private_ready_identity({
+        **{k: intent[k] for k in ("marker", "runner_sha", "app_target_sha", "source_binding_sha256", "report_path")},
+        "origin_class": "production_origin", "mode": "write-burst", "tournament_visibility": "invite_only",
+        "external_vote": {
+            **{k: intent[k] for k in ("fixture_kind", "tournament_count", "users_per_tournament")},
+            "preparation_origin": "http://127.0.0.1:8010", "measurement_origin": EXPECTED_ORIGIN,
+        },
+        "requested_users": intent["tournament_count"] * intent["users_per_tournament"],
+        "created_users": 0, "user_ids": [], "tournament_ids": [],
+    })
+    return intent
+
+
+async def _verify_seed_transaction(
+    db: Any, load_run_id: str, intent: dict[str, Any] | None, control: str,
+) -> None:
+    # Acquire the producer's transaction key before looking for a row. A
+    # separate SELECT below sees even a COMMIT whose acknowledgement was lost.
+    digest = hashlib.sha256(f"oldsparky:retained-load:{load_run_id}".encode("ascii")).digest()
+    key = int.from_bytes(digest[:8], "big", signed=True)
+    _require_private(await db.scalar(select(func.pg_try_advisory_xact_lock(key))) is True)
+    local = validate_control_email(control).split("@", 1)[0]
+    _require_private(not re.match(r"(?:preprod|qa)[0-9]{12}[0-9a-f]{4}(?:-|$)", local)
+                     and not LIVE_MARKER_RE.fullmatch(local.rsplit("+", 1)[-1]))
+    users = (await db.scalars(select(User.id).where(func.lower(User.email) == control).limit(2))).all()
+    _require_private(len(users) == 1 and (intent is None or str(users[0]) == intent["control_user_id"]))
+
+
+async def _prove_private_empty(db: Any, root: Path, report_path: Path, intent: dict[str, Any]) -> None:
+    marker = intent["marker"]
+    for query in (
+        select(User.id).where(func.lower(User.email).like(f"{marker}-%")),
+        select(Tournament.id).where(or_(func.lower(Tournament.description).contains(marker),
+                                        func.lower(Tournament.slug).like(f"wb%-{marker[-10:]}-exter"))),
+    ):
+        _require_private(await db.scalar(query.limit(1)) is None)
+    _prove_empty_root(root, report_path, intent["external_run_id"], intent)
+
+
+def _prove_empty_root(root: Path, report_path: Path, load_run_id: str, intent: dict[str, Any] | None) -> None:
+    _private_metadata(root, directory=True)
+    _require_private(root.resolve() == root)
+    proof_path = root / ("private-ready-empty.json" if intent else "partial-root-empty.json")
+    proof = {"schema": 1, "empty": True, "passed": False, "external_run_id": load_run_id}
+    if intent:
+        proof["preprod_run_id"] = intent["preprod_run_id"]
+    progress_path = root / "observer-progress.json"
+    if intent or os.path.lexists(progress_path):
+        progress = _private_record(progress_path)
+        _require_private(
+            progress.get("run_id") == load_run_id and progress.get("run_attempt") == "1"
+            and progress.get("profile_id") == "external-vote" and progress.get("stop_marker_seen") is False
+            and progress.get("phase") in ("fixture_setup_requested", "export_summary", "supervisor_exit")
+            and (intent is None or progress.get("source_sha") == intent["runner_sha"])
+        )
+    allowed = {
+        "observer-progress.json", "canonical.log",
+        "qa-command.log", "fixture-export-matrix-summary.json", proof_path.name,
+    }
+    if intent:
+        allowed.add("private-ready-attempt.json")
+    for path in root.iterdir():
+        if intent and path == report_path.parent:
+            _private_metadata(path, directory=True)
+            _require_private(not any(path.iterdir()))
+        else:
+            _require_private(path.name in allowed or re.fullmatch(
+                rf"cleanup-recovery-{load_run_id}-[1-9][0-9]{{0,31}}\.stderr", path.name
+            ) is not None)
+            _private_metadata(path)
+            if path.name == "fixture-export-matrix-summary.json":
+                _require_private(path.stat().st_size <= 65536)
+                projection = json.loads(path.read_bytes())
+                _require_private(
+                    projection.get("passed") is False and projection.get("rows") == []
+                    and projection.get("mode") == "other" and projection.get("control_account_preserved") is None
+                    and all(type(projection.get(k)) is int and projection[k] == 0 for k in (
+                        "planned_users", "completed_users", "planned_tournaments", "completed_tournaments",
+                    ))
+                )
+    if intent:
+        _require_private(_private_intent(root, load_run_id, report_path) == intent)
+    if os.path.lexists(proof_path):
+        existing = _private_record(proof_path)
+        _require_private(existing == proof and type(existing["schema"]) is int
+                         and existing["empty"] is True and existing["passed"] is False)
+    else:
+        _write_root_json(proof_path, proof, canonical=True)
+
+
 async def recover(args: argparse.Namespace) -> dict[str, Any]:
     run_root = args.run_root
     expected_run = RUN_ROOT_PATTERN.fullmatch(str(run_root))
@@ -381,17 +525,48 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
 
     report_path, summary_path = _recovery_paths(run_root, args.mode)
     generic_summary_path = run_root / "matrix-summary.json"
+    private_intent = None
+    if os.path.lexists(run_root / "private-ready-attempt.json"):
+        _require_private(args.mode == "external-vote")
+        private_intent = _private_intent(run_root, args.load_run_id, report_path)
+    no_profile = args.mode == "external-vote" and not private_intent and not os.path.lexists(report_path.parent)
+    if not no_profile:
+        _require_private(not os.path.lexists(run_root / "partial-root-empty.json"))
+    if not private_intent and os.path.lexists(run_root / "diagnostic-abort-binding.json"):
+        binding = _private_record(run_root / "diagnostic-abort-binding.json")
+        _require_private(binding.get("fixture_kind") != "external_load" and "fixture_report_sha256" not in binding)
+    if not private_intent and args.mode == "external-vote" and os.path.lexists(report_path):
+        # Refuse private disk evidence before the legacy recovery writer can
+        # update an otherwise unrelated durable identity.
+        _require_private(not report_path.parent.is_symlink())
+        _regular_file(report_path, required=True)
+        detail = json.loads(report_path.read_bytes())
+        _require_private(isinstance(detail, dict) and private_ready_identity(detail) is None)
 
     async with session_factory()() as db_session:
-        rows = list(
-            (
-                await db_session.scalars(
-                    select(PreprodTestRun).where(
-                        PreprodTestRun.report_path == str(report_path)
-                    )
-                )
-            ).all()
-        )
+        if private_intent or no_profile:
+            await _verify_seed_transaction(db_session, args.load_run_id, private_intent, control_email)
+        if no_profile:
+            # A missing profile directory does not prove that no row
+            # committed. Check every profile under this exact run prefix.
+            _require_private(await db_session.scalar(select(PreprodTestRun.id).where(or_(
+                PreprodTestRun.report_path == str(run_root),
+                PreprodTestRun.report_path.startswith(f"{run_root}/", autoescape=True),
+            )).limit(1)) is None)
+            _prove_empty_root(run_root, report_path, args.load_run_id, None)
+            return {"users": 0, "tournaments": 0}
+        identity = PreprodTestRun.report_path == str(report_path)
+        if private_intent:
+            identity = or_(
+                identity, PreprodTestRun.id == private_intent["preprod_run_id"],
+                PreprodTestRun.marker == private_intent["marker"],
+                PreprodTestRun.report_path.startswith(f"{run_root}/", autoescape=True),
+            )
+        rows = list((await db_session.scalars(select(PreprodTestRun).where(identity))).all())
+        if private_intent and not rows:
+            await _prove_private_empty(db_session, run_root, report_path, private_intent)
+            return {"users": 0, "tournaments": 0}
+        _require_private(not os.path.lexists(run_root / "private-ready-empty.json"))
         intent_path = run_root / "lifecycle-attempt.json"
         if not rows and args.mode == "external-vote" and _regular_file(intent_path, required=False):
             # The first full batch and its run row share a transaction. If it
@@ -426,6 +601,16 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
         if stored.get("mode") != _expected_stored_mode(args.mode):
             raise RuntimeError("durable QA row mode does not match the selected retained profile")
         private = private_ready_identity(stored)
+        _require_private((private is not None) == (private_intent is not None))
+        if private_intent:
+            _private_metadata(report_path.parent, directory=True)
+            _require_private(
+                private is not None and marker == private_intent["marker"]
+                and run.report_path == str(report_path) and str(run.id) == private_intent["preprod_run_id"]
+                and all(private[k] == private_intent[k] for k in (
+                    "runner_sha", "app_target_sha", "source_binding_sha256", "tournament_count", "users_per_tournament",
+                ))
+            )
         if private is not None:
             if args.mode != "external-vote" or stored["report_path"] != str(report_path):
                 raise RuntimeError("private Ready recovery path does not match the run")
@@ -541,6 +726,14 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
 async def _async_main(args: argparse.Namespace) -> int:
     try:
         await recover(args)
+    except Exception:
+        if args.mode != "external-vote" or (
+            not os.path.lexists(args.run_root / "private-ready-attempt.json")
+            and os.path.lexists(args.run_root / "external-vote")
+        ):
+            raise
+        print("Private Ready Check recovery refused.", file=sys.stderr)
+        return 1
     finally:
         await dispose_engine()
     return 0

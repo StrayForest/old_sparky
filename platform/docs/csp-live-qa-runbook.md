@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-17
+- Last reviewed: 2026-12-27
 
 This document owns CSP policy and explicit production browser/user diagnostics.
 Normal candidate acceptance, release and install-transaction recovery are owned by
@@ -406,17 +406,18 @@ root-owned `0600` ephemeral session file. Playwright injects the production
 host-only cookie into isolated contexts and confirms each exact user identity
 through the normal session endpoint before using it.
 
-This contour covers tournament creation and joining, ready/assignment flow,
-bracket progression and the associated CSP/browser gate. Ready Check uses its
-server-known local timer, while passive bracket changes appear after a manual
-reload. It does not exercise registration, verification, login, password reset/change or
-Turnstile and therefore is not evidence for those controls. Its only auth
-mutation is bounded teardown logout for the short-lived fixture sessions.
-An active member reads a private tournament through membership; the workspace
-does not echo a supplied invite code and the bracket link uses the exact
-query-free member route. Anonymous and inactive bearer readers retain only the
-exact validated invite code they presented, so their bearer route remains
-query-bound.
+This contour covers tournament creation and joining, Ready Check with its server-known
+timer, assignment, bracket progression and the CSP/browser gate.
+The player follows the visible bracket link, checks two seconds without background
+refresh and reloads once to verify the persisted schedule.
+Both actions [wait for page-local POST fetches](test-suite-governance.md) within
+their original deadlines. Every unexpected request failure still fails the gate.
+Bounded fixture logout is the only auth mutation. This journey excludes
+registration, verification, login, password reset/change and Turnstile.
+An active member reads a private tournament through membership. The workspace
+omits supplied invite codes and links to the exact query-free bracket route.
+Anonymous and inactive bearer readers retain only their exact validated invite code
+and use the query-bound bracket route.
 
 The EXIT trap deletes only the exact 14 user/session IDs and exact
 tournament/media IDs recorded through atomic replacement, then proves that no

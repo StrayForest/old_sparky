@@ -2105,10 +2105,21 @@ class FixtureCredentialWorkflowBoundaryTests(unittest.TestCase):
         )
         ordinary_input_path.chmod(0o600)
         ordinary_manifest_path.chmod(0o600)
+        self.assertEqual(jobs["fixture-setup"]["env"]["PROFILE_ID"], "${{ inputs.profile_id }}")
+        self.assertEqual(
+            jobs["fixture-setup"]["outputs"]["private_ready_descriptor"],
+            "${{ steps.describe-fixture.outputs.private_ready_descriptor }}",
+        )
+        self.assertEqual(encrypted_manifest_step["id"], "describe-fixture")
+        ordinary_profile = "ready-vote-slo-v2"
+        ordinary_output = ordinary_temp / "descriptor-outputs"
+        ordinary_output.touch(mode=0o600)
         run_yaml_step(
             encrypted_manifest_step,
             ordinary_temp,
             extra_env={
+                "PROFILE_ID": ordinary_profile,
+                "GITHUB_OUTPUT": str(ordinary_output),
                 "GITHUB_RUN_ID": run_id,
                 "GITHUB_RUN_ATTEMPT": attempt,
                 "TARGET_SHA": runner_sha,
@@ -2126,6 +2137,16 @@ class FixtureCredentialWorkflowBoundaryTests(unittest.TestCase):
             ordinary_public,
             json.loads(ordinary_reference.read_text(encoding="ascii")),
         )
+        descriptor_digest = hashlib.sha256(ordinary_reference.read_bytes()).hexdigest()
+        self.assertEqual(hashlib.sha256(ordinary_descriptor.read_bytes()).hexdigest(), descriptor_digest)
+        scope = [
+            descriptor_digest, ordinary_profile, run_id, attempt, runner_sha, runner_sha, ordinary_public["input"],
+        ]
+        scope_digest = hashlib.sha256(
+            json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        expected_output = f"private_ready_descriptor={descriptor_digest}:{scope_digest}\n".encode("ascii")
+        self.assertTrue(ordinary_output.read_bytes() == expected_output, "unexpected fixture step output")
         self.assertNotIn("fixture_schedule", ordinary_public["input"])
         self.assertNotIn("fixture_schedule", ordinary_public["manifest"])
         self.assertNotIn("control_email", ordinary_public["input"])
