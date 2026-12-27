@@ -1128,7 +1128,39 @@ class PlatformReleaseSystemdStateTests(unittest.TestCase):
                 with self.assertRaises(platform_release_systemd_state.StateError):
                     platform_release_systemd_state._health_monitor_deploy_admission()
 
+    def _assert_health_timer_precision(self) -> None:
+        state = platform_release_systemd_state
+        timer = self._health_monitor_timer_state(
+            last_trigger="4month 1w 3d 2h 49min 613.921ms",
+            next_elapse="4month 1w 3d 2h 54min 613.922ms",
+        )
+        service = self._health_monitor_service_state(started="11393340700000", finished="11393340900000")
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(state.time, "clock_gettime", return_value=11_393_340.0),
+            mock.patch.object(state, "_health_monitor_identity", side_effect=[(service, timer)] * 2),
+            mock.patch.object(state, "_health_monitor_relevant_jobs_pending", return_value=False),
+        ):
+            baseline = state._health_monitor_deploy_baseline()
+        self.assertEqual(baseline["action"], "already-passed")
+        self.assertEqual(baseline["last_trigger_usec_monotonic"], 11_393_340_613_921)
+        self.assertEqual(baseline["next_elapse_usec_monotonic"], 11_393_640_613_922)
+
+        for value, usec in (
+            ("0.1ms", 100), ("0.01ms", 10), ("0.001ms", 1), ("999.999ms", 999_999),
+            ("1.000001s", 1_000_001), ("1s 2ms 3us", 1_002_003),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(state._health_timer_property_usec(value), usec)
+        for value in (
+            ".5ms", "1.ms", "1..2ms", "-1.2ms", "1.2msec", "1.0000ms", "0.0001ms",
+            "1.0000001s", "1.5us", "1.5min", "1.5ms 1us", "1.5s 1ms", "1ms 1ms", "1us 1.1ms",
+        ):
+            with self.subTest(value=value), self.assertRaises(state.StateError):
+                state._health_timer_property_usec(value)
+
     def test_health_monitor_deploy_baseline_waits_and_verifies_one_fresh_success(self) -> None:
+        self._assert_health_timer_precision()
         near_timer = self._health_monitor_timer_state(next_elapse="5s")
         fired_timer = self._health_monitor_timer_state(
             last_trigger="1.5s", next_elapse="600s",

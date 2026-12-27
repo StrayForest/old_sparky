@@ -1229,6 +1229,7 @@ def _systemd_timespan_usec(value: str) -> int:
         "w": Decimal(604_800_000_000), "month": Decimal(2_629_800_000_000),
         "y": Decimal(31_557_600_000_000),
     }
+    fractional_digits = {"s": 6, "ms": 3}
     token = re.compile(r"([0-9]+(?:\.[0-9]+)?)(month|y|min|ms|us|w|d|h|s)")
     position = 0
     total = Decimal(0)
@@ -1241,19 +1242,15 @@ def _systemd_timespan_usec(value: str) -> int:
             match = token.match(value, position)
             if match is None:
                 raise StateError("systemd monotonic timestamp is malformed")
-            factor = factors[match.group(2)]
-            amount = Decimal(match.group(1))
+            number, unit = match.groups()
+            factor = factors[unit]
+            amount = Decimal(number)
+            fraction = number.partition(".")[2]
             if (
                 amount < 0
                 or (previous_factor is not None and factor >= previous_factor)
-                or (
-                    "." in match.group(1)
-                    and (
-                        match.group(2) != "s"
-                        or len(match.group(1).partition(".")[2]) > 6
-                        or value[match.end():].strip()
-                    )
-                )
+                or len(fraction) > fractional_digits.get(unit, 0)
+                or (fraction and match.end() != len(value))
             ):
                 raise StateError("systemd monotonic timestamp is malformed")
             total += amount * factor
