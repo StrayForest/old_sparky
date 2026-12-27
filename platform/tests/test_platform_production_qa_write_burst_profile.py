@@ -1,12 +1,20 @@
 import asyncio
+from contextlib import nullcontext
+import inspect
+from io import BytesIO
+import json
 import unittest
 from pathlib import Path
 import shutil
 import tempfile
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
+from sqlalchemy.dialects import postgresql
+
+from tools import platform_prepare_external_vote_fixture as fixture
 from tools import platform_production_qa
 from tools.platform_production_qa import (
     HttpMetricsRecorder,
@@ -761,6 +769,208 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
     def test_external_http_summary_marks_full_population(self) -> None:
         recorder = HttpMetricsRecorder()
         self.assertEqual(recorder.summary()["scope"], "full_population")
+        asyncio.run(self._check_private_setup())
+
+    async def _check_private_setup(self):
+        # Patch the producer's actual class even when both import paths exist.
+        qa_type = fixture.ProductionQa
+        qa_module = inspect.getmodule(qa_type)
+        ids = [str(uuid4()) for _ in range(28)]
+        tournaments = [str(uuid4()), str(uuid4())]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(fixture.lifecycle, "ROOT", Path(directory)),
+            patch.object(fixture.os, "geteuid", return_value=0),
+            patch.dict(fixture.os.environ),
+            patch.object(fixture, "load_env_file") as load,
+            patch.object(fixture, "session_factory", side_effect=AssertionError("unexpected fixture DB")),
+            patch.object(qa_module, "session_factory", side_effect=AssertionError("unexpected QA DB")),
+            patch.object(qa_module, "from_url"),
+            patch.object(qa_module.httpx, "AsyncClient", side_effect=AssertionError("unexpected HTTP")),
+        ):
+            root = Path(directory) / "gha-42" / "external-vote"
+            args = SimpleNamespace(
+                origin=fixture.PUBLIC_ORIGIN, local_origin=fixture.LOCAL_API_ORIGIN, private_ready=True,
+                report_path=root / "external-vote.json", manifest_path=root / "manifest.json",
+                env_file=root / "env", tournament_count=2, users_per_tournament=14,
+                concurrency=3, http_timeout=1, runner_sha="b" * 40,
+            )
+            for invalid in (
+                {"runner_sha": None}, {"fixture_schedule": fixture.READ_MIX_SCHEDULE_PROFILE},
+                {"lifecycle": ["1", "1", "x"]}, {"verify_lifecycle": True},
+                {"manifest_path": root / "other.json"}, {"users_per_tournament": 13},
+            ):
+                with self.assertRaises(fixture.QaFailure):
+                    await fixture.prepare(SimpleNamespace(**{**vars(args), **invalid}))
+            load.assert_not_called()
+            control = b"Control@example.org\n"
+            for raw, matches in (
+                (b"", None), (b"\n", None), (control[:-1], None), (control + control, None),
+                (b" control@example.org\n", None), (b"control@example.org\r\n", None),
+                (b"\xff@example.org\n", None), (b"x" * 512, None), (b"not-an-address\n", None),
+                (b"preprod2609012009294e7a-organizer@example.com\n", None),
+                (b"QA2609012009294E7A-P00001@example.com\n", None),
+                (b"roster01+liveqa-123456@example.org\n", None),
+                (control, 0), (control, 2),
+            ):
+                stream = BytesIO(raw)
+                db = SimpleNamespace(scalar=AsyncMock(return_value=matches), add=Mock(), commit=AsyncMock())
+                with (
+                    patch.object(fixture.sys, "stdin", SimpleNamespace(buffer=stream)),
+                    patch.object(fixture, "session_factory", lambda: lambda: nullcontext(db)),
+                    patch.object(qa_type, "new_client") as new_client,
+                    self.assertRaises(fixture.QaFailure) as caught,
+                ):
+                    await fixture.prepare(args)
+                self.assertEqual(stream.tell(), min(len(raw), 256))
+                self.assertEqual(db.scalar.await_count, int(matches is not None))
+                self.assertEqual(str(caught.exception), "Private Ready Check fixture preparation failed")
+                self.assertIsNone(caught.exception.__context__)
+                db.add.assert_not_called()
+                db.commit.assert_not_awaited()
+                new_client.assert_not_awaited()
+                self.assertFalse(root.exists())
+            for failure in ("visibility", "owner", "missing", "transport", "join", None):
+                requests, snapshots, sql = [], [], []
+                control_checks = []
+                db = SimpleNamespace(commit=AsyncMock())
+
+                def add(row):
+                    db.run = row
+                    row.report = json.loads(json.dumps(row.report))
+                    snapshots.append(dict(row.report))
+
+                async def scalar(statement):
+                    compiled = statement.compile(dialect=postgresql.dialect())
+                    if "lower(platform.users.email)" in str(compiled):
+                        control_checks.append(list(compiled.params.values()))
+                        return 1
+                    if statement.is_update:
+                        sql.append(str(compiled))
+                        delta, = [value for value in compiled.params.values() if isinstance(value, dict)]
+                        db.run.report.update(delta)
+                        db.run.created_users = db.run.report["created_users"]
+                        db.run.tournaments_created = len(db.run.report["tournament_ids"])
+                        snapshots.append(dict(db.run.report))
+                        return db.run.id
+                    return db.run if "FOR UPDATE" in str(compiled) else None
+
+                db.add, db.scalar = add, scalar
+                db.execute = AsyncMock(return_value=[
+                    (uid, role) for uid in ids[::14] for role in ("player", "authenticated_user")
+                ])
+
+                async def seed(qa, *, private_user_checkpoint):
+                    qa.user_ids.extend(ids)
+                    qa.session_tokens_by_user_id.update({uid: f"session-{uid}" for uid in ids})
+                    qa.csrf_tokens_by_user_id.update({uid: f"csrf-{uid}" for uid in ids})
+                    await private_user_checkpoint(db, 0)
+                    qa.report["created_users"] = len(ids)
+                    return [{"id": uid} for uid in ids]
+
+                async def request(method, path, *, headers, json):
+                    requests.append((method, path, headers["Cookie"], json))
+                    status, payload = (200 if method == "PATCH" else 201), {}
+                    if path == "/tournaments":
+                        index = db.run.tournaments_created
+                        payload = {
+                            "id": tournaments[index], "slug": json["name"].lower(),
+                            "status": "registration_closed", "visibility": "invite_only",
+                            "organizer_user_id": ids[index * 14], "invite_code": json["invite_code"],
+                        }
+                        if failure == "visibility":
+                            payload["visibility"] = "public"
+                        elif failure == "owner":
+                            payload["organizer_user_id"] = ids[1]
+                        elif failure == "missing":
+                            payload = None
+                        elif failure == "transport":
+                            raise TimeoutError(json["invite_code"])
+                    if failure == "join" and path.endswith("/join"):
+                        status, payload = 403, {"detail": json["invite_code"]}
+                    return SimpleNamespace(
+                        status_code=status, headers={}, content=str(payload).encode(), json=lambda: payload,
+                    )
+
+                client = SimpleNamespace(request=request, aclose=AsyncMock())
+                with (
+                    patch.object(fixture.sys, "stdin", SimpleNamespace(buffer=BytesIO(control))),
+                    patch.object(fixture, "session_factory", lambda: lambda: nullcontext(db)),
+                    patch.object(qa_type, "new_client", return_value=client),
+                    patch.object(qa_type, "bulk_register_scale_users", seed),
+                    patch.object(qa_type, "preseed_csrf_tokens"),
+                    patch.object(qa_type, "grant_tournament_permissions") as grant,
+                ):
+                    if failure:
+                        with self.assertRaises(fixture.QaFailure) as caught:
+                            await fixture.prepare(args)
+                        self.assertIsNone(caught.exception.__context__)
+                        self.assertIsNone(caught.exception.__cause__)
+                        self.assertEqual(str(caught.exception), "Private Ready Check fixture preparation failed")
+                        self.assertFalse(args.manifest_path.exists())
+                    else:
+                        await fixture.prepare(args)
+                    grant.assert_not_called()
+                client.aclose.assert_awaited_once()
+                self.assertEqual(control_checks, [["control@example.org"]])
+                self.assertNotIn("control@example.org", json.dumps(snapshots).lower())
+                for file in root.glob("*.json"):
+                    self.assertNotIn("control@example.org", file.read_text().lower())
+                first = snapshots[0]
+                self.assertEqual((first["created_users"], first["user_ids"], first["tournament_ids"]), (0, [], []))
+                self.assertEqual(first["tournament_visibility"], "invite_only")
+                self.assertEqual(first["external_vote"]["fixture_kind"], "external_ready_private_v1")
+                self.assertEqual(first["runner_sha"], first["app_target_sha"])
+                self.assertIsNone(first["source_binding_sha256"])
+                self.assertEqual(snapshots[1]["user_ids"], ids)
+                self.assertEqual(db.run.report, json.loads(args.report_path.read_text()))
+                self.assertEqual(db.run.report["passed"], failure is None)
+                creates = [row for row in requests if row[1] == "/tournaments"]
+                self.assertEqual(len(creates), 1 if failure else 2)
+                for *_, body in creates:
+                    self.assertRegex(body["invite_code"], r"^[A-F0-9]{24}$")
+                    self.assertEqual(body["visibility"], "invite_only")
+                    self.assertNotIn(body["invite_code"], json.dumps(snapshots))
+                    for file in root.glob("*.json"):
+                        self.assertNotIn(body["invite_code"], file.read_text())
+                if failure:
+                    self.assertEqual(db.run.tournaments_created, int(failure == "join"))
+                    self.assertFalse(any(row[1].endswith("/start") for row in requests))
+                    args.report_path.unlink()
+                    continue
+                self.assertEqual(len(requests), 2 * (1 + 1 + 14 + 1 + 1))
+                self.assertEqual([row["tournament_ids"] for row in snapshots[2:]], [tournaments[:1], tournaments])
+                self.assertEqual(sum(" || " in statement for statement in sql), 2)
+                self.assertNotEqual(creates[0][3]["invite_code"], creates[1][3]["invite_code"])
+                for index, (_, _, owner_cookie, body) in enumerate(creates):
+                    cohort = ids[index * 14:(index + 1) * 14]
+                    self.assertIn(cohort[0], owner_cookie)
+                    joins = [row for row in requests if row[1] == f"/tournaments/{body['name'].lower()}/join"]
+                    self.assertEqual(len(joins), len(cohort))
+                    self.assertTrue(all(any(uid in row[2] for row in joins) for uid in cohort))
+                    self.assertTrue(all(row[3] == {"entry_type": "solo", "invite_code": body["invite_code"]}
+                                        for row in joins))
+                manifest = json.loads(args.manifest_path.read_text())
+                self.assertEqual(manifest["schema"], 2)
+                self.assertEqual(set(manifest["tournaments"][0]), {"id", "slug", "user_count"})
+                self.assertEqual([u["user_id"] for u in manifest["users"]], ids)
+                with self.assertRaises(fixture.QaFailure):
+                    await fixture.prepare(args)
+
+            # Fill the producer's actual final report to the supported maximum.
+            maximum = db.run.report
+            maximum["external_vote"].update(tournament_count=40, users_per_tournament=500, manifest_user_count=20_000)
+            maximum.update(
+                requested_users=20_000, created_users=20_000, source_binding_sha256="a" * 64,
+                user_ids=[f"00000000-0000-4000-8000-{i:012d}" for i in range(20_000)],
+                tournament_ids=[str(uuid4()) for _ in range(40)],
+            )
+            fixture.atomic_write_json(args.report_path, maximum, mode=0o600, canonical=True)
+            raw = args.report_path.read_bytes()
+            self.assertLess(len(raw), 1_048_576)
+            self.assertEqual(json.loads(raw), maximum)
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(raw[:-2])
 
     def test_nested_write_burst_server_reports_require_diagnostic_scope(self) -> None:
         server_by_phase = {

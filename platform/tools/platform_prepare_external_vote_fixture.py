@@ -37,6 +37,7 @@ try:
         metric_stats,
     )
     from platform_evidence_sanitizer import safe_route_key
+    from platform_workflow_input_guard import LIVE_MARKER_RE, MAX_EMAIL_LENGTH, validate_control_email
 except ModuleNotFoundError as exc:  # Imported as ``tools.*`` by focused tests.
     if exc.name != "platform_production_qa":
         raise
@@ -49,8 +50,10 @@ except ModuleNotFoundError as exc:  # Imported as ``tools.*`` by focused tests.
         metric_stats,
     )
     from tools.platform_evidence_sanitizer import safe_route_key
+    from tools.platform_workflow_input_guard import LIVE_MARKER_RE, MAX_EMAIL_LENGTH, validate_control_email
 
-from sqlalchemy import func, select
+from sqlalchemy import JSON, cast, func, literal, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 
 from python_packages.platform_infra import models as m
 from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
@@ -61,6 +64,7 @@ from python_packages.platform_infra.security import new_session_token, session_t
 
 PUBLIC_ORIGIN = "https://old-sparky.com"
 LOCAL_API_ORIGIN = "http://127.0.0.1:8010"
+PRIVATE_READY_KIND = "external_ready_private_v1"
 MIN_USERS_PER_TOURNAMENT = 14
 MAX_USERS_PER_TOURNAMENT = 500
 MAX_TOURNAMENTS = 40
@@ -521,7 +525,8 @@ def project_fixture_timing_summary(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Prepare one exact retained Ready Check fixture for an external runner."
+        description="Prepare one exact retained Ready Check fixture for an external runner.",
+        allow_abbrev=False,
     )
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--origin", default=PUBLIC_ORIGIN)
@@ -535,6 +540,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runner-sha")
     parser.add_argument("--source-binding-base64")
     parser.add_argument("--fixture-schedule", choices=(READ_MIX_SCHEDULE_PROFILE,))
+    parser.add_argument("--private-ready", action="store_true")
     parser.add_argument("--lifecycle", nargs=3, metavar=("RUN", "ATTEMPT", "HANDOFF"))
     parser.add_argument("--verify-lifecycle", action="store_true")
     return parser.parse_args()
@@ -745,7 +751,146 @@ async def _lifecycle(
     return report
 
 
+class _PrivateReadyRun:
+    """Keep ordered, exact recovery inventory for the unscheduled private fixture."""
+
+    def __init__(self, qa: ProductionQa) -> None:
+        self.qa = qa
+        self.run_id = str(uuid4())
+
+    async def start(self) -> None:
+        qa = self.qa
+        # Match the lifecycle stdin framing. Read one extra byte to detect
+        # overflow and never carry the control identity into fixture evidence.
+        raw = sys.stdin.buffer.read(MAX_EMAIL_LENGTH + 2)
+        if (
+            not isinstance(raw, bytes) or len(raw) > MAX_EMAIL_LENGTH + 1
+            or not raw.endswith(b"\n") or raw.count(b"\n") != 1
+        ):
+            raise QaFailure("Invalid private Ready Check control input")
+        control = validate_control_email(raw[:-1].decode("ascii"))
+        local = control.split("@", 1)[0]
+        if (
+            local.startswith(f"{qa.marker}-")
+            or re.match(r"(?:preprod|qa)[0-9]{12}[0-9a-f]{4}(?:-|$)", local)
+            or LIVE_MARKER_RE.fullmatch(local.rsplit("+", 1)[-1])
+        ):
+            raise QaFailure("Invalid private Ready Check control identity")
+        async with session_factory()() as db:
+            if await db.scalar(select(func.count()).select_from(m.User).where(
+                func.lower(m.User.email) == control
+            )) != 1:
+                raise QaFailure("Private Ready Check control account is unavailable")
+            if await db.scalar(select(m.PreprodTestRun.id).where(
+                m.PreprodTestRun.report_path == str(qa.report_path)
+            )) is not None:
+                raise QaFailure("Private Ready Check run already exists")
+            db.add(m.PreprodTestRun(
+                id=self.run_id, marker=qa.marker, status="running", origin=PUBLIC_ORIGIN,
+                requested_users=qa.scale_users, created_users=0, tournaments_created=0,
+                report_path=str(qa.report_path), started_at=datetime.now(UTC), report=qa.report,
+            ))
+            await db.commit()
+
+    def _identity(self):
+        return (
+            m.PreprodTestRun.id == self.run_id,
+            m.PreprodTestRun.marker == self.qa.marker,
+            m.PreprodTestRun.report_path == str(self.qa.report_path),
+            m.PreprodTestRun.requested_users == self.qa.scale_users,
+            m.PreprodTestRun.status == "running",
+        )
+
+    async def _checkpoint(self, db, users: int, tournaments: int, **changes) -> None:
+        saved = await db.scalar(
+            update(m.PreprodTestRun).where(
+                *self._identity(),
+                m.PreprodTestRun.created_users == users,
+                m.PreprodTestRun.tournaments_created == tournaments,
+            ).values(**changes).returning(m.PreprodTestRun.id)
+        )
+        if saved != self.run_id:
+            raise QaFailure("Private Ready Check inventory changed")
+
+    async def users(self, db, batch_start: int) -> None:
+        # The caller commits this UPDATE with the users, roles and sessions.
+        ids = list(self.qa.user_ids)
+        await self._checkpoint(
+            db, batch_start, 0, created_users=len(ids),
+            report={**self.qa.report, "user_ids": ids, "created_users": len(ids)},
+        )
+
+    async def tournament(self, index: int, tournament_id: str) -> None:
+        # Store only the changed fields over the wire. A lost POST response
+        # can leave at most the next cohort absent from this ordered prefix.
+        ids = [*self.qa.tournament_ids, tournament_id]
+        delta = literal({"tournament_ids": ids, "invite_code_present": True}, type_=JSONB)
+        async with session_factory()() as db:
+            await self._checkpoint(
+                db, self.qa.scale_users, index - 1, tournaments_created=index,
+                report=cast(cast(m.PreprodTestRun.report, JSONB).op("||")(delta), JSON),
+            )
+            await db.commit()
+        self.qa.report["invite_code_present"] = True
+
+    async def check_owners(self, organizers: list[dict[str, Any]]) -> None:
+        qa = self.qa
+        ids = [row["id"] for row in organizers]
+        if (
+            len(qa.user_ids) != qa.scale_users
+            or ids != qa.user_ids[::qa.write_burst_users_per_tournament]
+            or len(set(ids)) != len(ids)
+        ):
+            raise QaFailure("Private Ready Check owners do not match their cohorts")
+        async with session_factory()() as db:
+            rows = await db.execute(
+                select(m.User.id, m.Role.slug)
+                .join(m.UserRole, m.UserRole.user_id == m.User.id)
+                .join(m.Role, m.UserRole.role_id == m.Role.id)
+                .where(m.User.id.in_(ids), m.User.public_tournament_credits == 0,
+                       m.User.private_tournament_credits == 0)
+            )
+            if set(rows) != {(uid, role) for uid in ids for role in ("authenticated_user", "player")}:
+                raise QaFailure("Private Ready Check owners have unexpected grants")
+
+    async def finish(self, *, passed: bool) -> None:
+        qa = self.qa
+        async with session_factory()() as db:
+            run = await db.scalar(select(m.PreprodTestRun).where(*self._identity()).with_for_update())
+            if run is None:
+                raise QaFailure("Private Ready Check inventory is unavailable")
+            if passed:
+                if (
+                    run.created_users != qa.scale_users
+                    or run.tournaments_created != qa.report["external_vote"]["tournament_count"]
+                    or run.report["user_ids"] != qa.user_ids
+                    or run.report["tournament_ids"] != qa.tournament_ids
+                ):
+                    raise QaFailure("Private Ready Check inventory is incomplete")
+            else:
+                # COMMIT may have succeeded even when its acknowledgement was
+                # lost. Never substitute uncommitted local IDs on this path.
+                qa.report = {**run.report, "passed": False, "finished_at": qa.report["finished_at"]}
+            run.status = "passed" if passed else "failed"
+            run.report = qa.report
+            run.finished_at = datetime.now(UTC)
+            await db.commit()
+        atomic_write_json(qa.report_path, qa.report, mode=0o600, canonical=True)
+
+
 async def prepare(args: argparse.Namespace) -> dict[str, Any]:
+    if not getattr(args, "private_ready", False):
+        return await _prepare(args)
+    try:
+        return await _prepare(args)
+    except Exception:
+        # Never forward a transport exception, task group or response body
+        # that could include the ephemeral invite or session credentials.
+        pass
+    raise QaFailure("Private Ready Check fixture preparation failed")
+
+
+async def _prepare(args: argparse.Namespace) -> dict[str, Any]:
     if os.geteuid() != 0:
         raise QaFailure("external production fixture preparation must run as root")
     runner_sha = getattr(args, "runner_sha", None)
@@ -792,6 +937,18 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
     if total_users > MAX_USERS:
         raise QaFailure("external fixture exceeds the supported user bound")
     fixture_schedule = getattr(args, "fixture_schedule", None)
+    private_ready = getattr(args, "private_ready", False)
+    if private_ready and (
+        runner_sha is None or fixture_schedule is not None
+        or getattr(args, "lifecycle", None) is not None or getattr(args, "verify_lifecycle", False)
+        or args.report_path.parent.parent.parent != lifecycle.ROOT
+        or args.report_path.parent.resolve() != args.report_path.parent
+        or not re.fullmatch(r"gha-[1-9][0-9]{0,31}", args.report_path.parent.parent.name)
+        or args.report_path.parent.name != "external-vote" or args.report_path.name != "external-vote.json"
+        or args.manifest_path != args.report_path.with_name("manifest.json")
+        or any(path.exists() or path.is_symlink() for path in (args.report_path, args.manifest_path))
+    ):
+        raise QaFailure("Invalid private Ready Check fixture binding")
     if fixture_schedule is not None and (
         fixture_schedule != READ_MIX_SCHEDULE_PROFILE
         or args.tournament_count != MAX_TOURNAMENTS
@@ -815,6 +972,7 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
         collect_http_metrics=True,
         write_burst_profile="single-ready",
         write_burst_users_per_tournament=args.users_per_tournament,
+        tournament_visibility="invite_only" if private_ready else "public",
     )
     # The write-burst constructor normally sizes one single-ready fixture.
     # This preparation mode deliberately creates a multi-tournament cohort.
@@ -830,15 +988,29 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
         "preparation_origin": args.local_origin,
         "measurement_origin": args.origin,
     }
+    private_run = _PrivateReadyRun(qa) if private_ready else None
+    if private_run:
+        qa.report["external_vote"].update(
+            fixture_kind=PRIVATE_READY_KIND, preparation_origin=LOCAL_API_ORIGIN, measurement_origin=PUBLIC_ORIGIN,
+        )
+        qa.report.update(
+            created_users=0, runner_sha=runner_sha, app_target_sha=app_target_sha,
+            source_binding_sha256=source_binding_sha256,
+        )
+        await private_run.start()
     fixture_timings = FixtureStageTimings()
     fixture_timing_path = args.report_path.with_name("fixture-timing.json")
     fixture_setup_http: dict[str, Any] | None = None
 
     api_client = await qa.new_client(args.local_origin)
     try:
-        await qa.record_preprod_run(status="running", requested_users=total_users)
+        if not private_run:
+            await qa.record_preprod_run(status="running", requested_users=total_users)
         with fixture_timings.measure("bulk_user_creation"):
-            users = await qa.bulk_register_scale_users()
+            if private_run:
+                users = await qa.bulk_register_scale_users(private_user_checkpoint=private_run.users)
+            else:
+                users = await qa.bulk_register_scale_users()
         qa.preseed_csrf_tokens(users)
         qa.scenario(
             "external_vote_fixture_users_created",
@@ -851,10 +1023,11 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
             for index in range(0, total_users, args.users_per_tournament)
         ]
         with fixture_timings.measure("permission_grants"):
-            await qa.grant_tournament_permissions(
-                [chunk[0] for chunk in chunks],
-                [],
-            )
+            organizers = [chunk[0] for chunk in chunks]
+            if private_run:
+                await private_run.check_owners(organizers)
+            else:
+                await qa.grant_tournament_permissions(organizers, [])
         tournament_entries: list[dict[str, Any]] = []
         manifest_users: list[dict[str, str]] = []
         prepared_tournaments: list[dict[str, Any]] = []
@@ -871,6 +1044,7 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
                         index=index,
                         start_ready_check=False,
                         scheduled_ready_window=(fixture_schedule is not None),
+                        **({"private_tournament_checkpoint": private_run.tournament} if private_run else {}),
                     )
                 prepared_tournaments.append(tournament)
                 slug = str(tournament["slug"])
@@ -1020,18 +1194,21 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
             qa.report["finished_at"] = datetime.now(UTC).isoformat()
             qa.report["passed"] = True
             qa.report["report_path"] = str(args.report_path)
-            args.report_path.parent.mkdir(parents=True, exist_ok=True)
-            args.report_path.write_text(
-                json.dumps(qa.report, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            await qa.record_preprod_run(
-                status="passed",
-                requested_users=total_users,
-                created_users=len(users),
-                tournaments_created=len(tournament_entries),
-                finished_at=datetime.now(UTC),
-            )
+            if private_run:
+                await private_run.finish(passed=True)
+            else:
+                args.report_path.parent.mkdir(parents=True, exist_ok=True)
+                args.report_path.write_text(
+                    json.dumps(qa.report, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                await qa.record_preprod_run(
+                    status="passed",
+                    requested_users=total_users,
+                    created_users=len(users),
+                    tournaments_created=len(tournament_entries),
+                    finished_at=datetime.now(UTC),
+                )
         write_fixture_timing_receipt(
             fixture_timing_path,
             fixture_timings,
@@ -1042,15 +1219,18 @@ async def prepare(args: argparse.Namespace) -> dict[str, Any]:
         qa.report["finished_at"] = datetime.now(UTC).isoformat()
         qa.report["passed"] = False
         qa.report["report_path"] = str(args.report_path)
-        args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        args.report_path.write_text(
-            json.dumps(qa.report, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        try:
-            await qa.record_preprod_run(status="failed", finished_at=datetime.now(UTC))
-        except Exception:
-            pass
+        if private_run:
+            await private_run.finish(passed=False)
+        else:
+            args.report_path.parent.mkdir(parents=True, exist_ok=True)
+            args.report_path.write_text(
+                json.dumps(qa.report, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            try:
+                await qa.record_preprod_run(status="failed", finished_at=datetime.now(UTC))
+            except Exception:
+                pass
         write_fixture_timing_receipt(
             fixture_timing_path,
             fixture_timings,

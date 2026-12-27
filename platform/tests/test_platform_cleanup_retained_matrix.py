@@ -51,6 +51,27 @@ class RetainedMatrixManifestTests(unittest.TestCase):
         self.assertEqual(result["keys_expected"], 20_140)
         self.assertEqual(client.delete.await_args_list, client.exists.await_args_list)
 
+        users.update(str(uuid4()) for _ in range(10_000))
+        slugs = [f"wb{n:02d}-{marker[-10:]}-exter" for n in range(1, 41)]
+        slugs[-1] += "-2"
+        private_ids = {str(uuid4()) for _ in slugs}
+        extra = cleanup._account_and_slug_keys(users, slugs)
+        client.reset_mock()
+        with mock.patch.object(cleanup, "redis_client", return_value=client):
+            result = asyncio.run(cleanup._delete_and_verify_read_models(private_ids, extra))
+            self.assertEqual(result["keys_expected"], 40_280)
+            self.assertEqual(client.delete.await_args_list, client.exists.await_args_list)
+            self.assertEqual(client.delete.await_count, 81)
+            self.assertTrue(all(0 < len(call.args) <= 500 for call in client.delete.await_args_list))
+            keys = {key for call in client.delete.await_args_list for key in call.args}
+            self.assertEqual(len(keys), 40_280)
+            self.assertEqual(sum(slugs[-1] in key for key in keys), 3)
+            client.reset_mock()
+            client.exists.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "Redis"):
+                asyncio.run(cleanup._delete_and_verify_read_models(private_ids, extra, verify_only=True))
+            client.delete.assert_not_awaited()
+
     @staticmethod
     def _cleanup_result(*, already_cleaned: bool = False) -> dict[str, object]:
         result: dict[str, object] = {

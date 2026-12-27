@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
 from uuid import uuid4
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from tools import platform_cleanup_retained_matrix
 from tools.platform_production_qa import ProductionQa
@@ -52,6 +54,70 @@ class RetainedWriteBurstReportRecoveryTests(unittest.TestCase):
         self.assertNotIn("input_handoff_sha256", json.dumps(summary))
         with self.assertRaises(RuntimeError):
             recovery.build_recovered_summary(report, **args, load_run_id="26")
+
+        del report["lifecycle"]
+        report.update(
+            runner_sha="a" * 40, app_target_sha="a" * 40, source_binding_sha256=None,
+            external_vote=dict(
+                fixture_kind="external_ready_private_v1", tournament_count=40, users_per_tournament=500,
+                preparation_origin="http://127.0.0.1:8010", measurement_origin=recovery.EXPECTED_ORIGIN,
+            ), requested_users=20_000,
+        )
+        for count in (0, 500, 20_000):
+            report.update(
+                created_users=count, user_ids=[str(uuid4()) for _ in range(count)],
+                tournament_ids=[str(uuid4()) for _ in range(39)] if count == 20_000 else [],
+            )
+            summary = recovery.build_recovered_summary(report, **args, load_run_id="25")
+            self.assertIs(summary["passed"], False)
+            self.assertEqual(summary["planned_tournaments"], 40)
+            self.assertEqual(summary["completed_tournaments"], len(report["tournament_ids"]))
+            self.assertEqual(summary["completed_users"], count)
+            self.assertLess(len(json.dumps(report, indent=2).encode()), 1_048_576)
+            if count in (0, 500):
+                self._check_missing_private_reports(report)
+        with self.assertRaises(RuntimeError):
+            recovery.build_recovered_summary(report, **args, load_run_id="26")
+        report["user_ids"] = {"complete_inventory_in_final_report": True, "count": 20_000}
+        with self.assertRaises((RuntimeError, ValueError)):
+            recovery.build_recovered_summary(report, **args, load_run_id="25")
+
+    def _check_missing_private_reports(self, report: dict) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_root = root / "gha-25"
+            run_root.mkdir(mode=0o700)
+            path, summary = recovery._recovery_paths(run_root, "external-vote")
+            run = SimpleNamespace(
+                id=str(uuid4()), report_path=str(path), origin=recovery.EXPECTED_ORIGIN, marker=report["marker"],
+                requested_users=report["requested_users"], created_users=report["created_users"],
+                tournaments_created=0, report=dict(report, report_path=str(path)),
+            )
+            db = AsyncMock()
+            db.__aenter__.return_value = db
+            db.scalars.return_value = SimpleNamespace(all=lambda: [run])
+            args = SimpleNamespace(
+                run_root=run_root, mode="external-vote", load_run_id="25", control_email="control@example.invalid",
+            )
+            settings = SimpleNamespace(platform_environment="production", platform_web_origin=recovery.EXPECTED_ORIGIN)
+            with (
+                patch.object(recovery.lifecycle, "ROOT", root),
+                patch.object(recovery, "RUN_ROOT_PATTERN", re.compile(re.escape(str(root)) + r"/gha-(?P<run_id>25)")),
+                patch.object(recovery, "get_settings", return_value=settings),
+                patch.object(recovery, "validate_platform_settings"),
+                patch.object(recovery, "session_factory", return_value=lambda: db),
+                patch("builtins.print"),
+            ):
+                recovered = asyncio.run(recovery.recover(args))
+                self.assertEqual(recovered["users"], run.created_users)
+                self.assertEqual(recovered["tournaments"], 0)
+                self.assertFalse(json.loads(summary.read_bytes())["passed"])
+                manifest = platform_cleanup_retained_matrix.load_matrix_manifest(
+                    summary, run_root=run_root, expected_control_email=args.control_email,
+                )
+                self.assertEqual(manifest["rows"][0]["user_ids"], report["user_ids"])
+                self.assertEqual(manifest["rows"][0]["private_ready"]["created_users"], run.created_users)
+                db.commit.assert_not_awaited()
 
     def test_control_email_stdin_is_bounded_and_normalized_before_recovery(self) -> None:
         with patch.object(

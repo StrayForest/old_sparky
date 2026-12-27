@@ -40,8 +40,10 @@ from platform_cleanup_retained_matrix import (
     add_control_email_argument,
     cleanup_manifest,
     emit_cleanup_completion_result,
+    private_ready_identity,
     resolve_control_email,
     validate_cleanup_completion_result,
+    validate_private_inventory,
 )
 
 
@@ -102,6 +104,7 @@ def build_durable_manifest(
     """Build the exact cleanup manifest from one durable QA row."""
 
     stored = dict(run.report or {})
+    private = private_ready_identity(stored)
     mode = str(stored.get("mode") or "")
     canonical_report_path = _canonical_report_path(run_id=load_run_id, mode=mode)
     legacy_report_path = _legacy_external_vote_report_path(run_id=load_run_id)
@@ -138,7 +141,7 @@ def build_durable_manifest(
     user_ids = _uuid_list(
         stored.get("user_ids") if resolved_user_ids is None else resolved_user_ids,
         field=f"{marker}.user_ids",
-        allow_empty=False,
+        allow_empty=private is not None,
     )
     tournament_ids = _uuid_list(
         stored.get("tournament_ids"),
@@ -149,6 +152,8 @@ def build_durable_manifest(
         raise RuntimeError("read-mix durable QA row owns too many tournaments")
     if mode == "write-burst" and len(tournament_ids) > 64:
         raise RuntimeError("write-burst durable QA row owns too many tournaments")
+    if private is not None:
+        validate_private_inventory(run, private, user_ids)
     if "lifecycle" in stored:
         lifecycle.inventory(stored)
         lifecycle.require(
@@ -170,6 +175,7 @@ def build_durable_manifest(
             "user_ids": user_ids,
             "tournament_ids": tournament_ids,
             "visibility": stored.get("tournament_visibility"),
+            **({"private_ready": private} if private is not None else {}),
             **({"lifecycle": stored["lifecycle"]} if "lifecycle" in stored else {}),
             "request_origin": EXPECTED_ORIGIN,
         }],
@@ -338,13 +344,19 @@ async def clean_orphan(args: argparse.Namespace) -> dict[str, Any]:
         if never_started_proof is not None:
             raise RuntimeError("never-started cleanup proof conflicts with a durable QA row")
         stored_user_ids = (rows[0].report or {}).get("user_ids")
+        private = private_ready_identity(rows[0].report or {})
         if "lifecycle" in (rows[0].report or {}):
             lifecycle.require(rows[0].report["lifecycle"]["app_target_sha"] == args.app_target_sha)
         already_cleaned = (
             str(rows[0].status or "").lower() == "cleaned"
             or bool(rows[0].cleanup_state)
         )
-        if already_cleaned:
+        if private is not None:
+            if private["app_target_sha"] != args.app_target_sha:
+                raise RuntimeError("private Ready cleanup source does not match the application")
+            resolved_user_ids = stored_user_ids
+            was_compact = False
+        elif already_cleaned:
             if not isinstance(stored_user_ids, list):
                 raise RuntimeError(
                     "already-cleaned durable QA row lacks a complete user inventory"

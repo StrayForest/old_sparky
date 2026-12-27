@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import importlib.util
 import json
 import os
@@ -23,7 +23,8 @@ import sys
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import String, any_, bindparam, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLATFORM_ROOT))
@@ -31,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from python_packages.platform_infra.config import get_settings, validate_platform_settings
 from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
+from python_packages.platform_infra import models as m
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.media.hard_delete import purge_deleted_media_metadata
 from python_packages.platform_infra.redis import dispose_redis_clients, redis_client
@@ -63,6 +65,7 @@ _validate_tournament_graph_boundary = _HELPER_MODULE._validate_tournament_graph_
 CONFIRMATION = "DELETE-PRODUCTION-RETAINED-LOAD"
 EXPECTED_ORIGIN = "https://old-sparky.com"
 MAX_MATRIX_ROWS = 20
+PRIVATE_READY_KIND = "external_ready_private_v1"
 MARKER_PATTERN = re.compile(r"^preprod[0-9]{12}[0-9a-f]{4}$")
 EMAIL_PATTERN = re.compile(
     r"^(?P<marker>preprod[0-9]{12}[0-9a-f]{4})-[a-z0-9-]+@example\.com$"
@@ -247,6 +250,84 @@ def _uuid_list(value: object, *, field: str, allow_empty: bool = True) -> list[s
     return result
 
 
+def _require_private(condition: bool) -> None:
+    if not condition:
+        raise RuntimeError("private Ready fixture identity or cleanup proof is inconsistent")
+
+
+def private_ready_identity(report: dict[str, Any]) -> dict[str, Any] | None:
+    """Only an explicitly bound private external-vote report can select this scope."""
+    meta = report.get("external_vote")
+    path = str(report.get("report_path") or "")
+    if not isinstance(meta, dict) or "fixture_kind" not in meta:
+        if "lifecycle" not in report and report.get("tournament_visibility") == "invite_only":
+            _require_private("external_vote" not in report and not path.endswith("/external-vote/external-vote.json"))
+        return None
+    expected = {"fixture_kind", "tournament_count", "users_per_tournament", "preparation_origin", "measurement_origin"}
+    _require_private(
+        meta["fixture_kind"] == PRIVATE_READY_KIND and "lifecycle" not in report
+        and set(meta) in (expected, expected | {"manifest_user_count"})
+        and meta.get("preparation_origin") == "http://127.0.0.1:8010"
+        and meta.get("measurement_origin") == EXPECTED_ORIGIN
+        and report.get("origin_class") == "production_origin"
+        and report.get("mode") == "write-burst" and report.get("tournament_visibility") == "invite_only"
+        and MARKER_PATTERN.fullmatch(str(report.get("marker"))) is not None
+        and re.fullmatch(re.escape(str(lifecycle.ROOT)) + r"/gha-[1-9][0-9]{0,31}/external-vote/external-vote\.json", path)
+        is not None
+    )
+    count, width = meta["tournament_count"], meta["users_per_tournament"]
+    created = report.get("created_users")
+    _require_private(
+        type(count) is int and 1 <= count <= 40 and type(width) is int and 14 <= width <= 500
+        and type(report.get("requested_users")) is int and report["requested_users"] == count * width
+        and type(created) is int and 0 <= created <= count * width
+        and (created == count * width or created % 500 == 0)
+    )
+    declared = _uuid_list(report.get("tournament_ids"), field="private tournaments")
+    # All private checkpoints commit the complete ordered inventory with
+    # the fixture rows. A compact legacy sample is never sufficient here.
+    _require_private(isinstance(report.get("user_ids"), list))
+    _require_private(len(_uuid_list(report["user_ids"], field="private users")) == created)
+    _require_private(len(declared) <= count and (not declared or created == count * width))
+    if "manifest_user_count" in meta or report.get("passed") is True:
+        _require_private(
+            type(meta.get("manifest_user_count")) is int
+            and meta["manifest_user_count"] == count * width and len(declared) == count
+        )
+    runner, app = report.get("runner_sha"), report.get("app_target_sha")
+    digest = report.get("source_binding_sha256")
+    _require_private(
+        all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in (runner, app))
+        and "source_binding_sha256" in report and (
+            digest is None if runner == app else isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        )
+    )
+    return {
+        "tournament_count": count, "users_per_tournament": width, "created_users": created,
+        "runner_sha": runner, "app_target_sha": app, "source_binding_sha256": digest,
+    }
+
+
+def _ordered_private_users(rows: list[Any], marker: str, count: int) -> list[str]:
+    by_email = {row.email: str(row.id) for row in rows}
+    _require_private(len(rows) == len(by_email) == count)
+    labels = ("organizer" if index == 0 else f"p{index:05d}" for index in range(count))
+    return _uuid_list([by_email.get(f"{marker}-{label}@example.com") for label in labels], field="private users")
+
+
+def validate_private_inventory(run: Any, identity: dict[str, Any], users: list[str]) -> None:
+    stored = run.report
+    _require_private(
+        private_ready_identity(stored) == identity
+        and stored["marker"] == run.marker and stored["report_path"] == run.report_path
+        and run.origin == EXPECTED_ORIGIN
+        and type(run.requested_users) is int and run.requested_users == stored["requested_users"]
+        and type(run.created_users) is int and run.created_users == identity["created_users"] == len(users)
+        and type(run.tournaments_created) is int and run.tournaments_created == len(stored["tournament_ids"])
+        and stored["user_ids"] == users
+    )
+
+
 MAX_CONTROL_EMAIL_STDIN_BYTES = 255
 
 
@@ -369,6 +450,14 @@ def load_matrix_manifest(
         if "lifecycle" in report:
             lifecycle.inventory(report)
             lifecycle.require(len(rows) == 1 and run_root == report_path.parent.parent)
+        private = private_ready_identity(report)
+        if private is not None:
+            _require_private(
+                len(rows) == 1 and run_root == report_path.parent.parent
+                and len(row_users) == private["created_users"]
+                and type(row.get("synthetic_users")) is int
+                and type(payload.get("completed_tournaments")) is int
+            )
         if mode in {"scale", "read-mix"} and len(row_tournaments) > 1:
             raise ValueError("a matrix row may own at most one tournament")
         max_tournaments = (
@@ -390,11 +479,12 @@ def load_matrix_manifest(
                 "user_ids": row_users,
                 "tournament_ids": row_tournaments,
                 "visibility": report.get("tournament_visibility"),
+                **({"private_ready": private} if private is not None else {}),
                 **({"lifecycle": report["lifecycle"]} if "lifecycle" in report else {}),
                 "request_origin": str(report.get("request_origin") or "").rstrip("/"),
             }
         )
-    if not user_ids:
+    if not user_ids and "private_ready" not in manifests[0]:
         raise ValueError("matrix manifest contains no synthetic users")
     expected_completed_tournaments = (
         len(rows)
@@ -428,7 +518,177 @@ async def _count_ids(db_session, model: Any, ids: set[str]) -> int:
     )
 
 
+def _private_name(marker: str, index: int) -> str:
+    return f"WB{index:02d}-{marker[-10:]}-exter"
+
+
+def _private_inventory(row: dict[str, Any], owned: dict[str, str]) -> list[str]:
+    """Validate locked or committed identity, including a single lost POST response."""
+    meta = row["private_ready"]
+    declared = row["tournament_ids"]
+    count, width = meta["tournament_count"], meta["users_per_tournament"]
+    _require_private(
+        isinstance(owned, dict) and len(declared) <= len(owned) <= min(count, len(declared) + 1)
+        and (not owned or len(row["user_ids"]) == count * width)
+    )
+    ids = _uuid_list(list(owned), field="private owned")
+    by_base = {_private_name(row["marker"], i).lower(): i for i in range(1, len(ids) + 1)}
+    by_index = {}
+    for tid, slug in owned.items():
+        _require_private(isinstance(slug, str) and len(slug) <= 140)
+        base = re.sub(r"-(?:[2-9]|[1-9][0-9]+)\Z", "", slug)
+        _require_private(base in by_base and by_base[base] not in by_index)
+        by_index[by_base[base]] = tid
+    ordered = [by_index[i] for i in range(1, len(ids) + 1)]
+    _require_private(ordered[:len(declared)] == declared)
+    return ordered
+
+
+def _private_ownership(row: dict[str, Any], tournaments: list[Any]) -> dict[str, str]:
+    owned = {t.id: t.slug for t in tournaments}
+    _require_private(len(owned) == len(tournaments))
+    ordered = _private_inventory(row, owned)
+    width = row["private_ready"]["users_per_tournament"]
+    for tournament in tournaments:
+        index = ordered.index(tournament.id)
+        # Unscheduled creates start closed without dates. Opening and then
+        # closing registration stamps the close time. The manual Ready action
+        # assigns its own ten-minute window only after all creates finish.
+        close = tournament.registration_closes_at
+        start, end = tournament.ready_check_starts_at, tournament.ready_check_ends_at
+        _require_private(
+            tournament.organizer_user_id == row["user_ids"][index * width]
+            and tournament.name == _private_name(row["marker"], index + 1)
+            and tournament.description == f"Write burst profile {row['marker']} external_ready."
+            and tournament.visibility == "invite_only" and tournament.format_slug == "solo"
+            and tournament.max_participants == width and tournament.teams_count == 2
+            and tournament.match_format == "bo3" and tournament.final_format == "bo5"
+            and not tournament.admin_test_fixture
+            and tournament.registration_starts_at is None and tournament.captain_selection_starts_at is None
+            and tournament.status in ("registration_open", "registration_closed")
+            and (close is None or tournament.status == "registration_closed")
+            and (
+                (start is None and end is None)
+                or (
+                    close is not None and start is not None and close <= start
+                    and end == start + timedelta(minutes=10)
+                    and len(row["tournament_ids"]) == row["private_ready"]["tournament_count"]
+                )
+            )
+        )
+    return {tid: owned[tid] for tid in ordered}
+
+
+async def _inspect_private_scope(db: Any, row: dict[str, Any]) -> dict[str, str]:
+    """Lock all candidate parents, then users, before authorizing any cleanup."""
+    ids, marker = row["user_ids"], row["marker"]
+    scoped = any_(bindparam(None, ids, type_=ARRAY(String)))
+    candidate = or_(
+        Tournament.id.in_(row["tournament_ids"]), Tournament.organizer_user_id == scoped,
+        Tournament.description.like(f"Write burst profile {marker} %"),
+    )
+    await db.scalars(select(Tournament.id).where(candidate).order_by(Tournament.id).with_for_update())
+    users = (await db.execute(select(
+        User.id, User.email, User.status, User.tournament_banned_at,
+        User.public_tournament_credits, User.private_tournament_credits,
+    ).where(or_(User.id == scoped, func.lower(User.email).like(f"{marker}-%@example.com")))
+        .order_by(User.id).with_for_update())).all()
+    _require_private(_ordered_private_users(users, marker, len(ids)) == ids)
+    _require_private(all(
+        user.status == "active" and user.tournament_banned_at is None
+        and user.public_tournament_credits == user.private_tournament_credits == 0
+        for user in users
+    ))
+    # Keep tournament-before-user lock order. A lost POST can commit while
+    # waiting for its organizer. Re-read under the organizer locks, which
+    # also block any new FK reference from a later create.
+    tournaments = (await db.scalars(select(Tournament).where(candidate)
+                                    .order_by(Tournament.id).with_for_update())).all()
+    owned = _private_ownership(row, tournaments)
+    width = row["private_ready"]["users_per_tournament"]
+    cohorts = {tid: set(ids[n * width:(n + 1) * width]) for n, tid in enumerate(owned)}
+    owners = {t.id: t.organizer_user_id for t in tournaments}
+    roles = await db.scalars(select(m.Role.slug).join(m.UserRole, m.UserRole.role_id == m.Role.id)
+                             .where(m.UserRole.user_id == scoped))
+    _require_private(all(role in ("authenticated_user", "player") for role in roles))
+    sessions = await db.execute(select(UserSession.id, UserSession.user_agent)
+                                .where(UserSession.user_id == scoped).order_by(UserSession.id).with_for_update())
+    _require_private(all(s.user_agent == "platform-production-qa-scale" for s in sessions))
+    for flow in (m.SteamAuthFlow, m.GoogleAuthFlow):
+        sessions = select(UserSession.id).where(UserSession.user_id == scoped)
+        _require_private(await db.scalar(select(flow.id).where(or_(
+            flow.user_id == scoped, flow.session_id.in_(sessions),
+        )).limit(1)) is None)
+    # This fixture ends at Ready Check. Later workflow objects or a link
+    # outside the exact cohort are never a permissible cascade.
+    for link in (
+        m.TournamentDeadlockCaptainEntry.user_id, m.AdminTournamentTestPlayer.user_id,
+        User.tournament_banned_by_user_id, m.ExternalIdentity.user_id, m.SteamEmailLinkIntent.user_id,
+        m.PasswordResetToken.user_id, m.EmailVerificationToken.user_id,
+    ):
+        _require_private(await db.scalar(select(link).where(link == scoped).limit(1)) is None)
+    for model, fields in (
+        (m.TournamentMatch, ("reported_by_user_id",)),
+        (m.TournamentTeam, ("captain_user_id",)),
+        (m.TournamentTeamMember, ("user_id",)),
+        (PlayerTournamentCommitment, ("user_id",)),
+        (m.TournamentDeadlockCaptainRound, ("initiated_by_user_id",)),
+        (m.TournamentDeadlockAssignmentRun, ("created_by_user_id", "published_by_user_id", "locked_by_user_id")),
+        (m.AdminTournamentTestFixture, ("creator_user_id",)),
+        (m.MediaAsset, ("owner_user_id",)),
+    ):
+        _require_private(await db.scalar(select(model.id).where(or_(
+            model.tournament_id.in_(owned), *(getattr(model, field) == scoped for field in fields),
+        )).limit(1)) is None)
+    invite = m.TournamentInvite
+    invites = (await db.execute(select(
+        invite.tournament_id, invite.created_by_user_id, invite.last_claimed_by_user_id,
+        invite.max_uses, invite.use_count, invite.revoked_at, invite.expires_at, invite.note,
+    ).where(or_(invite.tournament_id.in_(owned), invite.created_by_user_id == scoped,
+                invite.last_claimed_by_user_id == scoped)).order_by(invite.id).with_for_update())).all()
+    _require_private(len(invites) == len(owned) and {i.tournament_id for i in invites} == set(owned))
+    for item in invites:
+        _require_private(
+            item.created_by_user_id == owners[item.tournament_id] and item.last_claimed_by_user_id is None
+            and item.max_uses == width and item.use_count == 0 and item.revoked_at is None
+            and item.expires_at is None and item.note == "Automatic invite code"
+        )
+    participant = TournamentParticipant
+    joins = await db.execute(select(participant.tournament_id, participant.user_id, participant.moderated_by_user_id)
+                             .where(or_(participant.tournament_id.in_(owned), participant.user_id == scoped,
+                                        participant.moderated_by_user_id == scoped))
+                             .order_by(participant.id).with_for_update())
+    for join in joins:
+        _require_private(join.user_id in cohorts.get(join.tournament_id, ()) and join.moderated_by_user_id is None)
+    slot = m.TournamentParticipantSlot
+    cross = select(slot.id).join(participant, participant.id == slot.participant_id).where(
+        or_(slot.tournament_id.in_(owned), participant.tournament_id.in_(owned)),
+        slot.tournament_id != participant.tournament_id,
+    )
+    _require_private(await db.scalar(cross.limit(1)) is None)
+    ready = m.TournamentDeadlockReadyRound
+    rounds = await db.execute(select(ready.tournament_id, ready.initiated_by_user_id, ready.eligible_user_ids)
+                              .where(or_(ready.tournament_id.in_(owned), ready.initiated_by_user_id == scoped))
+                              .order_by(ready.id).with_for_update())
+    for item in rounds:
+        _require_private(
+            item.tournament_id in owned and item.initiated_by_user_id == owners[item.tournament_id]
+            and set(item.eligible_user_ids) <= cohorts[item.tournament_id]
+        )
+    vote = m.TournamentDeadlockReadyVote
+    votes = await db.execute(select(ready.tournament_id, vote.user_id).join(ready, ready.id == vote.round_id)
+                             .where(or_(ready.tournament_id.in_(owned), vote.user_id == scoped)))
+    _require_private(all(v.user_id in cohorts.get(v.tournament_id, ()) for v in votes))
+    return owned
+
+
 def _lifecycle_keys(user_ids: set[str], marker: str, owned: dict[str, int]) -> list[str]:
+    return _account_and_slug_keys(user_ids, [
+        lifecycle.cohort_name(marker, index).lower() for index in sorted(owned.values())
+    ])
+
+
+def _account_and_slug_keys(user_ids: set[str], slugs: list[str]) -> list[str]:
     from apps.platform_api.app.services.profile_read_models import profile_read_model_key
     from apps.platform_api.app.services.tournament_profile_access import (
         profile_access_key, profile_roster_key, profile_viewers_key,
@@ -436,10 +696,9 @@ def _lifecycle_keys(user_ids: set[str], marker: str, owned: dict[str, int]) -> l
     from apps.platform_api.app.services.user_account_read_models import user_account_read_model_key
 
     keys = [key(uid) for uid in sorted(user_ids) for key in (profile_read_model_key, user_account_read_model_key)]
-    for index in sorted(owned.values()):
-        slug = lifecycle.cohort_name(marker, index).lower()
+    for slug in slugs:
         keys.extend([profile_access_key(slug), profile_roster_key(slug), profile_viewers_key(slug)])
-    lifecycle.require(len(keys) == 2 * len(user_ids) + 3 * len(owned))
+    lifecycle.require(len(keys) == 2 * len(user_ids) + 3 * len(slugs))
     return keys
 
 
@@ -458,7 +717,7 @@ async def _verify_lifecycle_deletion(db: Any, marker: str, owned: dict[str, int]
 
 
 async def _delete_and_verify_read_models(
-    tournament_ids: set[str], extra_keys: list[str] | None = None,
+    tournament_ids: set[str], extra_keys: list[str] | None = None, *, verify_only: bool = False,
 ) -> dict[str, int]:
     """Delete only this run's projections and fail closed if any survive.
 
@@ -477,17 +736,24 @@ async def _delete_and_verify_read_models(
     keys.extend(extra_keys or [])
     if extra_keys:
         # Two keys per user, three per slug and four per tournament ID.
-        # Full success requires 20,140 distinct keys. Partial runs derive
-        # only their own smaller inventory from the locked durable rows.
+        # A full lifecycle has 20,140 distinct keys. Private Ready has
+        # 2U + 7T keys (up to 40,280), including any lost POST response.
         lifecycle.require(len(set(keys)) == len(keys) == len(extra_keys) + 4 * len(tournament_ids))
     if not keys:
         return {"keys_expected": 0, "keys_deleted": 0, "keys_remaining": 0}
     client = redis_client(decode_responses=False, shared=True)
     deleted = remaining = 0
+    if not verify_only:
+        for offset in range(0, len(keys), 500):
+            batch = keys[offset:offset + 500]
+            removed = await client.delete(*batch)
+            _require_private(type(removed) is int and 0 <= removed <= len(batch))
+            deleted += removed
     for offset in range(0, len(keys), 500):
-        deleted += int(await client.delete(*keys[offset:offset + 500]))
-    for offset in range(0, len(keys), 500):
-        remaining += int(await client.exists(*keys[offset:offset + 500]))
+        batch = keys[offset:offset + 500]
+        residual = await client.exists(*batch)
+        _require_private(type(residual) is int and 0 <= residual <= len(batch))
+        remaining += residual
     if remaining:
         raise RuntimeError(
             "retained matrix cleanup left Redis read-model projections behind"
@@ -497,6 +763,44 @@ async def _delete_and_verify_read_models(
         "keys_deleted": deleted,
         "keys_remaining": remaining,
     }
+
+
+def _bound_private_row(run: Any, row: dict[str, Any], manifest: dict[str, Any]) -> bool:
+    identity = private_ready_identity(run.report)
+    if identity is None:
+        _require_private("private_ready" not in row and "private_ready_owned" not in (run.cleanup_state or {}))
+        return False
+    _require_private(
+        manifest["mode"] == "write-burst" and len(manifest["rows"]) == 1
+        and row.get("private_ready") == identity and row["visibility"] == "invite_only"
+        and row["tournament_ids"] == run.report["tournament_ids"]
+        and set(row["user_ids"]) == set(manifest["user_ids"])
+        and set(row["tournament_ids"]) == set(manifest["tournament_ids"])
+    )
+    validate_private_inventory(run, identity, row["user_ids"])
+    return True
+
+
+async def _verify_private_deletion(db: Any, row: dict[str, Any], owned: dict[str, str]) -> None:
+    """A missing row, reused ID or reused slug cannot authorize another Redis delete."""
+    ids, marker = row["user_ids"], row["marker"]
+    scoped = any_(bindparam(None, ids, type_=ARRAY(String)))
+    for query in (
+        select(Tournament.id).where(or_(
+            Tournament.id.in_(owned), Tournament.slug.in_(list(owned.values())),
+            Tournament.description.like(f"Write burst profile {marker} %"),
+        )),
+        select(User.id).where(or_(User.id == scoped, func.lower(User.email).like(f"{marker}-%@example.com"))),
+        select(UserSession.id).where(UserSession.user_id == scoped),
+        select(m.TournamentInvite.id).where(m.TournamentInvite.tournament_id.in_(owned)),
+        select(TournamentParticipant.id).where(TournamentParticipant.tournament_id.in_(owned)),
+        select(m.TournamentDeadlockReadyRound.id).where(m.TournamentDeadlockReadyRound.tournament_id.in_(owned)),
+        select(PlayerTournamentCommitment.id).where(PlayerTournamentCommitment.tournament_id.in_(owned)),
+        select(AuditLog.id).where(or_(
+            AuditLog.actor_user_id == scoped, AuditLog.subject_id == scoped, AuditLog.subject_id.in_(owned),
+        )),
+    ):
+        _require_private(await db.scalar(query.limit(1)) is None)
 
 
 async def _already_cleaned_manifest_result(
@@ -512,12 +816,14 @@ async def _already_cleaned_manifest_result(
     """
 
     markers = set(manifest["markers"])
+    match = PreprodTestRun.marker.in_(markers)
+    if "private_ready" in manifest["rows"][0]:
+        match = or_(match, PreprodTestRun.report_path == manifest["rows"][0]["report_path"])
     runs = list(
         (
             await db_session.scalars(
                 select(PreprodTestRun)
-                .where(PreprodTestRun.marker.in_(markers))
-                .with_for_update()
+                .where(match).order_by(PreprodTestRun.marker).with_for_update()
             )
         ).all()
     )
@@ -535,6 +841,7 @@ async def _already_cleaned_manifest_result(
 
     report_by_marker = {row["marker"]: row for row in manifest["rows"]}
     extra_keys = []
+    verify_only = False
     tournament_ids = set(manifest["tournament_ids"])
     for run in runs:
         row = report_by_marker[run.marker]
@@ -547,7 +854,25 @@ async def _already_cleaned_manifest_result(
         ):
             raise RuntimeError("database run provenance does not match the matrix report")
         cleanup_state = dict(run.cleanup_state or {})
-        if "lifecycle" in stored_report or "lifecycle" in row:
+        if _bound_private_row(run, row, manifest):
+            owned = cleanup_state.get("private_ready_owned")
+            tournament_ids = set(_private_inventory(row, owned))
+            verify_only = True
+            extra_keys = _account_and_slug_keys(set(row["user_ids"]), sorted(owned.values()))
+            proof = cleanup_state.get("read_models")
+            _require_private(
+                stored_report["user_ids"] == row["user_ids"]
+                and type(cleanup_state.get("users_deleted")) is int
+                and cleanup_state["users_deleted"] == len(row["user_ids"])
+                and type(cleanup_state.get("tournaments_deleted")) is int
+                and cleanup_state["tournaments_deleted"] == len(tournament_ids)
+                and isinstance(proof, dict) and set(proof) == READ_MODEL_RESULT_KEYS
+                and all(type(value) is int for value in proof.values())
+                and proof["keys_expected"] == 2 * len(row["user_ids"]) + 7 * len(owned)
+                and 0 <= proof["keys_deleted"] <= proof["keys_expected"] and proof["keys_remaining"] == 0
+            )
+            await _verify_private_deletion(db_session, row, owned)
+        elif "lifecycle" in stored_report or "lifecycle" in row:
             lifecycle.inventory(stored_report)
             owned = cleanup_state.get("lifecycle_owned")
             lifecycle.require(
@@ -593,7 +918,7 @@ async def _already_cleaned_manifest_result(
     if remaining_users or remaining_tournaments or control_remaining != 1:
         raise RuntimeError("database cleanup state does not match the empty fixture boundary")
 
-    read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys)
+    read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys, verify_only=verify_only)
 
     result = {
         "ok": True,
@@ -679,8 +1004,11 @@ async def cleanup_manifest(
 
         recovered_tournament_ids: dict[str, set[str]] = {}
         lifecycle_owned: dict[str, int] | None = None
+        private_owned: dict[str, str] | None = None
         if manifest["mode"] in {"read-mix", "write-burst"}:
             for row in manifest["rows"]:
+                if "private_ready" in row:
+                    continue
                 marker = row["marker"]
                 description_filter = (
                     f"Large preprod QA tournament {marker}."
@@ -740,6 +1068,16 @@ async def cleanup_manifest(
             ):
                 raise RuntimeError("database run provenance does not match the matrix report")
             stored_report = dict(run.report or {})
+            if _bound_private_row(run, row, manifest):
+                _require_private(run.status in ("running", "failed", "passed") and not run.cleanup_state)
+                private_owned = await _inspect_private_scope(db_session, row)
+                tournament_ids = set(private_owned)
+                extra_keys = _account_and_slug_keys(user_ids, sorted(private_owned.values()))
+                if tournament_ids:
+                    await barriers.enter_async_context(lifecycle.worker_fence(
+                        redis_client(decode_responses=False, shared=True), tournament_ids,
+                    ))
+                continue
             if "lifecycle" in stored_report or "lifecycle" in row:
                 lifecycle.require(
                     len(runs) == 1 and row.get("lifecycle") == stored_report["lifecycle"]
@@ -784,12 +1122,12 @@ async def cleanup_manifest(
             ):
                 raise RuntimeError("database run report identity does not match the matrix report")
 
-        user_rows = (
+        user_rows = [] if private_owned is not None else (
             await db_session.execute(
                 select(User.id, User.email).where(User.id.in_(user_ids)).with_for_update()
             )
         ).all()
-        if {str(row.id) for row in user_rows} != user_ids:
+        if private_owned is None and {str(row.id) for row in user_rows} != user_ids:
             raise RuntimeError("some synthetic users are missing or outside the manifest")
         for row in user_rows:
             email = str(row.email or "").lower()
@@ -806,17 +1144,20 @@ async def cleanup_manifest(
             raise RuntimeError("control account is missing or overlaps the synthetic fixture")
         control_user_id = str(control_rows[0].id)
 
-        tournament_rows = (
+        tournament_rows = [] if private_owned is not None else (
             await db_session.execute(
                 select(Tournament.id, Tournament.description, Tournament.organizer_user_id)
                 .where(Tournament.id.in_(tournament_ids))
                 .with_for_update()
             )
         ).all()
-        if {str(row.id) for row in tournament_rows} != tournament_ids:
+        if private_owned is None and {str(row.id) for row in tournament_rows} != tournament_ids:
             raise RuntimeError("some matrix tournaments are missing or outside the manifest")
         expected_tournament_ids: set[str] = set()
         for row in manifest["rows"]:
+            if private_owned is not None:
+                expected_tournament_ids.update(private_owned)
+                continue
             for tournament_id in row["tournament_ids"]:
                 tournament = next(item for item in tournament_rows if str(item.id) == tournament_id)
                 description_ok = _tournament_description_matches(
@@ -860,7 +1201,7 @@ async def cleanup_manifest(
             db_session,
             user_ids,
             audit_subject_ids,
-            preserved_actor_ids={control_user_id} if lifecycle_owned is None else set(),
+            preserved_actor_ids={control_user_id} if lifecycle_owned is None and private_owned is None else set(),
         )
 
         media_deleted = await purge_deleted_media_metadata(
@@ -905,6 +1246,13 @@ async def cleanup_manifest(
             "read_models": read_models,
         }
         for run in runs:
+            if private_owned is not None:
+                _require_private(
+                    cleanup_state["users_deleted"] == len(user_ids)
+                    and cleanup_state["tournaments_deleted"] == len(private_owned)
+                    and read_models["keys_expected"] == 2 * len(user_ids) + 7 * len(private_owned)
+                )
+                cleanup_state["private_ready_owned"] = private_owned
             if lifecycle_owned is not None:
                 lifecycle.require(cleanup_state["users_deleted"] == len(user_ids))
                 lifecycle.require(cleanup_state["tournaments_deleted"] == len(tournament_ids))
@@ -914,6 +1262,15 @@ async def cleanup_manifest(
         await db_session.commit()
 
     async with session_factory()() as verify_session:
+        if private_owned is not None:
+            if not user_ids:
+                # The initial checkpoint committed before the first user batch.
+                # Issue zero-credit evidence only through the durable replay gate.
+                empty = await _already_cleaned_manifest_result(verify_session, manifest)
+                if empty is None:
+                    raise RuntimeError("empty private fixture lacks committed cleanup evidence")
+                return empty
+            await _verify_private_deletion(verify_session, manifest["rows"][0], private_owned)
         remaining_users = await _count_ids(verify_session, User, user_ids)
         remaining_tournaments = await _count_ids(verify_session, Tournament, tournament_ids)
         remaining_sessions = int(
@@ -965,7 +1322,10 @@ async def cleanup_manifest(
     # Re-check after the durable transaction as a final race-safe barrier. A
     # stale worker/cache writer that raced the DB delete cannot leave a green
     # cleanup result with projections behind.
-    read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys)
+    if private_owned is None:
+        read_models = await _delete_and_verify_read_models(tournament_ids, extra_keys)
+    else:
+        await _delete_and_verify_read_models(tournament_ids, extra_keys, verify_only=True)
 
     result = {
         "ok": True,
@@ -1006,6 +1366,8 @@ async def async_main() -> int:
     for row in manifest.get("rows", []):
         if "lifecycle" in row:
             lifecycle.require(row["lifecycle"]["app_target_sha"] == args.app_target_sha)
+        if "private_ready" in row:
+            _require_private(row["private_ready"]["app_target_sha"] == args.app_target_sha)
     result = await cleanup_manifest(manifest)
     validate_cleanup_completion_result(result)
     args.result_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

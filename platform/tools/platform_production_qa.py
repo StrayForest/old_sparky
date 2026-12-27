@@ -5013,7 +5013,7 @@ class ProductionQa:
 
         await asyncio.gather(*(run_one(item) for item in items))
 
-    async def bulk_register_scale_users(self) -> list[dict[str, Any]]:
+    async def bulk_register_scale_users(self, *, private_user_checkpoint=None) -> list[dict[str, Any]]:
         settings = get_settings()
         now = datetime.now(UTC)
         expires_at = now + timedelta(days=settings.platform_session_ttl_days)
@@ -5040,7 +5040,7 @@ class ProductionQa:
                         display_name=qa_display_name(self.marker, label),
                         status="active",
                         email_verified_at=now,
-                        public_tournament_credits=5 if index == 0 else 0,
+                        public_tournament_credits=5 if index == 0 and private_user_checkpoint is None else 0,
                         private_tournament_credits=0,
                     )
                     db_session.add(user)
@@ -5104,9 +5104,14 @@ class ProductionQa:
                     )
                     for role in roles:
                         db_session.add(UserRole(user_id=user.id, role_id=role.id))
+                if private_user_checkpoint is not None:
+                    # The exact inventory and the entire batch become durable
+                    # together. Never replace it with a compact progress sample.
+                    await private_user_checkpoint(db_session, batch_start)
                 await db_session.commit()
                 self.report["created_users"] = len(users)
-                await self.record_preprod_run(progress=True, created_users=len(users))
+                if private_user_checkpoint is None:
+                    await self.record_preprod_run(progress=True, created_users=len(users))
 
             # The fixture is inserted directly for deterministic scale setup.
             # Refresh planner statistics before the first authenticated API
@@ -5365,6 +5370,7 @@ class ProductionQa:
         tournament: dict[str, Any],
         participants: list[dict[str, Any]],
         request_semaphore: asyncio.Semaphore | None = None,
+        invite_code: str | None = None,
     ) -> None:
         slug = str(tournament["slug"])
 
@@ -5375,10 +5381,25 @@ class ProductionQa:
                 "POST",
                 f"/tournaments/{slug}/join",
                 expected=201,
-                json_payload={"entry_type": "solo"},
+                json_payload={
+                    "entry_type": "solo",
+                    **({"invite_code": invite_code} if invite_code is not None else {}),
+                },
             )
 
-        await self.bounded_each(participants, join_user, semaphore=request_semaphore)
+        if invite_code is None:
+            await self.bounded_each(participants, join_user, semaphore=request_semaphore)
+        else:
+            # Cancel and drain siblings on failure before fixture cleanup can begin.
+            semaphore = request_semaphore or asyncio.Semaphore(self.concurrency)
+
+            async def join_private(user):
+                async with semaphore:
+                    await join_user(user)
+
+            async with asyncio.TaskGroup() as group:
+                for user in participants:
+                    group.create_task(join_private(user))
 
     async def setup_tournament_state(
         self,
@@ -5501,6 +5522,8 @@ class ProductionQa:
         label: str,
         index: int,
         scheduled_ready_window: bool = False,
+        invite_code: str | None = None,
+        private_tournament_checkpoint=None,
     ) -> dict[str, Any]:
         json_payload: dict[str, Any] = {
             "name": write_burst_tournament_name(self.marker, index, label),
@@ -5513,6 +5536,14 @@ class ProductionQa:
             "final_format": "bo5",
             "teams_count": READY_TEST_TEAMS,
         }
+        if private_tournament_checkpoint is not None or invite_code is not None:
+            if (
+                private_tournament_checkpoint is None or not invite_code
+                or scheduled_ready_window or label != "external_ready"
+                or self.tournament_visibility != "invite_only"
+            ):
+                raise QaFailure("Invalid private Ready Check creation")
+            json_payload.update(visibility="invite_only", invite_code=invite_code)
         if scheduled_ready_window:
             created_at = datetime.now(UTC).replace(microsecond=0)
             registration_close = created_at + timedelta(minutes=4)
@@ -5534,6 +5565,20 @@ class ProductionQa:
             expected=201,
             json_payload=json_payload,
         )
+        if private_tournament_checkpoint is not None:
+            if (
+                not isinstance(created, dict)
+                or created.get("visibility") != "invite_only"
+                or created.get("organizer_user_id") != organizer["id"]
+                or created.get("slug") != json_payload["name"].lower()
+                or not isinstance(created.get("id"), str)
+                or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", created["id"])
+                or created["id"] in self.tournament_ids
+            ):
+                raise QaFailure("Private Ready Check creation identity mismatch")
+            await private_tournament_checkpoint(index, created["id"])
+            # Keep only verified public identifiers and workflow state.
+            created = {key: created[key] for key in ("id", "slug", "status")}
         tournament_id = str(created["id"])
         tournament_slug = str(created["slug"])
         self.tournament_id = self.tournament_id or tournament_id
@@ -5697,18 +5742,23 @@ class ProductionQa:
         index: int,
         start_ready_check: bool = True,
         scheduled_ready_window: bool = False,
+        private_tournament_checkpoint=None,
     ) -> dict[str, Any]:
+        invite_code = secrets.token_hex(12).upper() if private_tournament_checkpoint is not None else None
         tournament = await self.create_write_burst_tournament(
             api_client,
             organizer=organizer,
             label=label,
             index=index,
             scheduled_ready_window=scheduled_ready_window,
+            invite_code=invite_code,
+            private_tournament_checkpoint=private_tournament_checkpoint,
         )
         await self.join_tournament_participants(
             api_client,
             tournament=tournament,
             participants=participants,
+            invite_code=invite_code,
         )
         slug = str(tournament["slug"])
         await self.request_as(

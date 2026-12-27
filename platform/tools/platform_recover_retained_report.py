@@ -32,6 +32,7 @@ from python_packages.platform_infra.config import get_settings, validate_platfor
 from python_packages.platform_infra import retained_tournament_lifecycle as lifecycle
 from python_packages.platform_infra.db import dispose_engine, session_factory
 from python_packages.platform_infra.models import PreprodTestRun, Tournament, User
+from tools.platform_cleanup_retained_matrix import private_ready_identity, validate_private_inventory
 
 
 EXPECTED_ORIGIN = "https://old-sparky.com"
@@ -229,6 +230,15 @@ def build_recovered_summary(
         else {"all": 26, "single-join": 3, "single-ready": 3, "multi-staggered": 20}.get(selection, 0)
     )
     planned_users = int(report.get("requested_users") or 10000)
+    private = private_ready_identity(report)
+    if private is not None:
+        if (
+            report["marker"] != marker or report["report_path"] != str(report_path)
+            or report_path.parent.parent.name != f"gha-{load_run_id}"
+            or private["created_users"] != len(user_ids)
+        ):
+            raise RuntimeError("private Ready recovery identity does not match the run")
+        planned_tournaments = private["tournament_count"]
     if "lifecycle" in report:
         lifecycle.inventory(report)
         lifecycle.require(report["lifecycle"]["external_run_id"] == load_run_id)
@@ -415,11 +425,18 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
         _validate_durable_provenance(run, stored)
         if stored.get("mode") != _expected_stored_mode(args.mode):
             raise RuntimeError("durable QA row mode does not match the selected retained profile")
-        user_ids = await _recover_progress_user_ids(
-            db_session,
-            stored_report=stored,
-            marker=marker,
-        )
+        private = private_ready_identity(stored)
+        if private is not None:
+            if args.mode != "external-vote" or stored["report_path"] != str(report_path):
+                raise RuntimeError("private Ready recovery path does not match the run")
+            user_ids = stored["user_ids"]
+            validate_private_inventory(run, private, user_ids)
+        else:
+            user_ids = await _recover_progress_user_ids(
+                db_session,
+                stored_report=stored,
+                marker=marker,
+            )
         tournament_ids = _uuid_list(stored.get("tournament_ids"), field="tournament_ids")
         if "lifecycle" in stored:
             lifecycle.inventory(stored)
@@ -427,7 +444,7 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
             lifecycle.require(stored["lifecycle"]["external_run_id"] == args.load_run_id)
             _regular_file(intent_path, required=True)
             lifecycle.require(json.loads(intent_path.read_bytes()) == {**stored["lifecycle"], "marker": marker})
-        else:
+        elif private is None:
             stored = _persist_recovered_identity(
                 run,
                 stored_report=stored,
@@ -435,7 +452,7 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
                 tournament_ids=tournament_ids,
             )
             await db_session.commit()
-    if not user_ids:
+    if not user_ids and private is None:
         raise RuntimeError("durable QA row contains no synthetic users to recover")
     if str(stored.get("report_path") or run.report_path) != str(report_path):
         raise RuntimeError("durable report path does not match the selected run root")
@@ -451,6 +468,10 @@ async def recover(args: argparse.Namespace) -> dict[str, Any]:
             existing.get("marker") != marker
             or existing.get("report_path") != str(report_path)
             or existing.get("mode") != _expected_stored_mode(args.mode)
+            or private_ready_identity(existing) != private
+            or (private is not None and (
+                existing.get("user_ids") != user_ids or existing.get("tournament_ids") != tournament_ids
+            ))
             or set(_uuid_list(existing.get("user_ids"), field="existing user_ids"))
             != set(user_ids)
             or set(_uuid_list(existing.get("tournament_ids"), field="existing tournament_ids"))

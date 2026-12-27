@@ -12,6 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from sqlalchemy.dialects import postgresql
+
+from tools import platform_prepare_external_vote_fixture as fixture
 from tools import platform_tournament_load as hosted_load
 from tools.platform_prepare_external_vote_fixture import (
     FIXTURE_TIMING_STAGES,
@@ -113,6 +116,8 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(ready_end - ready_start, timedelta(minutes=120))
         self.assertEqual(captain_start, ready_end)
         self.assertEqual(result["slug"], "scheduled-fixture")
+        self.assertEqual(create_payload["visibility"], "public")
+        self.assertNotIn("invite_code", create_payload)
         request_as.assert_awaited_once()
         self.assertEqual(request_as.await_args.args[2:4], ("POST", "/tournaments"))
 
@@ -144,6 +149,8 @@ class ProductionQaContractTests(unittest.TestCase):
         )
 
         self.assertEqual(request_as.await_count, 2)
+        self.assertEqual(request_as.await_args_list[0].kwargs["json_payload"]["visibility"], "public")
+        self.assertNotIn("invite_code", request_as.await_args_list[0].kwargs["json_payload"])
         self.assertEqual(
             request_as.await_args_list[1].args[2:4],
             ("PATCH", "/tournaments/unscheduled-fixture/status"),
@@ -264,6 +271,82 @@ class ProductionQaContractTests(unittest.TestCase):
             ]
         )
         self.assertEqual(final["user_ids"], user_ids)
+        asyncio.run(self._check_private_inventory())
+
+    async def _check_private_inventory(self):
+        # Exercise the actual seed loop, including a partial final batch. The
+        # fake session records the SQL and the transaction owning each batch.
+        # The CLI and package imports can load distinct copies of the QA module.
+        production_qa = inspect.getmodule(fixture.ProductionQa)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(production_qa, "from_url"),
+            patch.object(production_qa.httpx, "AsyncClient", side_effect=AssertionError("unexpected HTTP")),
+        ):
+            path = Path(directory) / "external-vote.json"
+            qa = fixture.ProductionQa(
+                origin=fixture.PUBLIC_ORIGIN, report_path=path, http_timeout=1, keep_data=True,
+                mode="write-burst", tournament_visibility="invite_only",
+                write_burst_users_per_tournament=251, write_burst_profile="single-ready",
+            )
+            qa.scale_users = 502
+            qa.report.update(requested_users=502, created_users=0)
+            run = fixture._PrivateReadyRun(qa)
+            created, transactions = [], []
+            roles = [SimpleNamespace(id=i, slug=role) for i, role in enumerate(("authenticated_user", "player"))]
+
+            def add(row):
+                if isinstance(row, fixture.m.User):
+                    row.id = str(uuid4())
+                    created.append(row)
+
+            async def checkpoint(statement):
+                compiled = statement.compile(dialect=postgresql.dialect())
+                self.assertIn("UPDATE platform.preprod_test_runs", str(compiled))
+                self.assertIn("RETURNING", str(compiled))
+                self.assertIn(run.run_id, compiled.params.values())
+                transactions.append(compiled.params["report"])
+                return run.run_id
+
+            db = SimpleNamespace(
+                add=add, scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: roles)),
+                flush=AsyncMock(), execute=AsyncMock(), scalar=checkpoint,
+                commit=AsyncMock(side_effect=lambda: transactions.append(len(created))),
+            )
+            with (
+                patch.object(production_qa, "session_factory", lambda: lambda: nullcontext(db)),
+                patch.object(production_qa, "hash_password", return_value="unused"),
+                patch.object(qa, "record_preprod_run", side_effect=AssertionError("compact progress")),
+            ):
+                users = await qa.bulk_register_scale_users(private_user_checkpoint=run.users)
+            self.assertEqual(len(users), 502)
+            self.assertTrue(all(u.public_tournament_credits == u.private_tournament_credits == 0 for u in created))
+            first, commit1, second, commit2, analyze = transactions
+            self.assertEqual((commit1, commit2, analyze), (500, 502, 502))
+            for snapshot, n in ((first, 500), (second, 502)):
+                self.assertEqual(snapshot["user_ids"], [row.id for row in created[:n]])
+                self.assertEqual(snapshot["created_users"], n)
+                self.assertNotIn("fixture_progress", snapshot)
+
+            owners = [users[0], users[251]]
+            with patch.object(fixture, "session_factory", lambda: lambda: nullcontext(db)):
+                with self.assertRaises(fixture.QaFailure):
+                    await run.check_owners([owners[0], owners[0]])
+                db.execute.return_value = [(row["id"], role.slug) for row in owners for role in roles]
+                await run.check_owners(owners)
+                db.execute.return_value.append((owners[0]["id"], "admin"))
+                with self.assertRaises(fixture.QaFailure):
+                    await run.check_owners(owners)
+                # Ambiguous COMMIT. Failure must use the durable prefix even
+                # when memory contains a different, longer inventory.
+                db.scalar = AsyncMock(return_value=SimpleNamespace(report=first))
+                qa.report.update(finished_at=datetime.now(UTC).isoformat())
+                await run.finish(passed=False)
+                self.assertEqual(json.loads(path.read_text())["user_ids"], first["user_ids"])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                db.scalar.return_value = None
+                with self.assertRaises(fixture.QaFailure):
+                    await run.users(db, 500)
 
     def test_origin_and_many_slug_normalization(self) -> None:
         self.assertTrue(is_local_origin("http://127.0.0.1"))
