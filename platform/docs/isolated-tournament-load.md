@@ -2,7 +2,7 @@
 
 - Status: Active runbook
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-27
 
 Use the [hosted workflow](../../.github/workflows/platform-tournament-load.yml)
 to exercise the [tournament lifecycle](operations-runbook.md) on a fresh
@@ -111,6 +111,57 @@ counts, seven roster members per team, release of all player commitments,
 successful harness cleanup and zero residual rows in the checked
 fixture tables. Each wave also reports sampled API CPU, RSS and PostgreSQL
 connections and lock waiters. All processes share the runner.
+
+## Full-wave diagnostics
+
+The full wave reorders existing reads. Each successful lock can advance up
+to four detail reads for its own tournament while peer locks remain
+outstanding. Check the same team and member counts as in the later detail
+phase and skip only those validated users there. The first viewer stays
+in the later phase for the roster check. The lock HTTP totals include
+these reads, while the API lock sample excludes them. The separate read
+intervals show overlap with outstanding client calls. They cannot establish
+simultaneous SQL execution.
+
+Before and after the lock wave the adapter compares three read-only
+assignment guards on the published and locked fixtures. Require 448 distinct
+members and agreement on conflict absence before lock and presence after
+lock. Each triple shares one repeatable-read snapshot. Execution order
+cycles through six permutations. Widths 1, 5, 10 and 20 have 6, 2, 1 and
+1 batches respectively. Compare within the same fixture state and width.
+The first batch may include compilation and pool warmup. No cache is
+flushed. Measurements share the runner and include contention between
+candidates. Report peak concurrent comparisons and checkout separately.
+A mismatch, 15-second statement timeout or 240-second boundary timeout
+fails the wave. These queries measure the guard alone.
+
+The test API also reports each real lock's first 64 cursor durations by
+completion ordinal and allowlisted SQLAlchemy execution label. Treat
+`other` as unclassified and compare a given ordinal only with its label.
+Require a complete successful row per lock with no overflow before using
+the summary. No SQL, parameters or request identifiers leave the runner.
+
+The 10,000 initial bracket GETs alternate tournaments. After 100 warmup
+calls at 10/s, each measurement step targets 14 seconds at 5, 10, 20, 30,
+40, 60, 80, 100, 150 and 200 starts/s. The last 170 reads target 10/s
+for recovery. All ETag and graph checks remain mandatory. Logical arrivals
+follow a fixed clock with minimum spacing of three quarters of an interval.
+The step summary includes mean/p50/p90/p95/p99/max for generator launch lag
+and logical duration through validation, including retries. Start rate
+uses first to last start. Validated throughput includes the final drain.
+Only validated reads enter that duration distribution. Report failed and
+cancelled intervals separately. API p95 samples follow the column order
+above. Distinct hosted-only markers `initial_step_0` through `initial_step_11`
+exclude late logs from subsequent steps, including recovery.
+
+Any HTTP error, start rate below 95% of target, p95 above one second or
+launch lag above 100 ms stops escalation. Complete remaining reads at 5/s
+and label the reduced steps separately. Pressure at 5/s, during recovery or backoff,
+launch lag above one second, 128 outstanding calls at the next arrival,
+an unhandled read error or a step exceeding its schedule by 15 seconds
+fails the wave. Report unconfirmed operations on interruption. A successful
+cleanup after backoff provides no evidence for skipped rates. The unchanged
+165-minute runner deadline bounds both waves and cleanup.
 
 To abort, run `gh run cancel "$run_id" --repo "$repo"`. On failure, inspect
 the last phase, HTTP status counts and reported adapter or QA source lines at

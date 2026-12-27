@@ -6868,6 +6868,13 @@ class ProductionQa:
             await self.record_preprod_run(report_path=str(self.report_path))
         return self.report
 
+    async def lifecycle_lock_wave(self, tournaments, lock, bounded_map, read_detail, tournament_users):
+        """The hosted adapter can advance detail checks for already locked teams."""
+        return await bounded_map(tournaments, lock), set()
+
+    async def lifecycle_initial_reads(self, items, read, bounded_map):
+        await bounded_map(items, read)
+
     async def run_tournament_lifecycle(self) -> dict[str, Any]:
         """Exercise the complete multi-tournament Deadlock lifecycle.
 
@@ -7067,7 +7074,7 @@ class ProductionQa:
                         bracket, tournament_id=item["tournament"]["id"], team_count=self.lifecycle_teams_count,
                     )
 
-            await bounded_map(items, read_one)
+            await self.lifecycle_initial_reads(items, read_one, bounded_map)
             if len(locked_rounds_by_slug) != self.lifecycle_tournament_count:
                 raise QaFailure("missing locked graph for one or more tournaments")
 
@@ -7531,9 +7538,11 @@ class ProductionQa:
                 )
                 return {"payload": payload, "duration_seconds": time.monotonic() - started_at}
 
-            locked = await self.run_lifecycle_phase(
+            locked, checked_details = await self.run_lifecycle_phase(
                 "assignment_lock",
-                lambda: bounded_map(tournaments, lock_assignment),
+                lambda: self.lifecycle_lock_wave(
+                    tournaments, lock_assignment, bounded_map, read_detail, tournament_users,
+                ),
             )
             lock_durations = [float(item["duration_seconds"]) for item in locked]
             self.lifecycle_timings["assignment_lock_duration"] = {
@@ -7553,7 +7562,8 @@ class ProductionQa:
             detail_payloads = await self.run_lifecycle_phase(
                 "post_assignment_detail_read",
                 lambda: mass_detail_reads(
-                    all_items,
+                    [item for item in all_items if item["user"]["id"] not in checked_details]
+                    if checked_details else all_items,
                     expected_team_count=self.lifecycle_teams_count,
                 ),
             )

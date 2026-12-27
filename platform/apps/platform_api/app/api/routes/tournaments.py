@@ -3296,6 +3296,26 @@ async def create_participant(
     )
 
 
+# PostgreSQL's ON CONFLICT Insert opts out of SQLAlchemy's compiler cache.
+# Use a typed, cacheable statement and keep ORM identity-map handling. Leave
+# both timestamps to PostgreSQL and return the complete row in this round trip.
+_INSERT_PARTICIPANT = select(TournamentParticipant).from_statement(
+    text(
+        """INSERT INTO platform.tournament_participants
+            (id, tournament_id, user_id, entry_type, status, team_name)
+        VALUES (:id, :tournament_id, :user_id, :entry_type, :status, :team_name)
+        ON CONFLICT ON CONSTRAINT uq_tournament_participants_tournament_user
+        DO NOTHING
+        RETURNING id, tournament_id, user_id, entry_type, status, team_name,
+                  moderation_note, moderated_at, moderated_by_user_id, created_at, updated_at
+        """
+    ).bindparams(*(
+        bindparam(name, type_=TournamentParticipant.__table__.c[name].type)
+        for name in ("id", "tournament_id", "user_id", "entry_type", "status", "team_name")
+    ))
+)
+
+
 async def _insert_participant_for_locked_user(
     db_session: AsyncSession,
     *,
@@ -3307,19 +3327,15 @@ async def _insert_participant_for_locked_user(
     """Insert a validated solo entry with Tournament then User still locked."""
     ensure_user_can_participate(user)
     participant = await db_session.scalar(
-        postgresql.insert(TournamentParticipant)
-        .values(
-            id=new_uuid(),
-            tournament_id=tournament.id,
-            user_id=user.id,
-            entry_type=entry_type,
-            status="registered",
-            team_name=team_name,
-        )
-        .on_conflict_do_nothing(
-            constraint="uq_tournament_participants_tournament_user"
-        )
-        .returning(TournamentParticipant)
+        _INSERT_PARTICIPANT,
+        {
+            "id": new_uuid(),
+            "tournament_id": tournament.id,
+            "user_id": user.id,
+            "entry_type": entry_type,
+            "status": "registered",
+            "team_name": team_name,
+        },
     )
     if participant is None:
         raise TournamentWorkflowError(

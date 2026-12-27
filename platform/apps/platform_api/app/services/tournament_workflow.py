@@ -1293,7 +1293,9 @@ async def deadlock_captain_entries_for_round(
         )
     )
     if for_update:
-        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        stmt = stmt.with_for_update().execution_options(
+            populate_existing=True, assignment_lock_stage="captains"
+        )
     return (
         await db_session.scalars(stmt)
     ).all()
@@ -1709,7 +1711,9 @@ async def _regular_assignment_players(
     )
     query = _available_assignment_players(
         tournament_id, round_id, frozen=snapshot is not None
-    ).add_columns(PlayerProfile.captain_team_name).order_by(User.id)
+    ).add_columns(PlayerProfile.captain_team_name).order_by(User.id).execution_options(
+        assignment_lock_stage="eligible"
+    )
     if snapshot is None:
         rows = await db_session.execute(query.add_columns(DeadlockProfile.captain_priority))
         return [dict(row._mapping) for row in rows]
@@ -1765,7 +1769,9 @@ async def _lock_assignment_candidates(
             TournamentDeadlockReadyVote.choice == "yes",
         )
         query = query.where(User.id.in_(legacy_voters))
-    await db_session.execute(query.order_by(User.id).with_for_update(of=User))
+    await db_session.execute(
+        query.order_by(User.id).with_for_update(of=User).execution_options(assignment_lock_stage="users")
+    )
 
 
 async def _reconcile_captain_entries(
@@ -2000,7 +2006,7 @@ async def lock_deadlock_assignment_run_for_tournament(
             TournamentDeadlockAssignmentRun.id == run_id,
         )
         .with_for_update()
-        .execution_options(populate_existing=True)
+        .execution_options(populate_existing=True, assignment_lock_stage="run")
     )
 
 

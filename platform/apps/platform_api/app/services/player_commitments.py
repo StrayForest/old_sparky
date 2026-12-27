@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Iterable
 
-from sqlalchemy import ColumnElement, String, cast, exists, func, insert, literal, or_, select, update
+from sqlalchemy import ColumnElement, Select, String, cast, exists, func, insert, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -237,16 +237,8 @@ async def ensure_commitment_dates_available(
         raise PlayerCommitmentConflict(conflicts.values())
 
 
-async def activate_materialized_assignment(
-    db_session: AsyncSession,
-    *,
-    run_row: TournamentDeadlockAssignmentRun,
-    activated_at: datetime,
-    member_count: int,
-) -> int:
-    """Activate the roster just verified under the tournament and user locks."""
-
-    roster = (
+def _assignment_roster(run_row: TournamentDeadlockAssignmentRun) -> Select:
+    return (
         select(
             TournamentTeamMember.user_id,
             TournamentTeam.tournament_id,
@@ -263,23 +255,40 @@ async def activate_materialized_assignment(
             TournamentTeam.tournament_id == run_row.tournament_id,
             TournamentTeam.source_assignment_run_id == run_row.id,
         )
-        .subquery()
     )
+
+
+def _assignment_guard(run_row: TournamentDeadlockAssignmentRun) -> Select:
+    roster = _assignment_roster(run_row).subquery()
+    return (
+        select(
+            func.count(func.distinct(roster.c.user_id)),
+            func.count(PlayerTournamentCommitment.id),
+        )
+        .select_from(roster)
+        .outerjoin(
+            PlayerTournamentCommitment,
+            (PlayerTournamentCommitment.user_id == roster.c.user_id)
+            & PlayerTournamentCommitment.released_at.is_(None)
+            & PlayerTournamentCommitment.commitment_period.overlaps(roster.c.commitment_period),
+        )
+    )
+
+
+async def activate_materialized_assignment(
+    db_session: AsyncSession,
+    *,
+    run_row: TournamentDeadlockAssignmentRun,
+    activated_at: datetime,
+    member_count: int,
+) -> int:
+    """Activate the roster just verified under the tournament and user locks."""
+
     # Keep conflict diagnostics and partial repair on the idempotent path.
     # An ordinary first lock needs neither roster rows nor generated IDs back.
     roster_size, active_count = (
         await db_session.execute(
-            select(
-                func.count(func.distinct(roster.c.user_id)),
-                func.count(PlayerTournamentCommitment.id),
-            )
-            .select_from(roster)
-            .outerjoin(
-                PlayerTournamentCommitment,
-                (PlayerTournamentCommitment.user_id == roster.c.user_id)
-                & PlayerTournamentCommitment.released_at.is_(None)
-                & PlayerTournamentCommitment.commitment_period.overlaps(roster.c.commitment_period),
-            )
+            _assignment_guard(run_row).execution_options(assignment_lock_stage="guard")
         )
     ).one()
     if roster_size != member_count:
@@ -290,6 +299,7 @@ async def activate_materialized_assignment(
         )
         return len(created)
 
+    roster = _assignment_roster(run_row).subquery()
     source = select(
         cast(func.gen_random_uuid(), String(36)),
         roster.c.user_id,
@@ -314,7 +324,9 @@ async def activate_materialized_assignment(
         .returning(PlayerTournamentCommitment.id)
         .cte()
     )
-    count = await db_session.scalar(select(func.count()).select_from(inserted))
+    count = await db_session.scalar(
+        select(func.count()).select_from(inserted).execution_options(assignment_lock_stage="activate")
+    )
     if count != member_count:
         raise TournamentWorkflowError("The materialized roster changed during activation.")
     return count

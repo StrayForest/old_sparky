@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select, update
+from sqlalchemy import bindparam, func, select, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -94,6 +94,30 @@ async def _claim_sparse_participant_slot(
     raise TournamentWorkflowError("Tournament participant capacity is contended; retry.")
 
 
+_FREE_SLOT_ID = (
+    select(TournamentParticipantSlot.id)
+    .where(
+        TournamentParticipantSlot.tournament_id == bindparam("slot_tournament_id"),
+        TournamentParticipantSlot.participant_id.is_(None),
+    )
+    .order_by(TournamentParticipantSlot.slot_number.asc())
+    .with_for_update(skip_locked=True)
+    .limit(1)
+    .scalar_subquery()
+)
+_CLAIM_PARTICIPANT_SLOT = (
+    update(TournamentParticipantSlot)
+    .where(TournamentParticipantSlot.id == _FREE_SLOT_ID)
+    .values(
+        participant_id=bindparam("slot_participant_id"),
+        claimed_at=bindparam("slot_claimed_at"),
+        updated_at=bindparam("slot_updated_at"),
+    )
+    .returning(TournamentParticipantSlot)
+    .execution_options(synchronize_session=False, populate_existing=True)
+)
+
+
 async def claim_participant_slot(
     db_session: AsyncSession,
     *,
@@ -112,27 +136,14 @@ async def claim_participant_slot(
 
     if max_participants is None:
         return None
-    free_slot_id = (
-        select(TournamentParticipantSlot.id)
-        .where(
-            TournamentParticipantSlot.tournament_id == tournament_id,
-            TournamentParticipantSlot.participant_id.is_(None),
-        )
-        .order_by(TournamentParticipantSlot.slot_number.asc())
-        .with_for_update(skip_locked=True)
-        .limit(1)
-        .scalar_subquery()
-    )
     slot = await db_session.scalar(
-        update(TournamentParticipantSlot)
-        .where(TournamentParticipantSlot.id == free_slot_id)
-        .values(
-            participant_id=participant_id,
-            claimed_at=claimed_at,
-            updated_at=claimed_at or datetime.now(UTC),
-        )
-        .returning(TournamentParticipantSlot)
-        .execution_options(synchronize_session=False, populate_existing=True)
+        _CLAIM_PARTICIPANT_SLOT,
+        {
+            "slot_tournament_id": tournament_id,
+            "slot_participant_id": participant_id,
+            "slot_claimed_at": claimed_at,
+            "slot_updated_at": claimed_at or datetime.now(UTC),
+        },
     )
     if slot is None:
         if (

@@ -211,6 +211,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertIn("slot_number ASC LIMIT", sql)
         self.assertIn("FOR UPDATE SKIP LOCKED", sql)
         self.assertIn("RETURNING", sql)
+        with self.subTest("join writes bind only the current participant and slot"):
+            await self._check_participant_statements()
 
         session.execute.return_value = SimpleNamespace(first=lambda: ("match", None))
         match = await tournament_routes.match_and_latest_other_round_or_404(
@@ -221,6 +223,52 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         sql = " ".join(str(query.compile(dialect=postgresql.dialect())).split())
         self.assertIn("round_number DESC LIMIT", sql)
         self.assertNotIn("count(", sql)
+
+    async def _check_participant_statements(self) -> None:
+        session = AsyncMock()
+        previous = None
+        for key in ("first", "second"):
+            user = SimpleNamespace(id=f"user-{key}", tournament_banned_at=None)
+            tournament = SimpleNamespace(id=f"cup-{key}", max_participants=500)
+            participant = SimpleNamespace(id=f"member-{key}")
+            session.scalar.side_effect = [user, participant, object()]
+            with patch.object(tournament_routes, "new_uuid", return_value=participant.id):
+                result = await tournament_routes.create_participant(
+                    session, tournament=tournament, user=user, entry_type="solo", team_name=None,
+                )
+            self.assertIs(result, participant)
+            lock, insert, claim = [call.args for call in session.scalar.await_args_list]
+            self.assertEqual(lock[1], {"participation_user_id": user.id})
+            self.assertIn("FOR UPDATE", str(lock[0].compile(dialect=postgresql.dialect())))
+            self.assertTrue(lock[0].get_execution_options()["populate_existing"])
+            self.assertEqual(insert[1], {
+                "id": participant.id, "tournament_id": tournament.id, "user_id": user.id,
+                "entry_type": "solo", "team_name": None, "status": "registered",
+            })
+            sql = " ".join(str(insert[0].compile(dialect=postgresql.dialect())).split())
+            self.assertIn("ON CONFLICT ON CONSTRAINT uq_tournament_participants_tournament_user DO NOTHING", sql)
+            self.assertEqual(
+                sql.split("RETURNING ")[1].split(", "),
+                list(tournament_routes.TournamentParticipant.__table__.c.keys()),
+            )
+            self.assertEqual(claim[1]["slot_tournament_id"], tournament.id)
+            self.assertEqual(claim[1]["slot_participant_id"], participant.id)
+            self.assertIsNone(claim[1]["slot_claimed_at"])
+            self.assertIsNotNone(claim[1]["slot_updated_at"])
+            current = (lock[0], insert[0], claim[0])
+            if previous is not None:
+                for before, after in zip(previous, current, strict=True):
+                    self.assertIs(before, after)
+            previous = current
+            session.scalar.reset_mock()
+
+        # A conflicting insert returns no row and must never consume a slot.
+        session.scalar.side_effect = [user, None]
+        with self.assertRaisesRegex(tournament_routes.TournamentWorkflowError, "already registered"):
+            await tournament_routes.create_participant(
+                session, tournament=tournament, user=user, entry_type="solo", team_name=None,
+            )
+        self.assertEqual(session.scalar.await_count, 2)
 
     def test_active_participant_workspace_does_not_echo_invite_code(self) -> None:
         active_participant = SimpleNamespace(status="registered")

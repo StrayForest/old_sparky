@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -93,6 +94,73 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         self.assertNotIn("timing_", rendered)
         with self.subTest("mixed tagged and untagged traffic over three intervals"):
             self._assert_timing_blocks()
+        with self.subTest("exclusive intervals, cancellation and nested dependencies"):
+            asyncio.run(self._assert_phase_partition())
+
+    async def _assert_phase_partition(self):
+        now = 100.0
+        session = db.AsyncSession()
+
+        async def observe(receiver, *args, **kwargs):
+            return receiver, args, kwargs
+
+        for method in ("execute", "scalar", "scalars", "get", "refresh", "flush", "commit", "rollback", "close"):
+            with self.subTest(method=method):
+                self.assertEqual(
+                    inspect.signature(getattr(db.AsyncSession, method)),
+                    inspect.signature(getattr(db.SqlAlchemyAsyncSession, method)),
+                )
+                with patch.object(db.SqlAlchemyAsyncSession, method, observe):
+                    self.assertEqual(await getattr(session, method)(1, value=2), (session, (1,), {"value": 2}))
+        await session.close()
+
+        @performance.timed_request_call("orm")
+        async def query():
+            nonlocal now
+            now += 0.001
+            with performance.measure_request_dependency("acquire"):
+                now += 0.002
+                with performance.measure_request_dependency("redis"):
+                    now += 0.003
+            raise asyncio.CancelledError
+
+        @performance.timed_request_call("auth")
+        async def auth():
+            nonlocal now
+            now += 0.003
+            await query()
+
+        with patch.object(performance, "perf_counter", side_effect=AssertionError):
+            with self.assertRaises(asyncio.CancelledError):
+                await auth()
+        with patch.object(performance, "perf_counter", side_effect=lambda: now):
+            token = performance.start_request_metrics("GET", "/test")
+            try:
+                metrics = performance.current_request_metrics()
+                timer = metrics.lifecycle_timing = performance._LifecycleTiming(last_edge=now)
+                now += 0.001
+                with self.assertRaises(asyncio.CancelledError):
+                    await auth()
+                self.assertEqual(timer.active, {})
+                timer.change("commit", 1, now)
+                now += 0.004
+                timer.change("close", 1, now)
+                now += 0.001
+                timer.change("commit", -1, now)
+                now += 0.002
+                values = timer.snapshot(metrics, now)
+                timer.change("close", -1, now + 5)
+                self.assertEqual(values["commit_us"], 5000)
+                self.assertEqual(values["close_us"], 2000)
+                self.assertEqual(values["auth_us"], 3000)
+                self.assertEqual(values["orm_us"], 1000)
+                self.assertAlmostEqual(values["io_union_ms"], 5)
+                self.assertAlmostEqual(
+                    sum(v for k, v in values.items() if k.endswith("_us")) / 1000 + values["io_union_ms"],
+                    values["api_ms"],
+                )
+            finally:
+                performance.reset_request_metrics(token)
 
     def _assert_tournament_profile_markers(self) -> None:
         profile = (
@@ -158,6 +226,8 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         trigger, mixed, both, empty = rows
         self.assertEqual(trigger["timing_api_ms"], "8.000")
         self.assertEqual(trigger["timing_body_ms"], "5.000")
+        self.assertEqual(trigger["timing_send_us"], "2000")
+        self.assertEqual(trigger["timing_post_us"], "3000")
         self.assertNotIn("block_count", trigger)
         self.assertEqual(mixed["qa_phase"], "-")
         self.assertNotIn("timing_api_ms", mixed)
@@ -169,6 +239,7 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         self.assertEqual(mixed["block_io_union_ms"], "6.000")
         self.assertEqual(mixed["block_response_bytes"], "6")
         self.assertEqual(mixed["block_body_count"], "2")
+        self.assertEqual(mixed["block_post_us"], "6000")
         self.assertEqual(both["request_perf_selection"], "trigger_and_interval")
         self.assertEqual(both["request_perf_completion_count"], "32")
         self.assertEqual(both["block_api_ms"], both["timing_api_ms"])
@@ -189,7 +260,7 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
 
         async def exercise():
             nonlocal now
-            context = SimpleNamespace()
+            context = SimpleNamespace(execution_options={"assignment_lock_stage": "guard"})
             error = SimpleNamespace(execution_context=context)
             args = (None, None, "private statement", {"private": 1}, context, False)
             pool = db.RequestTimingPool(creator=lambda: None)
@@ -231,6 +302,7 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
             await client.aclose()
             callbacks["after_cursor_execute"](*args)
             callbacks["handle_error"](error)  # No second span after a completed execute.
+            context.execution_options["assignment_lock_stage"] = "private"
             callbacks["before_cursor_execute"](*args)
             now += 0.001
             callbacks["handle_error"](error)
@@ -239,13 +311,17 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         token = performance.start_request_metrics("POST", "/test")
         try:
             metrics = performance.current_request_metrics()
-            timing = metrics.lifecycle_timing = performance._LifecycleTiming()
+            timing = metrics.lifecycle_timing = performance._LifecycleTiming(lock_sql=[])
             with patch.object(performance, "perf_counter", side_effect=lambda: now):
                 asyncio.run(exercise())
             values = timing.snapshot(metrics, now)
             self.assertEqual(metrics.sql_query_count, 1)
             self.assertAlmostEqual(metrics.sql_time_seconds, 0.006)
             self.assertEqual(values["sql_count"], 2)
+            self.assertEqual(timing.lock_sql, [
+                (performance.LOCK_SQL_STAGES.index("guard"), 6000),
+                (performance.LOCK_SQL_STAGES.index("other"), 1000),
+            ])
             self.assertEqual(values["sql_errors"], 1)
             self.assertAlmostEqual(values["sql_ms"], 7)
             self.assertEqual(values["acquire_count"], 2)
@@ -902,6 +978,10 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
                     timing.acquire.seconds = 1.098
                     timing.redis.seconds = 1.022
                     timing.union_seconds = 4.133
+                    timing.exclusive = dict.fromkeys(
+                        ("middleware", "dispatch", "auth", "orm", "commit", "close", "app", "send", "post"),
+                        0.095,
+                    )
                     middleware._log_if_slow(
                         {"route": SimpleNamespace(path="/{slug}/deadlock/ready-check/vote")},
                         metrics,

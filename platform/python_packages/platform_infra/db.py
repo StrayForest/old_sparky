@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import wraps
 from hashlib import sha256
 import logging
 import math
@@ -13,7 +14,7 @@ from sqlalchemy import MetaData, event, text
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
-    AsyncSession,
+    AsyncSession as SqlAlchemyAsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
@@ -28,9 +29,11 @@ from python_packages.platform_infra.config import (
 )
 from python_packages.platform_infra.performance import (
     install_sqlalchemy_query_metrics,
+    mark_session_entry,
     measure_request_dependency,
     record_ready_vote_checkout,
     record_pool_checkout_wait,
+    timed_request_call,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,6 +92,31 @@ class RequestTimingPool(AsyncAdaptedQueuePool):
     def connect(self) -> PoolProxiedConnection:
         with measure_request_dependency("acquire"):
             return super().connect()
+
+
+def _session_call(phase: str, method: str):
+    # Resolve each implementation at invocation so late-bound SQLAlchemy
+    # instrumentation still observes the actual session and statement.
+    @timed_request_call(phase)
+    @wraps(getattr(SqlAlchemyAsyncSession, method))
+    async def invoke(self, *args, **kwargs):
+        return await getattr(super(AsyncSession, self), method)(*args, **kwargs)
+
+    return invoke
+
+
+class AsyncSession(SqlAlchemyAsyncSession):
+    """Keep the original SQLAlchemy API and time public async boundaries."""
+
+    execute = _session_call("orm", "execute")
+    scalar = _session_call("orm", "scalar")
+    scalars = _session_call("orm", "scalars")
+    get = _session_call("orm", "get")
+    refresh = _session_call("orm", "refresh")
+    flush = _session_call("flush", "flush")
+    commit = _session_call("commit", "commit")
+    rollback = _session_call("rollback", "rollback")
+    close = _session_call("close", "close")
 
 
 _POSTGRES_APPLICATION_NAMES = {
@@ -266,6 +294,7 @@ async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
     checkout so pool exhaustion remains a bounded, observable 503.
     """
 
+    mark_session_entry()
     async with session_factory()() as db_session:
         route = request.scope.get("route")
         route_path = str(getattr(route, "path", "") or "")
@@ -282,6 +311,7 @@ async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
 async def get_lazy_db_session() -> AsyncIterator[AsyncSession]:
     """Yield a session without a connection checkout before it is needed."""
 
+    mark_session_entry()
     async with session_factory()() as db_session:
         yield db_session
 
@@ -322,6 +352,7 @@ async def ready_vote_db_session() -> AsyncGenerator[AsyncSession, None]:
     the detached response is being built or serialized.
     """
 
+    mark_session_entry()
     async with session_factory()() as db_session:
         checkout_started = perf_counter()
         try:

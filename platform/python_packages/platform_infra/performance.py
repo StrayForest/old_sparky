@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
+from functools import wraps
 import logging
 import re
 from time import perf_counter
@@ -60,6 +61,12 @@ AUTH_BOOTSTRAP_PERF_KEYS = (
 _AUTH_BOOTSTRAP_STAGE_NAMES = frozenset(
     key.removesuffix("_ms") for key in AUTH_BOOTSTRAP_PERF_KEYS
 )
+LOCK_SQL_STAGES = (
+    "snapshot", "users", "eligible", "captains", "teams", "members",
+    "guard", "activate", "matches", "run", "other",
+)
+# Fixed precedence also handles concurrent siblings that finish out of order.
+_PHASE_PRIORITY = ("flush", "commit", "rollback", "close", "orm", "auth", "model", "access")
 
 
 @dataclass(slots=True)
@@ -71,6 +78,11 @@ class _DependencyCost:
 
 @dataclass(slots=True)
 class _LifecycleTiming:
+    last_edge: float | None = None
+    phase: str = "middleware"
+    active: dict[str, int] = field(default_factory=dict)
+    exclusive: dict[str, float] = field(default_factory=dict)
+    lock_sql: list[tuple[int, int]] | None = None
     sql: _DependencyCost = field(default_factory=_DependencyCost)
     acquire: _DependencyCost = field(default_factory=_DependencyCost)
     redis: _DependencyCost = field(default_factory=_DependencyCost)
@@ -81,10 +93,31 @@ class _LifecycleTiming:
     union_seconds: float = 0.0
     closed: bool = False
 
+    def advance(self, now: float) -> None:
+        # Charge every interval once. Dependency time belongs only to the
+        # existing union, including across nested and concurrent operations.
+        if not self.open_spans and self.last_edge is not None:
+            owner = self.phase
+            if self.active:
+                for name in _PHASE_PRIORITY:
+                    if self.active.get(name):
+                        owner = name
+                        break
+            self.exclusive[owner] = self.exclusive.get(owner, 0.0) + now - self.last_edge
+        self.last_edge = now
+
+    def change(self, name: str, delta: int, now: float) -> None:
+        if not self.closed:
+            self.advance(now)
+            self.active[name] = self.active.get(name, 0) + delta
+            if not self.active[name]:
+                del self.active[name]
+
     def begin(self, now: float) -> None:
         # Concurrent awaits share the request's ContextVar value. Only the
         # outer edges advance the union, even if spans end out of order.
         if self.open_spans == 0:
+            self.advance(now)
             self.union_started_at = now
         self.open_spans += 1
 
@@ -99,15 +132,18 @@ class _LifecycleTiming:
         self.open_spans -= 1
         if self.open_spans == 0:
             self.union_seconds += now - self.union_started_at
+            self.last_edge = now
 
     def snapshot(self, metrics: RequestPerformanceMetrics, now: float) -> dict[str, int | float]:
         # Detached tasks can retain a copy of the context. Clip outstanding
         # work at request end and keep late completions out of all blocks.
+        self.advance(now)
         self.closed = True
         if self.open_spans:
             self.union_seconds += now - self.union_started_at
         return {
             "api_ms": (now - metrics.started_at) * 1000,
+            **{name + "_us": round(seconds * 1_000_000) for name, seconds in self.exclusive.items()},
             "body_ms": (
                 (self.body_sent_at - metrics.started_at) * 1000
                 if self.body_sent_at is not None else 0.0
@@ -204,6 +240,41 @@ _current_metrics: ContextVar[RequestPerformanceMetrics | None] = ContextVar(
 _instrumented_engine_ids: set[int] = set()
 
 
+def request_timing() -> _LifecycleTiming | None:
+    metrics = _current_metrics.get()
+    timing = metrics.lifecycle_timing if metrics is not None else None
+    return timing if timing is not None and not timing.closed else None
+
+
+def mark_session_entry() -> None:
+    timing = request_timing()
+    if timing is not None and timing.phase == "dispatch":
+        timing.advance(perf_counter())
+        timing.phase = "app"
+
+
+def timed_request_call(name: str):
+    """Decorate async boundaries without reading a clock for untagged calls."""
+    if name not in _PHASE_PRIORITY:
+        raise ValueError("Unknown request phase")
+
+    def decorate(call):
+        @wraps(call)
+        async def measured(*args, **kwargs):
+            timing = request_timing()
+            if timing is None:
+                return await call(*args, **kwargs)
+            timing.change(name, 1, perf_counter())
+            try:
+                return await call(*args, **kwargs)
+            finally:
+                timing.change(name, -1, perf_counter())
+
+        return measured
+
+    return decorate
+
+
 @contextmanager
 def measure_request_dependency(kind: Literal["acquire", "redis", "pipeline"]) -> Iterator[None]:
     metrics = _current_metrics.get()
@@ -275,6 +346,10 @@ def install_sqlalchemy_query_metrics(sync_engine: Any) -> None:
         if metrics.lifecycle_timing is not None:
             timing = metrics.lifecycle_timing
             timing.end(timing.sql, started_at, now, failed)
+            if not timing.closed and timing.lock_sql is not None and len(timing.lock_sql) < 64:
+                stage = context.execution_options.get("assignment_lock_stage")
+                index = LOCK_SQL_STAGES.index(stage if stage in LOCK_SQL_STAGES else "other")
+                timing.lock_sql.append((index, round((now - started_at) * 1_000_000)))
         if failed:
             return
         elapsed = now - started_at
@@ -421,10 +496,17 @@ def record_workspace_stage(name: str, elapsed_seconds: float) -> None:
 @contextmanager
 def measure_workspace_stage(name: str) -> Iterator[None]:
     started_at = perf_counter()
+    timing = request_timing()
+    phase = {"workspace_serialization": "model", "workspace_access": "access"}.get(name)
+    if timing is not None and phase:
+        timing.change(phase, 1, started_at)
     try:
         yield
     finally:
-        record_workspace_stage(name, perf_counter() - started_at)
+        now = perf_counter()
+        if timing is not None and phase:
+            timing.change(phase, -1, now)
+        record_workspace_stage(name, now - started_at)
 
 
 def record_pool_checkout_wait(elapsed_seconds: float) -> None:
@@ -639,6 +721,20 @@ def measure_compute_block() -> Iterator[None]:
             metrics.compute_time_seconds += perf_counter() - started_at
 
 
+class RequestDispatchMiddleware:
+    """Mark the inner edge of admission and CSRF before framework dispatch."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        timing = request_timing()
+        if timing is not None:
+            timing.advance(perf_counter())
+            timing.phase = "dispatch"
+        await self.app(scope, receive, send)
+
+
 class RequestPerformanceMiddleware:
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -724,12 +820,17 @@ class RequestPerformanceMiddleware:
             metrics.diagnostic_request_perf_capture = diagnostic_capture_slot
             metrics.diagnostic_plan_bound = request_perf_plan is not None
             if lifecycle and settings.platform_perf_log_enabled:
-                metrics.lifecycle_timing = _LifecycleTiming()
+                metrics.lifecycle_timing = _LifecycleTiming(last_edge=metrics.started_at)
+                if qa_phase == "assignment_lock" and getattr(settings, "platform_environment", "") == "test":
+                    metrics.lifecycle_timing.lock_sql = []
         status_code = 500
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             nonlocal status_code
             if message["type"] == "http.response.start":
+                if metrics is not None and metrics.lifecycle_timing is not None:
+                    metrics.lifecycle_timing.advance(perf_counter())
+                    metrics.lifecycle_timing.phase = "send"
                 status_code = int(message.get("status") or status_code)
                 if metrics is not None and metrics.redis_read_model_events:
                     headers = list(message.get("headers") or [])
@@ -750,7 +851,10 @@ class RequestPerformanceMiddleware:
                 and message["type"] == "http.response.body"
                 and not message.get("more_body", False)
             ):
-                metrics.lifecycle_timing.body_sent_at = perf_counter()
+                timing = metrics.lifecycle_timing
+                timing.body_sent_at = perf_counter()
+                timing.advance(timing.body_sent_at)
+                timing.phase = "post"
 
         try:
             await self.app(scope, receive, send_wrapper)
@@ -771,6 +875,13 @@ class RequestPerformanceMiddleware:
         suffix = ""
         if metrics.lifecycle_timing is not None:
             values = metrics.lifecycle_timing.snapshot(metrics, now)
+            if metrics.lifecycle_timing.lock_sql is not None:
+                # Disposable test API only. No SQL, values or identifiers.
+                logger.info(
+                    "lock_sql_us count=%d errors=%d calls=%s",
+                    values["sql_count"], values["sql_errors"],
+                    ",".join(f"{stage}:{us}" for stage, us in metrics.lifecycle_timing.lock_sql),
+                )
             self._block_qa_count += 1
             for name, value in values.items():
                 self._block_totals[name] = self._block_totals.get(name, 0) + value

@@ -174,7 +174,7 @@ async def load_ready_profile_snapshot(
     if cache is not None and (tournament_id, round_id) in cache:
         return cache[tournament_id, round_id]
     query = _snapshot_query(tournament_id, TournamentDeadlockReadyRound.profile_snapshot, round_id)
-    snapshot = await db_session.scalar(query)
+    snapshot = await db_session.scalar(query.execution_options(assignment_lock_stage="snapshot"))
     if cache is not None and round_id is not None:
         cache[tournament_id, round_id] = snapshot
     return snapshot

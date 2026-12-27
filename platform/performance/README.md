@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-23
+- Last reviewed: 2026-12-27
 
 [`docs/CURRENT.md`](../docs/CURRENT.md) owns the live production disposition
 and open performance gates. This reference owns profile contracts and detailed
@@ -120,6 +120,14 @@ saturation v1–v3 contracts are retained only under
 [profile registry](../tools/platform_load.py)
 and the reviewed [production workflow choices](../../.github/workflows/platform-production-external-load.yml),
 not from retained report counts.
+
+When synthetic tournaments must stay private, exclude
+`ready-vote-capacity-ramp-v2` and every profile using the same
+[write-burst preparation](../tools/platform_prepare_external_vote_fixture.py).
+The [QA harness](../tools/platform_production_qa.py) creates those tournaments
+with public visibility and opens registration during setup. The separate
+`tournament-lifecycle-10k-v1` fixture creates invite-only tournaments from
+the first request.
 
 For `tournament-lifecycle-10k-v1` follow the [lifecycle safety contract](../docs/performance-external-load-safety.md#tournament-lifecycle-host-contract)
 and [origin traffic procedure](../docs/origin-traffic.md) during an approved
@@ -465,6 +473,39 @@ Historical details: [Read-mix A/B after combined workspace base/access/Ready Che
 ## Rejected conditional workspace auth preflight (2026-09-02)
 
 Historical details: [Rejected conditional workspace auth preflight (2026-09-02)](../docs/archive/performance-checkpoints-2026-08-30-to-2026-09-02.md#rejected-conditional-workspace-auth-preflight-2026-09-02).
+
+## Exclusive API phase timers
+
+Follow the [private timing block procedure](../docs/performance-external-load-safety.md#tournament-lifecycle-timing-blocks)
+for the approved window, population and coverage checks.
+
+For releases with exclusive phase timers, reconcile
+`1000 × (api_ms - io_union_ms)` with the sum of the following integer
+microsecond suffixes. Use the same `timing_` or `block_` prefix on both
+sides. Allow 1 µs per recorded bucket per tagged request plus 1 µs for
+rounding the two millisecond fields. A missing bucket on a verified new row
+means no time was assigned. Older rows without this partition cannot
+establish a breakdown. Keep raw rows private and report aggregate coverage.
+
+| Exclusive suffix | Boundary outside the dependency union |
+| --- | --- |
+| `flush_us`, `commit_us`, `rollback_us`, `close_us` | Explicit async session method calls. Commit includes implicit flush work and close can include transaction rollback and pool return. |
+| `orm_us` | Async session execute, scalar, scalars, get and refresh. Includes compilation, ORM loading and scheduling within these calls. |
+| `auth_us` | Authenticated, optional and Ready Vote session resolution, excluding the session methods above. |
+| `model_us`, `access_us` | Instrumented workspace model construction and access checks. |
+| `middleware_us` | Request timer start through admission and CSRF, before the inner dispatch middleware. |
+| `dispatch_us` | Dispatch through first request, lazy or Ready Vote session entry. Includes routing and earlier dependencies. Without session entry this extends to response start. |
+| `app_us` | Remaining work from session entry to response start. Includes business logic, uninstrumented validation, result consumption, model conversion and JSON encoding. |
+| `send_us`, `post_us` | First response start through final successful ASGI body send, then teardown and background work through app exit. An interrupted send has no post-send boundary. |
+
+Dependency time wins every overlap. The first four table rows then take
+precedence in listed order over each other and the sequential phases.
+Consequently, a session close after send counts in `close_us`. To measure
+all work after send separately use `api_ms - body_ms` only with a complete
+body count. Do not add that difference to the exclusive totals. These
+are wall times including scheduling. Pre-ASGI queueing, CPU, event-loop lag,
+wire transfer, proxy compression and final request logging cannot be
+isolated from them.
 
 ## Tournament lifecycle read models
 

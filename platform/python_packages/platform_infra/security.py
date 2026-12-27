@@ -27,6 +27,7 @@ from python_packages.platform_infra.performance import (
     measure_auth_bootstrap_stage,
     record_ready_vote_span,
     record_workspace_stage,
+    timed_request_call,
 )
 from python_packages.platform_infra.turnstile import (
     normalized_turnstile_mode,
@@ -532,6 +533,7 @@ async def _touch_authenticated_session(
         auth_session.session.last_seen_at = auth_session.now
 
 
+@timed_request_call("auth")
 async def _get_authenticated_session(
     request: Request,
     db_session: AsyncSession = Depends(get_db_session),
@@ -708,6 +710,7 @@ async def get_authenticated_session_for_auth_bootstrap(
     )
 
 
+@timed_request_call("auth")
 async def authenticate_ready_vote(
     request: Request,
     db_session: AsyncSession,
@@ -754,6 +757,7 @@ async def authenticate_ready_vote(
         record_ready_vote_span("ready_vote_auth_ms", time.perf_counter() - started)
 
 
+@timed_request_call("auth")
 async def _resolve_optional_authenticated_session(
     request: Request,
     db_session: AsyncSession,

@@ -4,19 +4,23 @@ import asyncio
 import unittest
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from itertools import permutations
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import String, any_, cast, delete, event, func, select, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.platform_api.app.api.routes.tournaments import (
     build_tournament_bracket_response,
     build_tournament_workspace_detail_bracket_response,
     publish_deadlock_auto_assignment_run,
 )
-from apps.platform_api.app.services import tournament_workflow
+from apps.platform_api.app.services import player_commitments, tournament_workflow
 from apps.platform_api.app.services.player_commitments import activate_materialized_assignment
 from apps.platform_api.app.services.tournament_teams import (
     TournamentTeamMaterializationError,
@@ -48,6 +52,45 @@ from python_packages.platform_infra.models import (
     new_uuid,
 )
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
+
+
+async def compare_assignment_guards(
+    session: AsyncSession, tournament_id: str, *, after_lock: bool, order: int
+) -> dict[str, float]:
+    """Compare read-only guards on one disposable 64-team fixture snapshot."""
+    run = (await session.execute(
+        select(TournamentDeadlockAssignmentRun.id, TournamentDeadlockAssignmentRun.tournament_id)
+        .where(
+            TournamentDeadlockAssignmentRun.tournament_id == tournament_id,
+            TournamentDeadlockAssignmentRun.status == ("locked" if after_lock else "published"),
+        )
+    )).one()
+    roster = player_commitments._assignment_roster(run).cte()
+    users = select(roster.c.user_id)
+    active = select(PlayerTournamentCommitment.user_id).where(
+        PlayerTournamentCommitment.released_at.is_(None),
+        player_commitments.commitment_overlaps(PlayerTournamentCommitment, tournament_id),
+    )
+    size = select(func.count(func.distinct(roster.c.user_id))).scalar_subquery()
+    user_ids = cast(
+        select(func.array_agg(roster.c.user_id)).scalar_subquery(), ARRAY(String(36))
+    )
+    statements = {
+        "outer": player_commitments._assignment_guard(run),
+        "intersect": select(size, users.intersect(active).exists()),
+        "array": select(size, active.where(
+            PlayerTournamentCommitment.user_id == any_(user_ids)
+        ).exists()),
+    }
+    orders = tuple(permutations(statements))
+    timings = {}
+    for arm in orders[order % len(orders)]:
+        started = perf_counter()
+        count, conflict = (await session.execute(statements[arm])).one()
+        timings[arm] = (perf_counter() - started) * 1000
+        if count != 448 or bool(conflict) != after_lock:
+            raise AssertionError("Unexpected disposable roster or commitment state")
+    return timings
 
 
 @asynccontextmanager

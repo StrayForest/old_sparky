@@ -272,7 +272,7 @@ async def _lock_matching_published_teams(
             .where(TournamentTeam.tournament_id == run_row.tournament_id)
             .order_by(TournamentTeam.id.asc())
             .with_for_update()
-            .execution_options(populate_existing=True)
+            .execution_options(populate_existing=True, assignment_lock_stage="teams")
         )
     ).all()
     if len(teams) != len(parsed_teams):
@@ -298,7 +298,7 @@ async def _lock_matching_published_teams(
             .where(TournamentTeamMember.tournament_id == run_row.tournament_id)
             .order_by(TournamentTeamMember.team_id.asc(), TournamentTeamMember.slot_number.asc())
             .with_for_update()
-            .execution_options(populate_existing=True)
+            .execution_options(populate_existing=True, assignment_lock_stage="members")
         )
     ).all()
     if len(members) != sum(len(expected.members) for expected in parsed_teams):

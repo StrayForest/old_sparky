@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-26
+- Last reviewed: 2026-12-27
 
 ## Tournament lifecycle host contract
 
@@ -158,9 +158,8 @@ Otherwise the union includes unfinished spans clipped at exit and the
 individual durations omit those calls. Exclude incomplete observations from
 overlap analysis. Late completions cannot amend a block.
 
-`api_ms - io_union_ms` includes admission, lifecycle work, scheduling,
-commit and rollback outside cursors, unmeasured serialization, HTTP response
-handling and other I/O. It cannot identify CPU time or a single bottleneck.
+Reconcile `api_ms - io_union_ms` with the [exclusive API phase timers](../performance/README.md#exclusive-api-phase-timers).
+This residual includes unmeasured waits and scheduling. It cannot identify CPU time.
 
 ## Runtime deadlines and kill boundary
 

@@ -757,6 +757,8 @@ class ProductionQaContractTests(unittest.TestCase):
 
                 self.assertIn('"--keep-alive", "5"', inspect.getsource(hosted_load.run))
                 asyncio.run(self._check_hosted_http(adapter))
+                asyncio.run(self._check_hosted_steps(adapter))
+                asyncio.run(self._check_hosted_guards(adapter))
 
         for shape, users, teams, matches in (
             (hosted_load.SMOKE, 56, 8, 6), (hosted_load.FULL, 10_000, 1_280, 1_260),
@@ -830,6 +832,155 @@ class ProductionQaContractTests(unittest.TestCase):
             server.begin("mass_join")
             server.drain(BytesIO(row))
             self.assertEqual(server.finish(), "0/0/0/0 | unavailable | unavailable")
+            server.begin("initial_bracket_workspace_read_200")
+            early = row.replace(b"teammate_profile_reads", b"initial_step_10")
+            server.begin_step("initial_step_10")
+            server.drain(BytesIO(early))
+            recovery_start = server.begin_step("initial_step_11")
+            server.drain(BytesIO(early))
+            self.assertIn("unavailable", server.step_sql(recovery_start))
+            server.drain(BytesIO(early.replace(b"step_10", b"step_11").replace(b"10000.25", b"5")))
+            self.assertIn("n=1 p95 5.00/", server.step_sql(recovery_start))
+            self.assertIn("2/2/0/0", server.finish())
+            server.drain(BytesIO(
+                b"INFO platform.performance lock_sql_us count=2 errors=0 calls=6:3521000,10:2000\n"
+                b"INFO platform.performance lock_sql_us count=2 errors=0 calls=private:1,2:2\n"
+                b"INFO platform.performance lock_sql_us count=2 errors=0 calls=1:1\n"
+            ))
+            summary = server.lock_summary(1)
+            self.assertIn("| 1 | guard | 1 | 3521.000", summary)
+            self.assertNotIn("private", summary)
+            self.assertIn("coverage incomplete", server.lock_summary(1))
+
+    async def _check_hosted_steps(self, adapter):
+        self.assertEqual(sum(row[2] for row in hosted_load.BRACKET_STEPS), 10_000)
+        now = 100.0
+        step = hosted_load.BracketStep(10)
+
+        async def sleep(seconds):
+            nonlocal now
+            now += seconds
+            await asyncio.sleep(0)
+
+        async def read(_item):
+            step.attempts += 1
+            await asyncio.sleep(0)
+
+        await step.run(range(10), read, clock=lambda: now, sleep=sleep)
+        self.assertEqual((step.completed, step.attempts), (10, 10))
+        self.assertAlmostEqual(step.launch_rate, 10)
+        self.assertFalse(step.pressure())
+        step.errors = 1
+        self.assertTrue(step.pressure())
+        self.assertIn("10/10/10/0", step.summary("measure", 10))
+
+        async def stall(seconds):
+            await sleep(seconds + 2)
+
+        failed = hosted_load.BracketStep(10)
+        with self.assertRaises(ExceptionGroup):
+            await failed.run(range(10), read, clock=lambda: now, sleep=stall)
+        self.assertEqual(failed.starts, [])
+        self.assertIn("10/0/0/10", failed.summary("measure", 10))
+
+        async def reject(_item):
+            raise RuntimeError("invalid graph")
+
+        rejected = hosted_load.BracketStep(10)
+        with self.assertRaises(ExceptionGroup):
+            await rejected.run([1], reject, clock=lambda: now, sleep=sleep)
+        self.assertEqual(rejected.durations, [])
+        self.assertEqual(len(rejected.partial), 1)
+        self.assertIn("validated-read interval ms unavailable, partial n=1", rejected.summary("measure", 1))
+
+        checked = []
+        released = asyncio.Event()
+
+        async def lock(tournament):
+            if tournament["slug"] == "second":
+                await asyncio.wait_for(released.wait(), timeout=1)
+            return {"payload": {"status": "locked"}}
+
+        async def detail(item, *, expected_team_count):
+            self.assertEqual(expected_team_count, 64)
+            checked.append(item["user"]["id"])
+            released.set()
+            await asyncio.sleep(0)
+
+        locked, covered = await adapter.lifecycle_lock_wave(
+            [{"slug": "first"}, {"slug": "second"}], lock, None, detail,
+            {"first": [{"id": 1}, {"id": 2}], "second": [{"id": 3}, {"id": 4}]},
+        )
+        self.assertEqual(len(locked), 2)
+        self.assertEqual(checked, [2])
+        self.assertEqual(covered, {2})
+
+        launches, markers = [], []
+
+        async def pace(current, batch, read):
+            markers.append(current.marker)
+            launches.extend(batch)
+            current.completed = len(batch)
+            current.attempts = len(batch)
+            current.starts = [i / current.rate for i in range(len(batch))]
+            current.durations = [1] * len(batch)
+            if current.rate == 40:
+                current.errors = 1
+                current.attempts += 1
+
+        with patch.object(hosted_load.BracketStep, "run", pace):
+            await adapter.lifecycle_initial_reads(list(range(10_000)), read, None)
+            with self.assertRaises(RuntimeError):
+                await adapter.lifecycle_initial_reads([1], read, None)
+        self.assertEqual(sorted(launches), list(range(10_000)))
+        self.assertEqual(launches[:3], [0, 500, 1000])
+        self.assertEqual(markers, [f"initial_step_{i}" for i in range(12)])
+        self.assertIn("backoff target 5/s", " ".join(adapter.diagnostics))
+        self.assertNotIn("target 60/s", " ".join(adapter.diagnostics))
+
+    async def _check_hosted_guards(self, adapter):
+        from python_packages.platform_infra import db
+        from tests import test_platform_tournament_teams as teams
+
+        queries = []
+
+        async def execute(statement):
+            queries.append(str(statement))
+
+        def session():
+            return nullcontext(SimpleNamespace(
+                connection=AsyncMock(), begin=nullcontext, execute=execute,
+            ))
+
+        comparisons = AsyncMock(return_value={"outer": 9.0, "intersect": 3.0, "array": 1.0})
+        identifiers = [f"private-{i}" for i in range(20)]
+        diagnostics = []
+        with (
+            patch.object(db, "session_factory", return_value=session),
+            patch.object(teams, "compare_assignment_guards", comparisons),
+        ):
+            await hosted_load.compare_guards(identifiers, diagnostics, after_lock=False)
+            self.assertEqual([call.kwargs["order"] for call in comparisons.await_args_list], list(range(46)))
+            self.assertEqual(queries, [
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                "SET LOCAL statement_timeout = '15s'",
+            ] * 46)
+            self.assertNotIn("private-", " ".join(diagnostics))
+            comparisons.return_value = {"outer": float("nan"), "intersect": 3.0, "array": 1.0}
+            with self.assertRaises(ExceptionGroup):
+                await hosted_load.compare_guards(identifiers, diagnostics, after_lock=True)
+            self.assertTrue(comparisons.await_args.kwargs["after_lock"])
+        smoke = hosted_load.build_qa(hosted_load.SMOKE, Path(tempfile.gettempdir()), hosted_load.ServerSamples())
+        with (
+            patch.object(hosted_load, "compare_guards", new_callable=AsyncMock) as compare,
+            patch.object(hosted_load, "emit"),
+        ):
+            adapter.tournament_ids = identifiers
+            for qa in (smoke, adapter):
+                with patch.object(qa.system_sampler, "sample", new=AsyncMock()):
+                    for phase in ("assignment_publish", "assignment_lock", "post_assignment_detail_read"):
+                        await qa.run_lifecycle_phase(phase, AsyncMock())
+            self.assertEqual([call.kwargs["after_lock"] for call in compare.await_args_list], [False, True])
 
     async def _check_hosted_http(self, adapter):
         import httpx

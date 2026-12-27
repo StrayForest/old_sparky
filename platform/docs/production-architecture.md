@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-26
+- Last reviewed: 2026-12-27
 
 ## Invariants
 
@@ -18,7 +18,10 @@
   use-count or membership write. Inactive restoration retains the same
   lifecycle lock before reactivation. Registration uses
   `INSERT ... ON CONFLICT DO NOTHING RETURNING` to load the new participant
-  and its timestamps in one statement. A conflict returns no row. Only a
+  and its timestamps in one statement. The user lock, insert and slot claim
+  reuse statement shapes with per-call bindings. A typed SQL insert maps
+  the returned columns to the ORM participant and lets PostgreSQL set the
+  timestamps. A conflict returns no row. Only a
   successful insert proceeds to the slot claim in the same transaction.
   A self-join reads existing membership and capacity once under the
   tournament lock, locks and checks the user, and reads rank only for
@@ -67,12 +70,14 @@
   deletion. Retaining an inactive participant preserves the snapshot.
 - First lock takes the tournament, assignment run and matching finalized
   captain round in order. A single PostgreSQL array parameter selects the
-  snapshot users who remain active and unbanned. PostgreSQL locks their
+  snapshot users whose tournament participation remains active. PostgreSQL locks their
   rows with `FOR UPDATE OF` on the user table in ascending ID order.
   Legacy rounds lock eligible yes voters.
-  Manual fixtures lock active unbanned registrants, including later additions,
+  Manual fixtures lock active registrants, including later additions,
   and keep their chosen team count. After any wait a fresh query rechecks
-  votes, participation, bans and overlapping commitments for regular rounds.
+  votes, participation, account status, bans and overlapping commitments for
+  regular rounds. Filtering accounts before the wait could miss a change to
+  eligibility while a vote is committing.
   This selection and the frozen gameplay feed both captain ranking and
   assignment. Display names and team names do not affect a frozen
   fingerprint. The service then locks captain entries, teams and slots.
@@ -325,6 +330,14 @@ route may release the SQLAlchemy session immediately after materializing its
 response model, before Redis, ETag and response serialization work; dependency
 teardown remains idempotent. These are runtime changes under review, not a
 claim that the retained production baseline has already changed.
+
+For [isolated tournament load](isolated-tournament-load.md), the first
+roster lock labels selected SQL statements with fixed execution options.
+These identify the assignment run, frozen snapshot, user locks, eligibility,
+captain entries, teams, members, date guard, commitment insertion and match
+locks. A label covers the timed statement only. Unlabelled work, including
+automatic ORM flushes, stays separate. The labels carry no SQL text,
+parameters or identifiers.
 
 The bounded authenticated-read admission controller is process-local and
 disabled in the baseline. When explicitly enabled for an A/B, it admits only

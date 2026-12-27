@@ -14,7 +14,10 @@ from python_packages.platform_infra.csrf import CsrfProtectionMiddleware
 from python_packages.platform_infra.authenticated_read_admission import (
     AuthenticatedReadAdmissionMiddleware,
 )
-from python_packages.platform_infra.performance import RequestPerformanceMiddleware
+from python_packages.platform_infra.performance import (
+    RequestDispatchMiddleware,
+    RequestPerformanceMiddleware,
+)
 from python_packages.platform_infra.security import validate_auth_security_settings
 
 
@@ -55,6 +58,7 @@ def create_app() -> FastAPI:
         openapi_url=None if is_production else "/openapi.json",
     )
     app.add_exception_handler(SQLAlchemyTimeoutError, handle_database_pool_timeout)
+    app.add_middleware(RequestDispatchMiddleware)
     app.add_middleware(CsrfProtectionMiddleware, settings_factory=get_settings)
     app.add_middleware(
         AuthenticatedReadAdmissionMiddleware,

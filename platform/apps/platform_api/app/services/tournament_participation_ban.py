@@ -5,7 +5,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import exists, select
+from sqlalchemy import bindparam, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.platform_api.app.services.player_commitments import release_active_commitments
@@ -117,16 +117,21 @@ def ensure_user_can_participate(user: User) -> None:
         )
 
 
+_LOCK_PARTICIPATION_USER = (
+    select(User)
+    .where(User.id == bindparam("participation_user_id"))
+    .with_for_update()
+    .execution_options(populate_existing=True)
+)
+
+
 async def lock_user_for_participation(
     db_session: AsyncSession,
     *,
     user_id: str,
 ) -> User:
     user = await db_session.scalar(
-        select(User)
-        .where(User.id == user_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+        _LOCK_PARTICIPATION_USER, {"participation_user_id": user_id}
     )
     if user is None:
         raise TournamentParticipationBanned(

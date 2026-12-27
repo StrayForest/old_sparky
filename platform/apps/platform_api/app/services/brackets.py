@@ -160,6 +160,7 @@ async def create_full_bracket_graph(
                     TournamentMatch.id.asc(),
                 )
                 .with_for_update()
+                .execution_options(assignment_lock_stage="matches")
             )
         ).all()
     )

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager, ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import subprocess
@@ -215,6 +217,7 @@ class ServerSamples:
 
         self.parse = parse_request_perf_line
         self.lock = threading.Lock()
+        self.lock_queries = []
         self.begin(None)
 
     def begin(self, name: str | None) -> None:
@@ -223,6 +226,12 @@ class ServerSamples:
             self.rows = []
             self.dropped = 0
 
+    def begin_step(self, marker: str) -> int:
+        # Retain the whole phase sample but exclude late rows from prior steps.
+        with self.lock:
+            self.name = marker
+            return len(self.rows)
+
     def drain(self, stream) -> None:
         while raw := stream.readline(self.MAX_LINE):
             if not raw.endswith(b"\n"):
@@ -230,6 +239,19 @@ class ServerSamples:
                     raw = stream.readline(self.MAX_LINE)
                 with self.lock:
                     self.dropped += 1
+                continue
+            if b" platform.performance lock_sql_us " in raw:
+                match = re.search(
+                    rb" lock_sql_us count=([0-9]{1,2}) errors=0 calls=([0-9:,]{1,1024})\n$", raw,
+                )
+                if match:
+                    calls = match[2].split(b",")
+                    if len(calls) == int(match[1]) <= 64 and all(
+                        re.fullmatch(rb"[0-9]{1,2}:[0-9]{1,9}", call) for call in calls
+                    ):
+                        with self.lock:
+                            if len(self.lock_queries) < FULL.tournaments + 1:
+                                self.lock_queries.append([tuple(map(int, call.split(b":"))) for call in calls])
                 continue
             if b" platform.performance request_perf " not in raw:
                 continue
@@ -248,6 +270,44 @@ class ServerSamples:
                     self.dropped += 1
                     continue
                 self.rows.append((status, *values))
+
+    def lock_summary(self, expected: int) -> str:
+        from python_packages.platform_infra.performance import LOCK_SQL_STAGES
+        from tools.platform_production_qa import percentile
+
+        with self.lock:
+            queries, self.lock_queries = self.lock_queries, []
+        if len(queries) != expected or any(
+            stage >= len(LOCK_SQL_STAGES) for row in queries for stage, _ in row
+        ):
+            return f"Lock SQL coverage incomplete ({len(queries)}/{expected})."
+        groups = {}
+        for row in queries:
+            for ordinal, (stage, us) in enumerate(row, 1):
+                groups.setdefault((ordinal, stage), []).append(us / 1000)
+        lines = [
+            f"Lock SQL across {expected} responses. Ordinals are per request in completion order.",
+            "", "| Ordinal | Label | Count | Sum ms | Mean ms | p95 ms | Max ms |",
+            "|---:|---|---:|---:|---:|---:|---:|",
+        ]
+        for (ordinal, stage), values in sorted(groups.items()):
+            lines.append(
+                f"| {ordinal} | {LOCK_SQL_STAGES[stage]} | {len(values)} | {sum(values):.3f} | "
+                f"{sum(values)/len(values):.3f} | {percentile(values, 95):.3f} | {max(values):.3f} |"
+            )
+        return "\n".join(lines)
+
+    def step_sql(self, start: int) -> str:
+        from tools.platform_production_qa import percentile
+
+        with self.lock:
+            sample = self.rows[start:]
+        if not sample:
+            return "API p95 unavailable."
+        values = "/".join(
+            f"{percentile([row[i] for row in sample], 95):.2f}" for i in range(1, len(self.METRICS) + 1)
+        )
+        return f"API sample n={len(sample)} p95 {values}."
 
     def finish(self) -> str:
         from tools.platform_production_qa import percentile
@@ -340,25 +400,242 @@ def resource_summary(samples: list[dict]) -> str:
     )
 
 
+BRACKET_STEPS = (
+    ("warmup", 10, 100),
+    *(("measure", rate, 14 * rate) for rate in (5, 10, 20, 30, 40, 60, 80, 100, 150, 200)),
+    ("recovery", 10, 170),
+)
+
+
+def latency_summary(samples: list[float]) -> str:
+    from tools.platform_production_qa import percentile
+
+    if not samples:
+        return "unavailable"
+    values = (sum(samples) / len(samples), *(percentile(samples, p) for p in (50, 90, 95, 99)), max(samples))
+    return "/".join(f"{value:.2f}" for value in values)
+
+
+async def compare_guards(tournament_ids, diagnostics, *, after_lock):
+    """Run only against the isolated full fixture, outside the HTTP windows."""
+    from sqlalchemy import text
+    from python_packages.platform_infra.db import session_factory
+    from tests.test_platform_tournament_teams import compare_assignment_guards
+
+    labels = ("outer", "intersect", "array")
+    offset = 0
+    async with asyncio.timeout(240):
+        for width, repeats in ((1, 6), (5, 2), (10, 1), (20, 1)):
+            active = peak = 0
+            checkout, samples = [], {key: [] for key in labels}
+
+            async def compare(order, tournament_id):
+                nonlocal active, peak
+                async with session_factory()() as db, db.begin():
+                    start = time.monotonic()
+                    await db.connection()
+                    checkout.append((time.monotonic() - start) * 1000)
+                    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+                    await db.execute(text("SET LOCAL statement_timeout = '15s'"))
+                    active += 1
+                    peak = max(peak, active)
+                    try:
+                        costs = await compare_assignment_guards(
+                            db, tournament_id, after_lock=after_lock, order=order,
+                        )
+                    finally:
+                        active -= 1
+                    if set(costs) != set(labels) or not all(
+                        type(ms) in (float, int) and math.isfinite(ms) and 0 <= ms < 240_000
+                        for ms in costs.values()
+                    ):
+                        raise RuntimeError("Invalid guard measurement")
+                    for label in labels:
+                        samples[label].append(costs[label])
+
+            start = time.monotonic()
+            for _ in range(repeats):
+                async with asyncio.TaskGroup() as group:
+                    for index in range(width):
+                        group.create_task(compare(offset + index, tournament_ids[index]))
+                offset += width
+            diagnostics.append(
+                f"Guard {'locked' if after_lock else 'published'} width {width}, peak comparisons {peak}, "
+                f"triples {len(checkout)}, elapsed {time.monotonic() - start:.2f}s. "
+                f"Checkout ms {latency_summary(checkout)}. "
+                + " ".join(f"{key} ms {latency_summary(samples[key])}." for key in labels)
+            )
+
+
+@dataclass
+class BracketStep:
+    rate: int
+    marker: str = ""
+    starts: list[float] = field(default_factory=list)
+    delays: list[float] = field(default_factory=list)
+    durations: list[float] = field(default_factory=list)
+    partial: list[float] = field(default_factory=list)
+    peak: int = 0
+    attempts: int = 0
+    errors: int = 0
+    completed: int = 0
+    elapsed: float = 0
+
+    async def run(self, items, read, *, clock=time.monotonic, sleep=asyncio.sleep):
+        started = clock()
+
+        async def launch(item, due):
+            now = clock()
+            self.starts.append(now)
+            self.delays.append(1000 * (now - due))
+            self.peak = max(self.peak, len(self.starts) - len(self.durations))
+            try:
+                await read(item)
+            except BaseException:
+                self.partial.append(1000 * (clock() - now))
+                raise
+            self.completed += 1
+            self.durations.append(1000 * (clock() - now))
+
+        try:
+            async with asyncio.timeout(len(items) / self.rate + 15), asyncio.TaskGroup() as group:
+                for index, item in enumerate(items):
+                    due = started + index / self.rate
+                    # Preserve the arrival clock even if a prior read is slow.
+                    # Allow small timer jitter, never replay a delayed burst.
+                    earliest = max(due, self.starts[-1] + 0.75 / self.rate) if self.starts else due
+                    await sleep(max(0, earliest - clock()))
+                    if clock() - due > 1 or index - len(self.durations) >= FULL.concurrency:
+                        raise RuntimeError("Bracket arrival schedule stalled")
+                    group.create_task(launch(item, due))
+                    await sleep(0)
+        finally:
+            self.elapsed = clock() - started
+
+    @property
+    def launch_rate(self):
+        span = self.starts[-1] - self.starts[0] if self.starts else 0
+        return (len(self.starts) - 1) / span if span > 0 else 0
+
+    def pressure(self):
+        from tools.platform_production_qa import percentile
+
+        return (
+            self.errors or self.launch_rate < 0.95 * self.rate
+            or not self.durations or percentile(self.durations, 95) > 1000
+            or max(self.delays, default=0) > 100
+        )
+
+    def summary(self, name, planned):
+        goodput = self.completed / self.elapsed if self.elapsed else 0
+        retries = self.attempts - len(self.starts) if self.completed == planned else "unknown"
+        return (
+            f"{name} target {self.rate}/s, actual {self.launch_rate:.2f}/s, validated {goodput:.2f}/s, "
+            f"planned/started/validated/unconfirmed {planned}/{len(self.starts)}/{self.completed}/"
+            f"{planned - self.completed}, attempts/errors/retries {self.attempts}/{self.errors}/{retries}, "
+            f"peak {self.peak}, elapsed {self.elapsed:.2f}s, "
+            f"launch lag ms {latency_summary(self.delays)}, validated-read interval ms "
+            f"{latency_summary(self.durations)}, partial n={len(self.partial)} ms {latency_summary(self.partial)}."
+        )
+
+
 def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     import httpx
     from tools.platform_production_qa import ProductionQa
 
     failures = TransportFailures()
     pending_scores = set()
+    step = None
 
     class HostedClient(httpx.AsyncClient):
         async def request(self, *args, **kwargs):
             phase_failures = failures
             started = time.monotonic()
+            if step is not None:
+                step.attempts += 1
             try:
-                return await super().request(*args, **kwargs)
+                response = await super().request(*args, **kwargs)
+                if step is not None and response.status_code != 200:
+                    step.errors += 1
+                return response
             except httpx.TransportError as exc:
+                if step is not None:
+                    step.errors += 1
                 phase_failures.record(exc, started)
                 raise
 
     class HostedQa(ProductionQa):
         score_client = None
+        diagnostics = []
+
+        async def lifecycle_lock_wave(self, tournaments, lock, bounded_map, read_detail, tournament_users):
+            if shape != FULL:
+                return await super().lifecycle_lock_wave(tournaments, lock, bounded_map, read_detail, tournament_users)
+            remaining = len(tournaments)
+            durations, checked = [], set()
+
+            async def lock_then_read(tournament):
+                nonlocal remaining
+                result = await lock(tournament)
+                remaining -= 1
+                if result["payload"].get("status") == "locked":
+                    # Leave the first user for the authoritative roster check.
+                    for user in tournament_users[tournament["slug"]][1:5]:
+                        if not remaining:
+                            break
+                        begin = time.monotonic()
+                        await read_detail(
+                            {"tournament": tournament, "user": user}, expected_team_count=shape.teams,
+                        )
+                        durations.append((time.monotonic() - begin) * 1000)
+                        checked.add(user["id"])
+                return result
+
+            tasks = [asyncio.create_task(lock_then_read(tournament)) for tournament in tournaments]
+            # A failed lock must not cancel peer mutations before cleanup.
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            self.diagnostics.append(
+                f"Detail reads started while other lock responses were outstanding: {len(checked)}. "
+                f"Validated-read interval ms {latency_summary(durations)}."
+            )
+            return results, checked
+
+        async def lifecycle_initial_reads(self, items, read, bounded_map):
+            nonlocal step
+            if shape != FULL:
+                return await super().lifecycle_initial_reads(items, read, bounded_map)
+            if len(items) != sum(count for _, _, count in BRACKET_STEPS):
+                raise RuntimeError("Unexpected bracket population")
+            # Interleave tournaments so a single hot cohort cannot fill a step.
+            cohorts = [items[i:i + shape.players] for i in range(0, len(items), shape.players)]
+            items = [item for row in zip(*cohorts, strict=True) for item in row]
+            offset = 0
+            backing_off = False
+            for index, (name, rate, count) in enumerate(BRACKET_STEPS):
+                if backing_off:
+                    name, rate = ("backoff" if name == "measure" else "recovery"), 5
+                step = BracketStep(rate, marker=f"initial_step_{index}")
+                start = len(self.system_sampler.samples)
+                server_start = server.begin_step(step.marker)
+                try:
+                    await step.run(items[offset:offset + count], read)
+                    if step.completed != count or step.attempts != count + step.errors:
+                        raise RuntimeError("Incomplete bracket step")
+                    if step.pressure():
+                        if backing_off or rate <= 5 or name == "recovery":
+                            raise RuntimeError("Persistent pressure during bracket reads")
+                        backing_off = True
+                        self.diagnostics.append(f"Pressure at {rate}/s. Stopping escalation and reducing to 5/s.")
+                    offset += count
+                finally:
+                    self.diagnostics.append(
+                        step.summary(name, count) + " " + resource_summary(self.system_sampler.samples[start:])
+                        + " " + server.step_sql(server_start)
+                    )
+                    step = None
 
         def _client(self, *, reuse: bool):
             client = HostedClient(
@@ -379,6 +656,10 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             return self._client(reuse=True)
 
         async def request_as(self, client, user, method, path, **kwargs):
+            if step is not None:
+                kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "X-Platform-QA-Phase": step.marker}
+            if method == "GET" and self.current_phase == "assignment_lock":
+                kwargs["extra_headers"] = {"X-Platform-QA-Phase": "mixed_lock_detail"}
             if method != "POST" or not self.current_phase.startswith("match_report_round_"):
                 return await super().request_as(client, user, method, path, **kwargs)
             if self.score_client is None:
@@ -400,6 +681,13 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
 
         async def run_lifecycle_phase(self, name, operation):
             nonlocal failures
+            if shape == FULL and name in {"assignment_lock", "post_assignment_detail_read"}:
+                if len(self.tournament_ids) != shape.tournaments:
+                    raise RuntimeError("Unexpected comparison population")
+                await compare_guards(
+                    self.tournament_ids, self.diagnostics,
+                    after_lock=name == "post_assignment_detail_read",
+                )
             failures = TransportFailures()
             server.begin(name)
             started = time.monotonic()
@@ -460,6 +748,9 @@ async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
         report = await qa.run_tournament_lifecycle()
         require_complete(shape, qa.observed, report)
     finally:
+        emit("\n" + server.lock_summary(shape.tournaments))
+        if qa.diagnostics:
+            emit("\nIntervals in ms show mean/p50/p90/p95/p99/max.\n\n" + "\n\n".join(qa.diagnostics))
         emit(f"\nElapsed {time.monotonic() - started:.2f}s through cleanup attempt. "
              + resource_summary(qa.system_sampler.samples))
         residuals = await counts()
