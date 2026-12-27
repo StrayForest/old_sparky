@@ -2,7 +2,7 @@
 
 - Status: Active operator how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-27
 
 Follow the [external load procedure](operations-runbook.md#live-production-external-load)
 and [evidence safeguards](performance-external-load-safety.md) for source
@@ -41,6 +41,15 @@ tool="$(readlink -f /opt/oldsparky/platform/current/tools/platform_origin_traffi
 test -f "$tool"
 /usr/bin/python3.12 -I -B "$tool" sample --seconds 7200 > "$traffic_dir/interface.json"
 ```
+
+For live alerts only, start at the current end of the Nginx log and count
+only complete new records. Bound bytes, records and elapsed time per poll.
+Never rescan a growing log during the workload. Stop the alert monitor
+and mark coverage unknown on rotation, truncation, denied access, invalid
+input, uncertain coverage, timer drift or an exceeded bound. Keep only
+numeric counts, polling cadence and monitor cost (bytes read, CPU time
+and elapsed time). Never print or export raw records. These alerts cannot
+replace the required observer or the comparison in step 5.
 
 3. In a separate interactive operator terminal dispatch exactly one approved
    profile from the table below. Supply the control account
@@ -111,8 +120,9 @@ Run the comparison once per selected wave using the same setup and
 cleanup bounds. Do not combine the waves into one interval. The transport
 pair and lifecycle are on-demand diagnostics with no matrix or SLO credit.
 
-5. On the VPS wait at least six seconds beyond the final window for the
-   Nginx flush. Use UTC values ending in `Z` or `+00:00`. Without a sampler,
+5. On the VPS run `compare` only after both background margins are complete.
+   Wait at least six seconds beyond the final window for the Nginx flush.
+   Use UTC values ending in `Z` or `+00:00`. Without a sampler,
    set `tool` as above and omit `--network` and its input redirection.
 
 ```bash
