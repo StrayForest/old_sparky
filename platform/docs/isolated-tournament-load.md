@@ -173,11 +173,13 @@ steps and recovery at 5/s, retaining the skipped target in the summary.
 Never credit a partial, pressured or skipped rate. Require exactly 10,000
 validated logical reads and zero unconfirmed across the whole phase.
 
-Pressure at 5/s, during recovery or backoff, launch lag above one second,
-128 outstanding calls at the next arrival, an unhandled read error or any
-step exceeding its schedule by 15 seconds fails the wave. A backoff step
-has the same guards. For example, 2,800 reads at 5/s have a 575-second
-deadline. The 165-minute runner deadline still bounds both waves and cleanup.
+Launch lag above one second fails the wave. The scheduler checks before
+creating each task, and the task checks again before recording a start or
+sending the GET. Pressure at 5/s, during recovery or backoff, 128 outstanding
+calls at the next arrival, an unhandled read error or any step exceeding its
+schedule by 15 seconds also fails the wave. A backoff step has the same guards.
+For example, 2,800 reads at 5/s have a 575-second deadline. The 165-minute runner
+deadline still bounds both waves and cleanup.
 
 To abort, run `gh run cancel "$run_id" --repo "$repo"`. On failure, inspect
 the last phase, HTTP status counts and reported adapter or QA source lines at

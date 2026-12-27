@@ -512,6 +512,8 @@ class BracketStep:
 
         async def launch(item, due):
             now = clock()
+            if now - due > 1:
+                raise RuntimeError("Bracket arrival schedule stalled")
             self.starts.append(now)
             self.delays.append(1000 * (now - due))
             self.peak = max(self.peak, len(self.starts) - len(self.durations))

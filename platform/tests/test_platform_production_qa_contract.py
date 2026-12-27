@@ -888,6 +888,26 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(failed.starts, [])
         self.assertIn("10/0/0/10", failed.summary("measure", 10))
 
+        now = 100.0
+        scheduler = asyncio.current_task()
+        final_due = now + 0.1
+
+        def late_final_dispatch_clock():
+            if now >= final_due and asyncio.current_task() is not scheduler:
+                return now + 1.01
+            return now
+
+        dispatch = hosted_load.BracketStep(10)
+        dispatch_read = AsyncMock()
+        with self.assertRaises(ExceptionGroup) as failure:
+            await dispatch.run(range(2), dispatch_read, clock=late_final_dispatch_clock, sleep=sleep)
+        self.assertEqual(len(failure.exception.exceptions), 1)
+        error = failure.exception.exceptions[0]
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(str(error), "Bracket arrival schedule stalled")
+        dispatch_read.assert_awaited_once_with(0)
+        self.assertEqual((dispatch.starts, dispatch.delays, dispatch.partial), ([100.0], [0.0], []))
+
         async def late(seconds):
             await sleep(seconds + (0.12 if not delayed.starts else 0))
 
