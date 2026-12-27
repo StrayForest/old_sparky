@@ -5,13 +5,15 @@ import secrets
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 import hmac
 from hashlib import sha256
 from hmac import compare_digest
+from typing import Literal
 
 from fastapi import Depends, HTTPException, Request, Response, status
 from pwdlib import PasswordHash
-from sqlalchemy import or_, select, update
+from sqlalchemy import Select, bindparam, or_, select, update
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -533,6 +535,40 @@ async def _touch_authenticated_session(
         auth_session.session.last_seen_at = auth_session.now
 
 
+@lru_cache(maxsize=8)
+def _session_lookup(
+    projection: Literal["with_roles", "without_roles", "current_session", "ready_vote"],
+    verification_required: bool,
+) -> Select:
+    """Build each query lazily. Only its shape is shared across requests."""
+    statement: Select
+    if projection == "with_roles":
+        statement = select(UserSession, User, Role.slug)
+    elif projection == "without_roles":
+        statement = select(UserSession, User)
+    elif projection == "current_session":
+        statement = select(UserSession.id)
+    elif projection == "ready_vote":
+        statement = select(UserSession.user_id)
+    else:
+        raise ValueError("Invalid session projection.")
+
+    statement = statement.join(User, User.id == UserSession.user_id)
+    if projection == "with_roles":
+        statement = statement.outerjoin(UserRole, UserRole.user_id == User.id).outerjoin(
+            Role, Role.id == UserRole.role_id
+        )
+    statement = statement.where(
+        UserSession.token_digest == bindparam("auth_token_digest", type_=UserSession.token_digest.type),
+        UserSession.invalidated_at.is_(None),
+        UserSession.expires_at > bindparam("auth_now", type_=UserSession.expires_at.type),
+        User.status == "active",
+    )
+    if verification_required:
+        statement = statement.where(User.email.is_(None) | User.email_verified_at.is_not(None))
+    return statement.limit(1) if projection == "ready_vote" else statement
+
+
 @timed_request_call("auth")
 async def _get_authenticated_session(
     request: Request,
@@ -549,39 +585,15 @@ async def _get_authenticated_session(
 
     now = datetime.now(UTC)
     token_digest = session_token_digest(token)
-    user_predicates = [User.status == "active"]
-    if email_verification_required(settings):
-        user_predicates.append(
-            (User.email.is_(None)) | (User.email_verified_at.is_not(None))
+    rows = (
+        await db_session.execute(
+            _session_lookup(
+                "with_roles" if load_roles else "without_roles",
+                email_verification_required(settings),
+            ),
+            {"auth_token_digest": token_digest, "auth_now": now},
         )
-    if load_roles:
-        rows = (
-            await db_session.execute(
-                select(UserSession, User, Role.slug)
-                .join(User, User.id == UserSession.user_id)
-                .outerjoin(UserRole, UserRole.user_id == User.id)
-                .outerjoin(Role, Role.id == UserRole.role_id)
-                .where(
-                    UserSession.token_digest == token_digest,
-                    UserSession.invalidated_at.is_(None),
-                    UserSession.expires_at > now,
-                    *user_predicates,
-                )
-            )
-        ).all()
-    else:
-        rows = (
-            await db_session.execute(
-                select(UserSession, User)
-                .join(User, User.id == UserSession.user_id)
-                .where(
-                    UserSession.token_digest == token_digest,
-                    UserSession.invalidated_at.is_(None),
-                    UserSession.expires_at > now,
-                    *user_predicates,
-                )
-            )
-        ).all()
+    ).all()
     if not rows:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session is invalid.")
 
@@ -733,22 +745,12 @@ async def authenticate_ready_vote(
 
         now = datetime.now(UTC)
         token_digest = session_token_digest(token)
-        user_predicates = [User.status == "active"]
-        if email_verification_required(settings):
-            user_predicates.append((User.email.is_(None)) | (User.email_verified_at.is_not(None)))
 
         # Select only the primitive actor id. The route's dedicated session
         # already owns the checkout and transaction boundary.
         user_id = await db_session.scalar(
-            select(UserSession.user_id)
-            .join(User, User.id == UserSession.user_id)
-            .where(
-                UserSession.token_digest == token_digest,
-                UserSession.invalidated_at.is_(None),
-                UserSession.expires_at > now,
-                *user_predicates,
-            )
-            .limit(1)
+            _session_lookup("ready_vote", email_verification_required(settings)),
+            {"auth_token_digest": token_digest, "auth_now": now},
         )
         if user_id is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session is invalid.")
@@ -796,22 +798,12 @@ async def _resolve_optional_authenticated_session_impl(
         now=now,
         settings=settings,
     )
-    user_predicates = [User.status == "active"]
-    if email_verification_required(settings):
-        user_predicates.append(
-            (User.email.is_(None)) | (User.email_verified_at.is_not(None))
-        )
+    verification_required = email_verification_required(settings)
     if cached_session is not None:
         try:
             cached_session_is_current = await db_session.scalar(
-                select(UserSession.id)
-                .join(User, User.id == UserSession.user_id)
-                .where(
-                    UserSession.token_digest == token_digest,
-                    UserSession.invalidated_at.is_(None),
-                    UserSession.expires_at > now,
-                    *user_predicates,
-                )
+                _session_lookup("current_session", verification_required),
+                {"auth_token_digest": token_digest, "auth_now": now},
             )
         except SQLAlchemyTimeoutError:
             return None
@@ -822,16 +814,8 @@ async def _resolve_optional_authenticated_session_impl(
     try:
         rows = (
             await db_session.execute(
-                select(UserSession, User, Role.slug)
-                .join(User, User.id == UserSession.user_id)
-                .outerjoin(UserRole, UserRole.user_id == User.id)
-                .outerjoin(Role, Role.id == UserRole.role_id)
-                .where(
-                    UserSession.token_digest == token_digest,
-                    UserSession.invalidated_at.is_(None),
-                    UserSession.expires_at > now,
-                    *user_predicates,
-                )
+                _session_lookup("with_roles", verification_required),
+                {"auth_token_digest": token_digest, "auth_now": now},
             )
         ).all()
     except SQLAlchemyTimeoutError:

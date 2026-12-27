@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import unittest
 from dataclasses import FrozenInstanceError, is_dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import make_transient_to_detached
 
@@ -57,6 +58,27 @@ class _AsyncContext:
 
 
 class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
+    def _check_auth_query(self, call, token: str, now: datetime, verify: bool) -> str:
+        statement, params = call.args
+        self.assertEqual(params, {"auth_token_digest": security.session_token_digest(token), "auth_now": now})
+        compiled = statement.compile(dialect=postgresql.dialect())
+        bound = compiled.construct_params(params)
+        for key, column in (("auth_token_digest", UserSession.token_digest), ("auth_now", UserSession.expires_at)):
+            self.assertIs(compiled.binds[key].type, column.type)
+            self.assertTrue(compiled.binds[key].required)
+            self.assertIsNone(compiled.params[key])
+            self.assertEqual(bound[key], params[key])
+        sql = " ".join(str(compiled).lower().split())
+        self.assertIn("sessions.token_digest = %(auth_token_digest)s", sql)
+        self.assertIn("sessions.invalidated_at is null", sql)
+        self.assertIn("sessions.expires_at > %(auth_now)s", sql)
+        self.assertIn("users.status =", sql)
+        self.assertIn("active", bound.values())
+        self.assertEqual("users.email is null or platform.users.email_verified_at is not null" in sql, verify)
+        if " limit " in sql:
+            self.assertIn(1, bound.values())
+        return sql
+
     async def test_optional_read_auth_does_not_open_last_seen_transaction(self) -> None:
         request = Mock()
         db_session = Mock()
@@ -74,6 +96,85 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
             db_session,
             touch_session=False,
         )
+
+        settings = SimpleNamespace(platform_environment="test", platform_session_cookie_name="platform_session")
+        db = Mock(execute=AsyncMock(), scalar=AsyncMock())
+        shapes = {}
+        with (
+            patch.object(security, "get_settings", return_value=settings),
+            patch.object(security, "datetime") as clock,
+            patch.object(security, "_optional_auth_session_cache", {}) as cache,
+            patch.object(security, "_optional_auth_cache_last_sweep_monotonic", 0.0),
+            patch.object(security, "_touch_authenticated_session", new_callable=AsyncMock) as touch,
+        ):
+            request.cookies = {}
+            self.assertIsNone(await security.get_optional_authenticated_session(request, db))
+            db.execute.assert_not_awaited()
+            db.scalar.assert_not_awaited()
+            for i, verify in enumerate((True, False, True, False)):
+                settings.platform_email_verification_required = verify
+                token = f"test-session-{i}"
+                request.cookies = {"platform_session": token}
+                now = datetime(2026, 1, 1, i, tzinfo=UTC)
+                clock.now.return_value = now
+                user = User(id=f"viewer-{i}", status="active")
+                session = UserSession(
+                    id=f"session-{i}",
+                    token_digest=security.session_token_digest(token),
+                    expires_at=now + timedelta(hours=1),
+                )
+                db.execute.return_value = Mock(
+                    all=Mock(return_value=[(session, user, "admin"), (session, user, "player")])
+                )
+                missed = await security.get_optional_authenticated_session(request, db)
+                self.assertEqual(missed.role_slugs, {"admin", "player"})
+                sql = self._check_auth_query(db.execute.await_args, token, now, verify)
+                self.assertEqual(sql.count("left outer join"), 2)
+                self.assertNotIn("limit", sql)
+                roles = db.execute.await_args.args[0]
+                self.assertEqual([col["name"] for col in roles.column_descriptions], ["UserSession", "User", "slug"])
+                self.assertIs(roles, shapes.setdefault(("roles", verify), roles))
+                await security._get_authenticated_session(request, db, load_roles=True, touch_session=False)
+                self.assertIs(db.execute.await_args.args[0], roles)
+                self._check_auth_query(db.execute.await_args, token, now, verify)
+
+                db.execute.return_value = Mock(all=Mock(return_value=[(session, user)]))
+                reduced = await security._get_authenticated_session(request, db, load_roles=False, touch_session=False)
+                self.assertFalse(reduced.role_slugs)
+                sql = self._check_auth_query(db.execute.await_args, token, now, verify)
+                self.assertNotIn("roles", sql)
+                self.assertNotIn("limit", sql)
+                no_roles = db.execute.await_args.args[0]
+                self.assertEqual([col["name"] for col in no_roles.column_descriptions], ["UserSession", "User"])
+                self.assertIs(no_roles, shapes.setdefault(("no_roles", verify), no_roles))
+
+                clock.now.return_value = now + timedelta(seconds=1)
+                db.scalar.return_value = session.id
+                hit = await security.get_optional_authenticated_session(request, db)
+                self.assertEqual(hit.user.id, user.id)
+                self.assertEqual(hit.role_slugs, missed.role_slugs)
+                sql = self._check_auth_query(db.scalar.await_args, token, clock.now.return_value, verify)
+                self.assertTrue(sql.startswith("select platform.sessions.id from "))
+                self.assertNotIn("roles", sql)
+                self.assertNotIn("limit", sql)
+                current = db.scalar.await_args.args[0]
+                self.assertIs(current, shapes.setdefault(("current", verify), current))
+            self.assertEqual(db.execute.await_count, 12)
+            self.assertEqual(db.scalar.await_count, 4)
+
+            db.scalar.side_effect = [SQLAlchemyTimeoutError(), None]
+            self.assertIsNone(await security.get_optional_authenticated_session(request, db))
+            self.assertEqual(db.execute.await_count, 12)
+            self.assertIn(security.session_token_digest(token), cache)
+            clock.now.return_value = now + timedelta(seconds=2)
+            db.execute.side_effect = SQLAlchemyTimeoutError()
+            self.assertIsNone(await security.get_optional_authenticated_session(request, db))
+            self.assertNotIn(security.session_token_digest(token), cache)
+            self.assertIs(db.scalar.await_args.args[0], current)
+            self.assertIs(db.execute.await_args.args[0], roles)
+            for query in (db.scalar, db.execute):
+                self._check_auth_query(query.await_args, token, clock.now.return_value, verify)
+            touch.assert_not_awaited()
 
     async def test_ready_vote_auth_uses_passed_session_and_returns_detached_snapshot(self) -> None:
         request = Mock()
@@ -181,9 +282,8 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
 
     async def test_ready_vote_auth_projection_is_primitive_and_verification_aware(self) -> None:
         request = Mock()
-        request.cookies = {"platform_session": "token"}
         db_session = Mock()
-        db_session.scalar = AsyncMock(return_value="user")
+        db_session.scalar = AsyncMock()
         settings = SimpleNamespace(
             platform_session_cookie_name="platform_session",
             platform_environment="test",
@@ -192,16 +292,29 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
         with (
             patch.object(security, "get_settings", return_value=settings),
             patch.object(security, "_touch_authenticated_session", new_callable=AsyncMock) as touch,
+            patch.object(security, "datetime") as clock,
         ):
-            result = await security.authenticate_ready_vote(request, db_session)
+            shapes = {}
+            for i, verify in enumerate((False, True, False, True)):
+                settings.platform_email_verification_required = verify
+                token = f"vote-session-{i}"
+                request.cookies = {"platform_session": token}
+                db_session.scalar.return_value = f"user-{i}"
+                now = datetime(2026, 1, 1, i, tzinfo=UTC)
+                clock.now.return_value = now
+                result = await security.authenticate_ready_vote(request, db_session)
+                self.assertEqual((result.user_id, result.now), (f"user-{i}", now))
+                sql = self._check_auth_query(db_session.scalar.await_args, token, now, verify)
+                self.assertTrue(sql.startswith("select platform.sessions.user_id from "))
+                self.assertIn(" limit ", sql)
+                statement = db_session.scalar.await_args.args[0]
+                self.assertIs(statement, shapes.setdefault(verify, statement))
+            request.cookies = {}
+            with self.assertRaises(HTTPException) as missing:
+                await security.authenticate_ready_vote(request, db_session)
+            self.assertEqual(missing.exception.status_code, 401)
+            self.assertEqual(db_session.scalar.await_count, 4)
 
-        statement = db_session.scalar.await_args.args[0]
-        sql = str(statement.compile(dialect=postgresql.dialect())).lower()
-        self.assertIn("sessions.token_digest", sql)
-        self.assertIn("sessions.invalidated_at", sql)
-        self.assertIn("sessions.expires_at", sql)
-        self.assertIn("users.status", sql)
-        self.assertIn("users.email_verified_at", sql)
         # Auth stays a primitive session/user projection. Ready Vote
         # preflight owns the independent tournament lifecycle and eligibility
         # checks; merging them would be a semantic 3-to-2 query rewrite.
@@ -212,7 +325,6 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
         self.assertNotIn("user_roles", sql)
         self.assertNotIn("last_seen", sql)
         touch.assert_not_awaited()
-        self.assertEqual(result.user_id, "user")
 
     async def test_ready_vote_database_scope_releases_session_after_commit_scope(self) -> None:
         db_session = Mock()

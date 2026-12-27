@@ -296,6 +296,24 @@ conditional `last_seen_at` transaction. Ready Check then reacquires a connection
 for its preflight. Profile cache misses can load access and profile data without
 holding a second connection. Mutation handlers retain their transaction locks.
 
+Authentication reuses up to eight SQLAlchemy statements by email verification
+policy and projection (session and user with or without roles, session ID for
+optional authentication, or user ID for a Ready Check vote). Each execution
+binds the request's token digest and UTC lookup time as `auth_token_digest`
+and `auth_now`. Even an existing optional session cache hit requires a fresh
+PostgreSQL check for invalidation, expiry, active status and any required email
+verification. A missing session evicts that entry before the full role lookup.
+Statement reuse adds no result cache and leaves roles and permissions unchanged.
+
+When the private tournament read guard checks membership, it binds the viewer
+and slug as `membership_user_id` and `membership_slug` on each execution.
+Its left join reads visibility, organizer, participant status and profile
+access generation again, including after withdrawal. Eligible workspace reads
+still check membership in their own preflight. If a Ready Check vote takes the
+tournament lock to close registration or create a round, it rechecks the voting
+window and reads participation, profile and roster flags again under lock
+before resolving the active round.
+
 The tournament profile pipeline and the post-commit join update use the
 API's bounded Redis pool. The pipeline reads access metadata, viewer and
 roster membership, and profile bytes in one round trip. Access requires a

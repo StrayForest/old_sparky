@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import bindparam, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from python_packages.platform_infra.db import get_db_session
@@ -224,6 +224,25 @@ def private_tournament_read_membership_is_active(
     )
 
 
+_READ_MEMBERSHIP = (
+    select(
+        Tournament.visibility,
+        Tournament.organizer_user_id,
+        TournamentParticipant.status,
+        Tournament.profile_access_generation,
+    )
+    .outerjoin(
+        TournamentParticipant,
+        (TournamentParticipant.tournament_id == Tournament.id)
+        & (
+            TournamentParticipant.user_id
+            == bindparam("membership_user_id", type_=TournamentParticipant.user_id.type)
+        ),
+    )
+    .where(Tournament.slug == bindparam("membership_slug", type_=Tournament.slug.type))
+)
+
+
 async def ensure_private_tournament_read_membership_is_active(
     request: Request,
     # Use the same dependency object as the route handler. FastAPI can then
@@ -291,21 +310,10 @@ async def ensure_private_tournament_read_membership_is_active(
             detail="A valid invite code is required to view this private tournament.",
         )
 
-    user_id = auth_session.user.id
     row = (
         await db_session.execute(
-            select(
-                Tournament.visibility,
-                Tournament.organizer_user_id,
-                TournamentParticipant.status,
-                Tournament.profile_access_generation,
-            )
-            .outerjoin(
-                TournamentParticipant,
-                (TournamentParticipant.tournament_id == Tournament.id)
-                & (TournamentParticipant.user_id == user_id),
-            )
-            .where(Tournament.slug == slug)
+            _READ_MEMBERSHIP,
+            {"membership_user_id": auth_session.user.id, "membership_slug": slug},
         )
     ).first()
     if row is None:

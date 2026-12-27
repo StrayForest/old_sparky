@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
+from sqlalchemy.dialects import postgresql
 from starlette.requests import Request
 
 from apps.platform_api.app.services.tournament_workspace_access import (
@@ -247,25 +248,64 @@ class PlatformTournamentInactiveWorkspaceAccessTests(PlatformIsolatedAsyncioTest
             ACTIVE_PARTICIPANT_STATUSES,
             frozenset({"registered", "confirmed", "checked_in"}),
         )
-        allowed_rows = (
-            ("invite_only", "organizer-1", "registered", 7),
-            ("invite_only", "organizer-1", "confirmed", 8),
-            ("invite_only", "organizer-1", "checked_in", 9),
-            ("invite_only", "organizer-1", None, 10),
-            ("public", "organizer-1", "withdrawn", 11),
+        checks = (
+            ("private-cup", "user-1", ("invite_only", "organizer-1", "registered", 7)),
+            ("other-cup", "user-2", ("invite_only", "organizer-1", "confirmed", 8)),
+            ("private-cup", "user-1", ("invite_only", "organizer-1", "checked_in", 9)),
+            ("private-cup", "user-2", ("invite_only", "organizer-1", None, 10)),
+            ("public-cup", "user-1", ("public", "organizer-1", "withdrawn", 11)),
+            ("missing-cup", "user-2", None),
         )
-        for row in allowed_rows:
-            with self.subTest(row=row):
-                request = _tournament_child_request("private-cup", "workspace")
+        db = _db_session(None)
+        db.execute.side_effect = [
+            *(_ExecuteResult(row) for _, _, row in checks),
+            _ExecuteResult(("invite_only", "organizer-1", "withdrawn", 12)),
+        ]
+        for slug, user_id, row in checks:
+            with self.subTest(slug=slug, user_id=user_id):
+                request = _tournament_child_request(slug, "workspace")
                 await ensure_private_tournament_read_membership_is_active(
                     request,
-                    auth_session=_auth_session(),
-                    db_session=_db_session(row),
+                    auth_session=_auth_session(user_id),
+                    db_session=db,
                 )
                 self.assertEqual(
-                    request.state.tournament_profile_access_generation,
-                    row[3],
+                    getattr(request.state, "tournament_profile_access_generation", None),
+                    row[3] if row else None,
                 )
+
+        # The same viewer and slug must see a subsequent withdrawal immediately.
+        request = _tournament_child_request("private-cup", "workspace")
+        with self.assertRaises(HTTPException) as raised:
+            await ensure_private_tournament_read_membership_is_active(
+                request, auth_session=_auth_session("user-1"), db_session=db,
+            )
+        self.assertEqual(raised.exception.status_code, 403)
+        self.assertEqual(request.state.tournament_profile_access_generation, 12)
+        db.scalar.assert_not_awaited()
+        calls = db.execute.await_args_list
+        self.assertEqual(len(calls), len(checks) + 1)
+        statement = calls[0].args[0]
+        self.assertTrue(all(call.args[0] is statement for call in calls))
+        params = [call.args[1] for call in calls]
+        self.assertEqual(len({id(values) for values in params}), len(calls))
+        self.assertEqual(params, [
+            {"membership_user_id": user_id, "membership_slug": slug}
+            for slug, user_id, _ in (*checks, checks[0])
+        ])
+        compiled = statement.compile(dialect=postgresql.dialect())
+        self.assertEqual(compiled.params, {"membership_user_id": None, "membership_slug": None})
+        self.assertEqual(compiled.binds["membership_user_id"].type.length, 36)
+        self.assertEqual(compiled.binds["membership_slug"].type.length, 140)
+        self.assertEqual(
+            " ".join(str(compiled).split()),
+            "SELECT platform.tournaments.visibility, platform.tournaments.organizer_user_id, "
+            "platform.tournament_participants.status, platform.tournaments.profile_access_generation "
+            "FROM platform.tournaments LEFT OUTER JOIN platform.tournament_participants "
+            "ON platform.tournament_participants.tournament_id = platform.tournaments.id "
+            "AND platform.tournament_participants.user_id = %(membership_user_id)s "
+            "WHERE platform.tournaments.slug = %(membership_slug)s",
+        )
 
     async def test_anonymous_unknown_tournament_is_not_confused_with_private_access(self) -> None:
         with self.assertRaises(HTTPException) as raised:
