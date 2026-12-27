@@ -756,6 +756,8 @@ class ProductionQaContractTests(unittest.TestCase):
                 self.assertEqual(adapter.request_origin, adapter.origin)
                 self.assertIsNone(qa.lifecycle_profile_plan)
                 self.assertIsNone(qa.system_sampler.observe_cpu)
+                self.assertIsNone(qa.system_sampler._hosted_lock)
+                self.assertIsNotNone(adapter.system_sampler._hosted_lock)
                 self.assertIsNotNone(adapter.system_sampler.observe_cpu)
                 self._check_hosted_profile_plan(adapter.lifecycle_profile_plan)
 
@@ -955,13 +957,44 @@ class ProductionQaContractTests(unittest.TestCase):
 
     async def _check_hosted_steps(self, adapter):
         self.assertEqual(sum(row[2] for row in hosted_load.BRACKET_STEPS), 10_000)
+        self.assertEqual(
+            [row[1] for row in hosted_load.BRACKET_STEPS if row[0] == "measure"],
+            [5, 10, 20, 30, 40, 60, 80, 100, 150, 200],
+        )
         diagnostics = []
-        with patch.object(asyncio.get_running_loop(), "call_later") as schedule:
+        hooks = []
+        with (
+            patch.object(asyncio.get_running_loop(), "call_later") as schedule,
+            patch.object(hosted_load, "gc", SimpleNamespace(callbacks=hooks)),
+        ):
             with self.assertRaises(RuntimeError), hosted_load.CpuWindows().window("short", diagnostics):
                 raise RuntimeError("interrupted")
             schedule.assert_called_once()
             schedule.return_value.cancel.assert_called_once()
+            self.assertEqual(hooks, [])
+            clock = 100.0
+            readings = SimpleNamespace(monotonic=lambda: clock, process_time=lambda: 0.0)
+            cpu = hosted_load.CpuWindows()
+            measured = hosted_load.BracketStep(10, starts=[100.5, 100.625, 100.75], delays=[450, 10, 0])
+            with patch.object(hosted_load, "time", readings), cpu.window("measured", diagnostics, step=measured):
+                hook, = hooks
+                await asyncio.to_thread(hook, "start", {})
+                clock = 100.03125
+                await asyncio.to_thread(hook, "stop", {})
+                cpu.observe_sampler(99.5, 100.125)  # straddles the opening boundary
+                cpu.observe_sampler(100.0625, 100.125)
+                cpu.observe_sampler(100.125, 100.1875)
+                clock = 100.25
+                hook("start", {})
+                clock = 100.375
+                hook("stop", {})
+                clock = 101.0
+            self.assertEqual(hooks, [])
         self.assertIn("loop lag p95/max ms unavailable (n=0)", diagnostics[0])
+        self.assertIn("sampler p95/max ms unavailable (n=0)", diagnostics[0])
+        self.assertIn("sampler p95/max ms 62.50/62.50 (n=2)", diagnostics[1])
+        self.assertIn("loop GC p95/max ms 125.00/125.00 (n=1)", diagnostics[1])
+        self.assertIn("launch delays overlapping sampler/loop GC 1/1 of 2 positive", diagnostics[1])
         now = 100.0
         step = hosted_load.BracketStep(10)
 

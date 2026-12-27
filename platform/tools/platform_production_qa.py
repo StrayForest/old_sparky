@@ -883,7 +883,26 @@ def read_tcp_connection_counts(port: int) -> dict[str, int]:
 
 def read_tcp_socket_states() -> dict[str, int]:
     """Return bounded TCP socket-state counts from the local kernel tables."""
+    return _tcp_states_and_port_counts({})
 
+
+def read_hosted_tcp_snapshot(api_port: int) -> dict[str, dict[str, int]]:
+    """Count all hosted ports and states in the same pass over each table."""
+    ports = {
+        "nginx_connections": f"{80:04X}",
+        "api_connections": f"{api_port:04X}",
+        "postgres_tcp_connections": f"{5432:04X}",
+        "redis_connections": f"{6379:04X}",
+    }
+    counts = {port: {"total": 0, "established": 0} for port in ports.values()}
+    states = _tcp_states_and_port_counts(counts)
+    return {
+        **{name: counts[port].copy() for name, port in ports.items()},
+        "tcp_socket_states": states,
+    }
+
+
+def _tcp_states_and_port_counts(ports: dict[str, dict[str, int]]) -> dict[str, int]:
     state_names = {
         "01": "established",
         "02": "syn_sent",
@@ -904,13 +923,19 @@ def read_tcp_socket_states() -> dict[str, int]:
         try:
             lines = proc_path.read_text(encoding="utf-8").splitlines()[1:]
         except OSError:
+            if ports:  # As in read_tcp_connection_counts, port reads are required.
+                raise
             continue
         for line in lines:
-            columns = line.split()
+            columns = line.split(None, 4)
             if len(columns) < 4:
                 continue
             state = state_names.get(columns[3].upper(), "other")
             counts[state] += 1
+            if ports and (counter := ports.get(columns[1].rsplit(":", 1)[-1].upper())):
+                counter["total"] += 1
+                if columns[3] == "01":
+                    counter["established"] += 1
     return dict(sorted(counts.items()))
 
 
@@ -1320,10 +1345,40 @@ async def sample_postgres_waits() -> dict[str, Any]:
         return {"error_class": safe_error_class(type(exc).__name__)}
 
 
+@dataclass(frozen=True, slots=True)
+class _HostedProcSnapshot:
+    now: float
+    totals: dict[str, tuple[int, int]]
+    steals: dict[str, int]
+    meminfo: dict[str, int]
+    load: list[str]
+    processes: list[dict[str, Any]]
+    network: dict[str, Any]
+
+
+def read_hosted_proc_snapshot(api_port: int) -> _HostedProcSnapshot:
+    """Only blocking reads run in the worker. The event loop owns all sampler state."""
+    return _HostedProcSnapshot(
+        now=time.monotonic(),
+        totals=read_cpu_totals(),
+        steals=read_cpu_steal_ticks(),
+        meminfo=read_meminfo(),
+        load=Path("/proc/loadavg").read_text(encoding="utf-8").split(),
+        processes=iter_processes(resource_metrics_for_labels=frozenset(PROCESS_LABELS)),
+        network={
+            **read_hosted_tcp_snapshot(api_port),
+            "tcp_listen_counters": read_tcp_listen_counters(),
+            "conntrack": read_conntrack_utilization(),
+        },
+    )
+
+
 class SystemSampler:
     # Optional in-process observer for disposable hosted diagnostics. Keep
     # raw CPU counters out of the production sample and report contracts.
     observe_cpu = None
+    _hosted_lock: asyncio.Lock | None = None
+    _hosted_stopping = False
 
     def __init__(self, *, interval_seconds: float) -> None:
         self.interval_seconds = max(0.25, interval_seconds)
@@ -1357,17 +1412,26 @@ class SystemSampler:
         except Exception as exc:
             return {"error_class": safe_error_class(type(exc).__name__)}
 
+    def enable_hosted_sampling(self, observe_duration=None) -> None:
+        if self._hosted_lock is not None or self._task is not None:
+            raise RuntimeError("Enable hosted sampling once before starting the sampler")
+        self._hosted_lock = asyncio.Lock()
+        self._observe_duration = observe_duration
+
     async def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
-        if self._task is None:
-            await self._celery_redis.aclose()
-            return
-        self._task.cancel()
-        await asyncio.gather(self._task, return_exceptions=True)
-        self._task = None
+        if self._hosted_lock is not None:
+            self._hosted_stopping = True
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        if self._hosted_lock is not None:
+            async with self._hosted_lock:
+                pass  # Also drain any explicit phase-boundary sample.
         await self._celery_redis.aclose()
 
     async def _run(self) -> None:
@@ -1376,9 +1440,40 @@ class SystemSampler:
             await asyncio.sleep(self.interval_seconds)
 
     async def sample(self) -> None:
-        now = time.monotonic()
-        cpu_totals = read_cpu_totals()
-        cpu_steal_ticks = read_cpu_steal_ticks()
+        if self._hosted_lock is None:
+            await self._sample()
+            return
+        async with self._hosted_lock:
+            if self._hosted_stopping:
+                return
+            started = time.monotonic()
+            worker = asyncio.create_task(asyncio.to_thread(read_hosted_proc_snapshot, self._api_port))
+            try:
+                proc = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Cancelling to_thread cannot stop the underlying reader. Retain
+                # the lock until it exits, even if shutdown cancels us again.
+                drained = asyncio.gather(worker, return_exceptions=True)
+                while not drained.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(drained)
+                raise
+            if self._hosted_stopping:
+                return
+            postgres = await sample_postgres_waits()
+            if self._hosted_stopping:
+                return
+            backlog = await self.celery_backlog()
+            if self._hosted_stopping:
+                return
+            await self._sample(proc, postgres, backlog)
+            if self._observe_duration is not None:
+                self._observe_duration(started, time.monotonic())
+
+    async def _sample(self, proc: _HostedProcSnapshot | None = None, postgres=None, backlog=None) -> None:
+        now = proc.now if proc else time.monotonic()
+        cpu_totals = proc.totals if proc else read_cpu_totals()
+        cpu_steal_ticks = proc.steals if proc else read_cpu_steal_ticks()
         per_core_cpu = cpu_percentages(self._previous_cpu, cpu_totals)
         per_core_steal = cpu_steal_percentages(
             self._previous_cpu_steal,
@@ -1389,13 +1484,13 @@ class SystemSampler:
         self._previous_cpu = cpu_totals
         self._previous_cpu_steal = cpu_steal_ticks
 
-        meminfo = read_meminfo()
+        meminfo = proc.meminfo if proc else read_meminfo()
         memory_total = meminfo.get("MemTotal", 0)
         memory_available = meminfo.get("MemAvailable", 0)
         swap_total = meminfo.get("SwapTotal", 0)
         swap_free = meminfo.get("SwapFree", 0)
-        load_columns = Path("/proc/loadavg").read_text(encoding="utf-8").split()
-        processes = iter_processes(resource_metrics_for_labels=frozenset(PROCESS_LABELS))
+        load_columns = proc.load if proc else Path("/proc/loadavg").read_text(encoding="utf-8").split()
+        processes = proc.processes if proc else iter_processes(resource_metrics_for_labels=frozenset(PROCESS_LABELS))
         if self.observe_cpu is not None:
             self.observe_cpu(now, cpu_totals, cpu_steal_ticks, processes)
         postgres_ticks = process_cpu_total(processes, is_postgres_process)
@@ -1481,23 +1576,21 @@ class SystemSampler:
                     "5m": float(load_columns[1]),
                     "15m": float(load_columns[2]),
                 },
-                "nginx_connections": read_tcp_connection_counts(80),
-                "api_connections": read_tcp_connection_counts(self._api_port),
-                "postgres_tcp_connections": read_tcp_connection_counts(5432),
-                "tcp_socket_states": read_tcp_socket_states(),
-                "tcp_listen_counters": read_tcp_listen_counters(),
-                "conntrack": read_conntrack_utilization(),
-                # Keep Redis socket pressure beside the existing counters so a
-                # load run can distinguish cache/queue pressure from
-                # PostgreSQL pool pressure without issuing extra Redis
-                # commands per sample.
-                "redis_connections": read_tcp_connection_counts(6379),
+                **(proc.network if proc else {
+                    "nginx_connections": read_tcp_connection_counts(80),
+                    "api_connections": read_tcp_connection_counts(self._api_port),
+                    "postgres_tcp_connections": read_tcp_connection_counts(5432),
+                    "tcp_socket_states": read_tcp_socket_states(),
+                    "tcp_listen_counters": read_tcp_listen_counters(),
+                    "conntrack": read_conntrack_utilization(),
+                    "redis_connections": read_tcp_connection_counts(6379),
+                }),
                 "gunicorn": gunicorn_counts(processes),
                 "postgres_cpu_percent": round(postgres_cpu_percent, 2),
                 "processes": process_metrics,
                 "process_lifecycle": process_lifecycle,
-                "postgres_waits": await sample_postgres_waits(),
-                "celery_backlog": await self.celery_backlog(),
+                "postgres_waits": postgres if proc else await sample_postgres_waits(),
+                "celery_backlog": backlog if proc else await self.celery_backlog(),
             }
         )
 

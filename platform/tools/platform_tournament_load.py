@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager, ExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import gc
 import math
 import os
 from pathlib import Path
@@ -499,6 +502,10 @@ class CpuWindows:
     def __init__(self):
         self.previous = None
         self.intervals = []
+        self.samplers = deque(maxlen=4096)
+
+    def observe_sampler(self, start, end):
+        self.samplers.append((start, end))
 
     def observe(self, now, totals, steals, processes):
         from tools.platform_production_qa import PROCESS_CLK_TCK, process_label
@@ -559,11 +566,42 @@ class CpuWindows:
         return ", ".join(parts)
 
     @contextmanager
-    def window(self, name, diagnostics):
+    def window(self, name, diagnostics, *, step=None):
         from tools.platform_production_qa import percentile
 
         loop = asyncio.get_running_loop()
         lag = []
+        loop_thread = threading.get_ident()
+        pauses = []
+        gc_start = None
+
+        def observe_gc(phase, _info):
+            nonlocal gc_start
+            if threading.get_ident() != loop_thread or len(pauses) >= 4096:
+                return
+            if phase == "start":
+                gc_start = time.monotonic()
+            elif phase == "stop" and gc_start is not None:
+                stopped = time.monotonic()
+                if stopped > gc_start:
+                    pauses.append((gc_start, stopped))
+                gc_start = None
+
+        def durations(events):
+            values = [(b - a) * 1000 for a, b in events]
+            stats = f"{percentile(values, 95):.2f}/{max(values):.2f}" if values else "unavailable"
+            return f"{stats} (n={len(values)})"
+
+        def overlaps(events, launches):
+            # Each series is serial. Count a delayed launch once even if it
+            # intersects multiple samples or collections.
+            ends = [b for _, b in events]
+            count = 0
+            for due, launch in launches:
+                index = bisect_right(ends, due)
+                if index < len(events) and events[index][0] < launch:
+                    count += 1
+            return count
 
         def tick(due):
             nonlocal timer
@@ -573,15 +611,30 @@ class CpuWindows:
 
         start, driver = time.monotonic(), time.process_time()
         timer = loop.call_later(0.25, tick, start + 0.25)
+        gc.callbacks.append(observe_gc)
         try:
             yield
         finally:
+            gc.callbacks.remove(observe_gc)
             end, used = time.monotonic(), time.process_time() - driver
             timer.cancel()
             delay = f"{percentile(lag, 95):.2f}/{max(lag):.2f}" if lag else "unavailable"
+            samplers = [(a, b) for a, b in self.samplers if start <= a < b <= end]
+            overlap = ""
+            if step is not None:
+                launches = [
+                    (launch - ms / 1000, launch)
+                    for launch, ms in zip(step.starts, step.delays, strict=True) if ms > 0
+                ]
+                overlap = (
+                    f" launch delays overlapping sampler/loop GC {overlaps(samplers, launches)}/"
+                    f"{overlaps(pauses, launches)} of {len(launches)} positive."
+                )
             diagnostics.append(
                 f"{name} window {end - start:.2f}s. Driver CPU {used:.3f}s, "
-                f"loop lag p95/max ms {delay} (n={len(lag)}). {self.summary(start, end)}."
+                f"loop lag p95/max ms {delay} (n={len(lag)}). "
+                f"sampler p95/max ms {durations(samplers)}, loop GC p95/max ms {durations(pauses)}."
+                f"{overlap} {self.summary(start, end)}."
             )
 
 
@@ -1088,7 +1141,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 start = len(self.system_sampler.samples)
                 server_start = server.begin_step(step.marker)
                 try:
-                    with cpu.window(marker, self.diagnostics):
+                    with cpu.window(marker, self.diagnostics, step=step):
                         await step.run(items[offset:offset + count], read)
                     if (
                         step.completed != count - step.deferred or step.completed != len(step.starts)
@@ -1240,6 +1293,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
         lifecycle_tournament_count=shape.tournaments, lifecycle_users_per_tournament=shape.players,
         lifecycle_teams_count=shape.teams, concurrency=shape.concurrency,
     )
+    qa.system_sampler.enable_hosted_sampling(cpu.observe_sampler if shape == FULL else None)
     if shape == FULL:
         qa.lifecycle_profile_plan = ProfilePlan()
         qa.system_sampler.observe_cpu = cpu.observe
@@ -1256,7 +1310,9 @@ async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
         emit("\nEach dedicated profile wave targets all 8,960 roster members in 10,000 logical reads. "
              "CPU shows time-weighted means (valid/whole intervals, covered seconds). "
              "Per-core busy includes steal. Process 100% is one CPU core. "
-             "Driver CPU seconds overlap host CPU. Loop lag samples a 250 ms timer.")
+             "Driver CPU seconds overlap host CPU. Loop lag samples a 250 ms timer. "
+             "Sampler durations include async waits. Overlap with sampling or loop-thread GC "
+             "reports coincidence only.")
     emit("\nAPI diagnostics sample every 16th completion per worker plus triggers. "
          "Sample p95 columns show pool checkout ms / connection hold ms / SQL ms / SQL count.")
     emit("\n| Phase | Seconds | Attempts | Errors | Retries | p95 ms | p99 ms | Success/s | HTTP statuses "

@@ -162,6 +162,25 @@ check generator pressure. Only callbacks inside the window count. A
 window without a callback reports lag unavailable. Never add overlapping
 CPU measurements.
 
+Both hosted waves collect the local process and kernel counters on one
+worker thread per sample. Each available `/proc/net/tcp` and `/proc/net/tcp6`
+table is read once for all socket states and the local HTTP, API, PostgreSQL
+and Redis port counts. PostgreSQL waits, queue reads, CPU observations and
+sample publication stay on the event loop. Sampling is serialized. On
+cancellation the adapter drains the worker and discards the cancelled
+result. The production QA sampler keeps its existing defaults.
+
+In the full wave, compare sampler and driver event-loop garbage collection
+durations (p95 and maximum in milliseconds) with the 250 ms timer. Use
+only complete intervals inside the same window. The adapter retains the
+latest 4,096 sampler intervals and up to 4,096 completed event-loop
+collections per window. For bracket steps, each
+positive launch delay spans its scheduled start to its actual launch.
+Count it once for each kind of activity it overlaps, even if several
+samples overlap. A delay can overlap both kinds. Coincidence alone does
+not identify the cause. These diagnostics never change pacing, pressure
+thresholds, validation or abort decisions.
+
 Before and after the lock wave the adapter compares three read-only
 assignment guards on the published and locked fixtures. Require 448 distinct
 members and agreement on conflict absence before lock and presence after

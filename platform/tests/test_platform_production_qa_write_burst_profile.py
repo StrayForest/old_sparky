@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -317,6 +318,8 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
 
                 full_sampler_samples = sample_twice(collect_all_process_resources=True)
                 scoped_sampler_samples = sample_twice(collect_all_process_resources=False)
+                self._check_hosted_tcp_snapshot(fake_proc)
+                asyncio.run(self._check_hosted_sampler())
 
             self.assertEqual(len(full), process_count)
             self.assertEqual(len(scoped), process_count)
@@ -371,6 +374,141 @@ class ProductionQaWriteBurstProfileTests(unittest.TestCase):
                         (process["rss_bytes"], process["read_bytes"], process["write_bytes"]),
                         (0, 0, 0),
                     )
+
+    def _check_hosted_tcp_snapshot(self, proc: Path) -> None:
+        (proc / "stat").write_text("cpu0 1 2 3 4 5 6 7 8\n", encoding="utf-8")
+        (proc / "meminfo").write_text("MemTotal: 500 kB\nMemAvailable: 100 kB\n", encoding="utf-8")
+        net = proc / "net"
+        net.mkdir()
+        tcp, tcp6 = net / "tcp", net / "tcp6"
+        tcp.write_text(
+            "header\nshort row\n0: 00000000:0050 00000000:0000 0a\n"
+            "1: 0100007F:1f4a 0100007F:1538 01\n2: 0100007F:1538 0100007F:1F4A 06\n",
+            encoding="utf-8",
+        )
+        tcp6.write_text(
+            "header\n0: 00000000000000000000000000000000:18EB x 01\n"
+            "1: ::1:1F4A x 0B\n2: ::1:AAAA x FF\n", encoding="utf-8",
+        )
+        original_read = Path.read_text
+        reads = []
+
+        def audited_read(path, *args, **kwargs):
+            reads.append(path)
+            return original_read(path, *args, **kwargs)
+
+        states = {"closing": 1, "established": 2, "listen": 1, "other": 1, "time_wait": 1}
+        self.assertEqual(platform_production_qa.read_tcp_socket_states(), states)
+        for port in (8010, 5432, 9999):
+            ports = {"nginx": 80, "api": port, "postgres_tcp": 5432, "redis": 6379}
+            expected = {
+                f"{label}_connections": platform_production_qa.read_tcp_connection_counts(value)
+                for label, value in ports.items()
+            }
+            expected["tcp_socket_states"] = states
+            reads.clear()
+            with patch.object(Path, "read_text", audited_read):
+                self.assertEqual(platform_production_qa.read_hosted_tcp_snapshot(port), expected)
+            self.assertCountEqual(reads, [tcp, tcp6])
+        with patch.object(Path, "read_text", side_effect=OSError):
+            self.assertEqual(platform_production_qa.read_tcp_socket_states(), {})
+            with self.assertRaises(OSError):
+                platform_production_qa.read_hosted_tcp_snapshot(8010)
+        tcp6.unlink()
+        self.assertEqual(
+            platform_production_qa.read_hosted_tcp_snapshot(8010)["redis_connections"],
+            {"total": 0, "established": 0},
+        )
+
+    async def _check_hosted_sampler(self) -> None:
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+        original = platform_production_qa.read_hosted_proc_snapshot
+        settings = SimpleNamespace(platform_api_port=8010, platform_celery_broker_url="unused")
+        callbacks = []
+
+        def observe(*_args):
+            self.assertEqual(threading.get_ident(), owner)
+            callbacks.append("cpu")
+
+        def duration(start, end):
+            self.assertEqual(threading.get_ident(), owner)
+            self.assertLessEqual(start, end)
+            callbacks.append("duration")
+
+        async def sample_async():
+            self.assertIs(asyncio.get_running_loop(), loop)
+            callbacks.append("async")
+            return {}
+
+        with (
+            patch.object(platform_production_qa, "get_settings", return_value=settings),
+            patch.object(platform_production_qa, "from_url", return_value=AsyncMock()),
+            patch.object(platform_production_qa, "sample_postgres_waits", sample_async),
+            patch.object(SystemSampler, "celery_backlog", new=AsyncMock(side_effect=sample_async)),
+        ):
+            baseline = SystemSampler(interval_seconds=1)
+            with patch.object(platform_production_qa, "read_hosted_proc_snapshot") as unused:
+                await baseline.sample()
+                unused.assert_not_called()
+            await baseline.stop()
+
+            for stopping in (False, True):
+                entered = asyncio.Event()
+                release = threading.Event()
+                callbacks.clear()
+                sampler = SystemSampler(interval_seconds=1)
+                sampler.observe_cpu = observe
+                sampler.enable_hosted_sampling(duration)
+
+                def blocked(port):
+                    self.assertNotEqual(threading.get_ident(), owner)
+                    loop.call_soon_threadsafe(entered.set)
+                    self.assertTrue(release.wait(5))
+                    return original(port)
+
+                with (
+                    patch.object(platform_production_qa, "read_hosted_proc_snapshot", blocked),
+                    patch.object(asyncio, "to_thread", wraps=asyncio.to_thread) as submitted,
+                ):
+                    if stopping:
+                        await sampler.start()
+                    else:
+                        first = asyncio.create_task(sampler.sample())
+                    try:
+                        await asyncio.wait_for(entered.wait(), 5)
+                        queued = asyncio.create_task(sampler.sample())
+                        await asyncio.sleep(0)
+                        if stopping:
+                            stop = asyncio.create_task(sampler.stop())
+                        else:
+                            first.cancel()
+                            await asyncio.sleep(0)
+                            first.cancel()
+                        await asyncio.sleep(0)
+                        self.assertEqual(submitted.await_count, 1)
+                        self.assertFalse(queued.done())
+                        self.assertFalse((stop if stopping else first).done())
+                        self.assertEqual((callbacks, sampler.samples, sampler._previous_cpu), ([], [], None))
+                    finally:
+                        release.set()
+                    if stopping:
+                        await asyncio.wait_for(stop, 5)
+                    else:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(first, 5)
+                    await asyncio.wait_for(queued, 5)
+                    self.assertEqual(submitted.await_count, 1 if stopping else 2)
+                    if stopping:
+                        self.assertEqual((callbacks, sampler.samples, sampler._previous_cpu), ([], [], None))
+                    else:
+                        self.assertCountEqual(callbacks, ["cpu", "duration", "async", "async"])
+                        self.assertEqual(len(sampler.samples), 1)
+                        self.assertEqual(
+                            {k: v for k, v in sampler.samples[0].items() if k != "timestamp"},
+                            {k: v for k, v in baseline.samples[0].items() if k != "timestamp"},
+                        )
+                        await sampler.stop()
 
     def test_burst_offsets_are_even_and_do_not_exceed_window(self) -> None:
         offsets = burst_offsets(count=5, spread_seconds=10)
