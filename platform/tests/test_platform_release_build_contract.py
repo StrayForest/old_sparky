@@ -556,28 +556,31 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn('value.get("expired") is not False', materializer)
         self.assertIn(
             'if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true '
-            '|| "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true ]]; then',
+            '|| "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true '
+            '|| "$baseline_rc7" == true ]]; then\n'
+            '    echo "Exact attested predecessor baseline artifact metadata became unavailable." >&2\n'
+            '    exit 1',
             materializer,
         )
-        recovered = materializer.split('elif [[ "$baseline_r4ed" == true ]]; then', 1)[1].split(
-            'elif [[ "$baseline_f39" == true ]]; then', 1
-        )[0]
-        self.assertIn('"$r4ed_release_artifact_id" == 17479589395', recovered)
-        self.assertIn('artifact_id="$r4ed_release_artifact_id"', recovered)
-        self.assertNotIn("platform_baseline_artifact_expiry_fallback.py", recovered)
-        recovered_metadata = materializer.split('if r4ed_text == "true":', 1)[1].split(
-            'if incident_text == "true":', 1
-        )[0]
-        self.assertIn('value.get("expired") is not False', recovered_metadata)
-        self.assertIn('raise SystemExit("4ed predecessor baseline artifact differs', recovered_metadata)
-        self.assertLess(
-            materializer.index('if r4ed_text == "true":'),
-            materializer.index('if value.get("expired") is True:'),
-        )
-        self.assertIn(
-            "Exact attested predecessor baseline artifact metadata became unavailable.",
-            materializer,
-        )
+        for selector, label, artifact_id in (("r4ed", "4ed", 17479589395), ("rc7", "c7", 17948730257)):
+            with self.subTest(predecessor=label):
+                recovered = materializer.split(f'elif [[ "$baseline_{selector}" == true ]]; then', 1)[1].split(
+                    "\nelif ", 1
+                )[0]
+                self.assertIn(f'"${selector}_release_artifact_id" == {artifact_id}', recovered)
+                self.assertIn(f'artifact_id="${selector}_release_artifact_id"', recovered)
+                self.assertNotIn("platform_baseline_artifact_expiry_fallback.py", recovered)
+                guard = f'if {selector}_text == "true":'
+                self.assertLess(materializer.index(guard), materializer.index('if value.get("expired") is True:'))
+                metadata = materializer.split(guard, 1)[1].split("\nif ", 1)[0]
+                self.assertIn(f"pin = {selector.upper()}_PROFILE.release_artifact", metadata)
+                self.assertIn('value.get("expired") is not False', metadata)
+                self.assertIn(f'raise SystemExit("{label} predecessor baseline artifact differs', metadata)
+                self.assertIn(
+                    f'if {selector}_text == "true" and archive_sha != {selector}_archive_sha:\n'
+                    f'    raise SystemExit("{label} predecessor baseline archive differs',
+                    materializer,
+                )
         self.assertIn('if role == "baseline" and artifact_id == int("15339066072"):', baseline_identity)
         self.assertIn('if role == "baseline" and value.get("expired") is True:', baseline_identity)
         self.assertIn('fail(role_code, "artifact_expired_or_unknown")', baseline_identity)
