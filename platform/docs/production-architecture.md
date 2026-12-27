@@ -84,13 +84,16 @@
   Only unchanged inputs and matching published rows permit reuse. It
   verifies complete, eligible teams before committing the normalized members
   and seeding the bracket in the same transaction.
-- Before inserting commitments the service reads the normalized roster for
-  the locked tournament and run in a common table expression. The same
-  statement counts distinct users and checks whether any ID in the roster
-  array has an active commitment overlapping the tournament period. An empty
-  roster counts as zero. A count mismatch aborts. Any overlap, including a
-  commitment for this run, takes the existing conflict and partial repair
-  path. Otherwise the ordered insert must return the expected count.
+- Under these locks one PostgreSQL statement materializes the normalized
+  roster for the tournament and assignment run once. It counts distinct
+  users and uses `INTERSECT` to check their IDs against active commitments
+  overlapping the tournament period. Only a matching count and no overlap
+  allow rows into the insert, ordered by user ID. An empty roster yields
+  zero users and zero inserts. A roster count mismatch aborts the transaction.
+  On overlap the statement inserts nothing. The service then verifies each
+  existing commitment against the tournament, run and team, rejects conflicts
+  and fills only missing commitments on a matching partial roster. On the
+  ordinary path an unexpected insert count also aborts the transaction.
 - Migration `20261226_0059` adds `ends_on` to tournaments and their catalog
   projection. PostgreSQL generates the tournament's `commitment_period`
   daterange from the [Moscow calendar rules](product-reference.md#tournament-contract).
@@ -188,8 +191,30 @@ evaluating validators or sharing another build. Invite-bearing requests
 bypass the public workspace snapshot and incur the bearer rate limit once
 per request. A second interruption uses one uncached,
 read-only PostgreSQL repeatable-read snapshot for authorization and response
-without locking the tournament row or publishing snapshot data. Roster and
-status changes retain their eager projection refresh.
+without locking the tournament row or publishing snapshot data.
+
+Roster and status changes refresh their selected projections eagerly after
+commit. Publication and lock build teams, workspace detail, bracket summary
+and full bracket together. Ordered team and match columns feed the shared
+serializers. The member query reads slots in team and slot order, pairing
+roster rank and role with live user and profile names. Avatar URLs use the
+same batched media descriptors and fallback rules as an uncached read.
+Summary-only refreshes skip members and profiles. Shared projections carry
+no manager privileges. Profile access and catalog refreshes remain separate.
+
+The refresh discards a build if the PostgreSQL version changes or the
+tournament disappears during collection. It releases the connection before
+encoding the projections and awaiting Redis. A nontransactional pipeline
+batches multiple writes, each with its own revision check. A newer cached
+revision wins independently for each key. A failed write leaves successful
+writes intact. After a partial failure or outage the next authorized reader
+rebuilds missing or stale data from PostgreSQL. Cache failure cannot undo
+the committed mutation.
+
+Request logs sum `redis_read_model_set_ms` across write events. The first
+key's event carries the elapsed batch time once, including failed attempts.
+Each key retains its own outcome. The lifecycle pipeline timer already covers
+the shared wait, so the two measurements overlap.
 
 Standalone `GET /api/v1/tournaments/{slug}/bracket?teams_view=summary` negotiates
 gzip after authorization. Identity and gzip share a weak structural ETag
@@ -341,22 +366,18 @@ claim that the retained production baseline has already changed.
 For [isolated tournament load](isolated-tournament-load.md), the first
 roster lock labels selected SQL statements with fixed execution options.
 These identify the assignment run, frozen snapshot, user locks, eligibility,
-captain entries, teams, members, date guard, commitment insertion and match
-locks. A label covers the timed statement only. Unlabelled work, including
+captain entries, teams, members, commitment activation and match locks.
+The single `activate` label covers the roster count, date check and
+conditional insert together. Unlabelled work, including
 automatic ORM flushes, stays separate. The labels carry no SQL text,
 parameters or identifiers.
 
-The [isolated guard comparison](https://github.com/StrayForest/old_sparky/actions/runs/52029612578/job/160872639439)
-completed before a later bracket read failed. With 8,960 active commitments
-including the checked roster, the array query had the lowest mean at all four
-widths. At width 20 the outer join, intersection and array averaged 2,009.41,
-61.57 and 40.32 ms respectively. The array maximum was 341.04 ms versus
-148.36 ms for intersection. Before any locks, outer join and array means
-were 2.80 and 3.18 ms at width 1, 4.40 and 4.68 ms at 5, 17.97 and 22.49 ms
-at 10, and 13.21 and 12.63 ms at 20. The actual first-lock guard averaged
-42.62 ms with the outer join. The [separate synthetic comparison](isolated-tournament-load.md)
-excludes this tournament to model 8,512 other commitments with no matching
-player. None of these query timings establishes end-to-end lock latency.
+The [isolated comparisons](isolated-tournament-load.md#full-wave-diagnostics)
+keep read-only outer join, intersection and array checks separate from
+activation. The rollback-only activation baseline uses the array check
+labelled `guard` before a separate insert. Only that baseline produces
+separate check and insert timings. Guard timings alone cannot establish
+end-to-end lock latency.
 
 The bounded authenticated-read admission controller is process-local and
 disabled in the baseline. When explicitly enabled for an A/B, it admits only

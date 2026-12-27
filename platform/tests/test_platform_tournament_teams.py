@@ -10,7 +10,8 @@ from time import perf_counter
 from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import Select, String, any_, cast, delete, event, func, select, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import with_loader_criteria
@@ -55,7 +56,7 @@ from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
 
 def _assignment_guards(run, *, other_only: bool = False):
-    source = player_commitments._assignment_roster(run)
+    source = player_commitments._assignment_roster(run.tournament_id, run.id)
     original = source.subquery()
     outer = (
         select(
@@ -77,10 +78,11 @@ def _assignment_guards(run, *, other_only: bool = False):
         player_commitments.commitment_overlaps(PlayerTournamentCommitment, run.tournament_id),
     )
     size = select(func.count(func.distinct(roster.c.user_id))).scalar_subquery()
+    user_ids = cast(select(func.array_agg(roster.c.user_id)).scalar_subquery(), ARRAY(String(36)))
     statements = {
         "outer": outer,
         "intersect": select(size, users.intersect(active).exists()),
-        "array": player_commitments._assignment_guard(run),
+        "array": select(size, active.where(PlayerTournamentCommitment.user_id == any_(user_ids)).exists()),
     }
     if other_only:
         # Simulate the last uncommitted roster on the read-only post-lock
@@ -90,6 +92,24 @@ def _assignment_guards(run, *, other_only: bool = False):
         )
         return {key: stmt.options(other) for key, stmt in statements.items()}
     return statements
+
+
+def assignment_activation_statements(
+    run, *, activated_at: datetime, member_count: int
+) -> dict[str, tuple[Select, ...]]:
+    """Build the two activation arms for disposable, rollback-only comparisons.
+
+    The baseline insert requires a successful (member_count, False) guard.
+    The fused statement returns (roster_size, has_overlap, inserted_count).
+    """
+    guard = _assignment_guards(run)["array"].execution_options(assignment_lock_stage="guard")
+    roster = player_commitments._assignment_roster(run.tournament_id, run.id).subquery()
+    inserted = player_commitments._assignment_insert(roster, activated_at).returning(
+        PlayerTournamentCommitment.id
+    ).cte()
+    count = select(func.count()).select_from(inserted).execution_options(assignment_lock_stage="activate")
+    fused = player_commitments._assignment_activation(run, activated_at=activated_at, member_count=member_count)
+    return {"baseline": (guard, count), "fused": (fused,)}
 
 
 async def compare_assignment_guards(
@@ -541,11 +561,34 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                     self.assertEqual(count, 7, arm)
                     self.assertEqual(conflict, overlaps if arm == "outer" else bool(overlaps), arm)
 
-            # An empty roster has a NULL array. It cannot match any commitment.
+            # Empty rosters cannot match any commitment or insert a row.
             missing = SimpleNamespace(id=new_uuid(), tournament_id=tournament_id)
-            self.assertEqual((await session.execute(
-                player_commitments._assignment_guard(missing)
-            )).one(), (0, False))
+            for statement in _assignment_guards(missing).values():
+                self.assertEqual((await session.execute(statement)).one(), (0, False))
+            empty = player_commitments._assignment_activation(missing, activated_at=now, member_count=0)
+            self.assertEqual((await session.execute(empty)).one(), (0, False, 0))
+
+            arms = assignment_activation_statements(run, activated_at=now, member_count=7)
+            self.assertEqual(set(arms), {"baseline", "fused"})
+            for arm, statements in arms.items():
+                with self.subTest(activation=arm):
+                    savepoint = await session.begin_nested()
+                    if arm == "baseline":
+                        guard, count = statements
+                        self.assertEqual((await session.execute(guard)).one(), (7, False))
+                        self.assertEqual((await session.execute(count)).one(), (7,))
+                    else:
+                        (fused,) = statements
+                        self.assertEqual((await session.execute(fused)).one(), (7, False, 7))
+                    await check(7)
+                    await savepoint.rollback()
+                    await check(0)
+
+            with self.assertRaisesRegex(TournamentWorkflowError, "does not match"):
+                await activate_materialized_assignment(
+                    session, run_row=run, activated_at=now, member_count=6,
+                )
+            await check(0)
 
             # Two one-day commitments for one member on January 2 and 4 in
             # Moscow. Both overlap an unscheduled tournament.
@@ -578,6 +621,8 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                 team_id="1", team_name="The Normalized Five", activated_at=now,
             ))
             await check(0, other_only=True)
+            await check(1)
+            self.assertEqual((await session.execute(arms["fused"][0])).one(), (7, True, 0))
             await check(1)
             self.assertEqual(await activate_materialized_assignment(
                 session, run_row=run, activated_at=now, member_count=7,
@@ -793,7 +838,12 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
         ]
         self.assertEqual(len(activation), 1)
         sql, binds = activation[0]
-        self.assertIn("platform.tournament_team_members", sql)
+        self.assertEqual(sql.count("from platform.tournament_team_members"), 1)
+        self.assertIn("intersect", sql)
+        self.assertFalse(any(
+            "from platform.player_tournament_commitments" in query and "count(distinct(" in query
+            for query, _, _ in statements if query != sql
+        ))
         self.assertIn("gen_random_uuid()", sql)
         self.assertLessEqual(binds, 4)
 

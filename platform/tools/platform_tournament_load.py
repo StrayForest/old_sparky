@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import asynccontextmanager, contextmanager, ExitStack, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import math
 import os
 from pathlib import Path
@@ -492,6 +493,244 @@ async def compare_guards(tournament_ids, diagnostics, *, after_lock):
             await cohort("other")
 
 
+def activation_plan_summary(plan, *, inserted):
+    """Keep SQL, plan expressions, object names and bound values private."""
+    def metric(row, key):
+        value = row[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value < 1e15:
+            raise RuntimeError("Invalid activation plan metric")
+        return value
+
+    document, = plan
+    root = document["Plan"]
+    pending = [root]
+    scans = []
+    for _ in range(128):
+        if not pending:
+            break
+        node = pending.pop()
+        pending.extend(node.get("Plans", []))
+        if node.get("Relation Name") == "player_tournament_commitments" and node["Node Type"] != "ModifyTable":
+            scans.append("/".join(str(metric(node, key)) for key in ("Plan Rows", "Actual Rows", "Actual Loops")))
+    triggers = document.get("Triggers", [])
+    if pending or len(triggers) > 16:
+        raise RuntimeError("Oversized activation plan")
+    totals = []
+    for label, name in (
+        ("all", None),
+        ("0041", "trg_player_tournament_commitments_assignment_tournament"),
+        ("0059", "trg_player_commitment_period"),
+    ):
+        rows = [t for t in triggers if name is None or t["Trigger Name"] == name]
+        calls = sum(metric(t, "Calls") for t in rows)
+        if name and calls != inserted:
+            raise RuntimeError("Unexpected activation trigger count")
+        totals.append(f"{label} {calls}/{sum(metric(t, 'Time') for t in rows):.3f}")
+    buffers = "/".join(str(metric(root, key)) for key in (
+        "Shared Hit Blocks", "Shared Read Blocks", "Shared Dirtied Blocks", "Temp Written Blocks",
+    ))
+    return (
+        f"cost {metric(root, 'Total Cost')}, execution ms {metric(document, 'Execution Time')}, "
+        f"buffers hit/read/dirtied/temp-written {buffers}, commitment scans estimate/actual/loops "
+        f"{', '.join(scans) or 'none'}, trigger calls/ms {', '.join(totals)}"
+    )
+
+
+async def _explain_activation(db, statement, *, inserted):
+    # Compile only the fixed SQLAlchemy arms below. Keep asyncpg positional
+    # binds separate, including the timestamp and repeated tournament ID.
+    connection = await db.connection()
+    compiled = statement.compile(dialect=connection.dialect)
+    if not compiled.positiontup or compiled.post_compile_params or compiled.literal_execute_params:
+        raise RuntimeError("Unexpected activation plan bindings")
+    params = compiled.params
+    result = await connection.exec_driver_sql(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + str(compiled),
+        tuple(params[key] for key in compiled.positiontup),
+    )
+    return activation_plan_summary(result.scalar_one(), inserted=inserted)
+
+
+@asynccontextmanager
+async def _rollback_probe(checkouts=None):
+    from sqlalchemy import text
+    from python_packages.platform_infra.db import session_factory
+
+    async with session_factory()() as db:
+        try:
+            if checkouts is not None:
+                before = time.monotonic()
+                await db.connection()
+                checkouts.append((time.monotonic() - before) * 1000)
+            await db.execute(text("SET LOCAL statement_timeout = '15s'"))
+            yield db
+        finally:
+            await db.rollback()
+
+
+async def _published_runs(db, tournament_ids):
+    from sqlalchemy import text
+
+    result = await db.execute(text("""
+        SELECT a.id, t.id AS tournament_id, t.organizer_user_id, t.bracket_revision
+        FROM platform.tournaments t LEFT JOIN platform.tournament_deadlock_assignment_runs a
+          ON a.tournament_id = t.id AND a.status = 'published'
+        ORDER BY t.id
+    """))
+    runs = result.all()
+    counts = (await db.execute(text("""
+        SELECT (SELECT count(*) FROM platform.player_tournament_commitments),
+               (SELECT count(*) FROM platform.tournament_matches),
+               count(*), count(DISTINCT user_id) FROM platform.tournament_team_members
+    """))).one()
+    members = FULL.tournaments * FULL.teams * 7
+    if (
+        len(runs) != FULL.tournaments or len(tournament_ids) != FULL.tournaments
+        or {row.tournament_id for row in runs} != set(tournament_ids)
+        or len(set(tournament_ids)) != FULL.tournaments
+        or any(not row.id or not row.organizer_user_id or row.bracket_revision != 0 for row in runs)
+        or counts != (0, 0, members, members)
+    ):
+        raise RuntimeError("Unexpected published rollback fixture")
+    return runs
+
+
+async def _verify_activations(db, expected):
+    from sqlalchemy import text
+
+    result = await db.execute(text("""
+        SELECT tournament_id, count(*), count(*) FILTER (WHERE released_at IS NULL)
+        FROM platform.player_tournament_commitments GROUP BY tournament_id
+    """))
+    size = FULL.teams * 7
+    if {key: (total, active) for key, total, active in result.all()} != dict.fromkeys(expected, (size, size)):
+        raise RuntimeError("Unexpected activation rollback population")
+
+
+async def _compare_activation_arms(db, runs, diagnostics):
+    from tests.test_platform_tournament_teams import assignment_activation_statements
+
+    size = FULL.teams * 7
+    now = datetime.now(UTC)
+    target, *others = runs
+    arms = assignment_activation_statements(target, activated_at=now, member_count=size)
+    guard, insert = arms["baseline"]
+    fused, = arms["fused"]
+    peers = []
+    for populated in (False, True):
+        if populated:
+            for run in others:
+                statement, = assignment_activation_statements(run, activated_at=now, member_count=size)["fused"]
+                if (await db.execute(statement)).one() != (size, False, size):
+                    raise RuntimeError("Unexpected peer activation")
+                peers.append(run.tournament_id)
+        label = f"Activation with {len(peers) * size} peer commitments"
+        # EXPLAIN ANALYZE performs writes too. Give every arm a new
+        # savepoint and verify rollback outside the measured interval.
+        for arm in ("baseline", "fused", "fused", "baseline", "plan-baseline", "plan-fused"):
+            savepoint = await db.begin_nested()
+            try:
+                await _verify_activations(db, peers)
+                start = time.monotonic()
+                if arm in {"baseline", "plan-baseline"}:
+                    if (await db.execute(guard)).one() != (size, False):
+                        raise RuntimeError("Unexpected baseline activation guard")
+                    guarded = time.monotonic()
+                    if arm == "plan-baseline":
+                        guard_plan = await _explain_activation(db, guard, inserted=0)
+                        detail = f"guard {guard_plan}. Insert " + await _explain_activation(db, insert, inserted=size)
+                    else:
+                        if (await db.execute(insert)).one() != (size,):
+                            raise RuntimeError("Incomplete baseline activation")
+                        end = time.monotonic()
+                        detail = (
+                            f"guard/insert/combined ms {(guarded - start)*1000:.3f}/"
+                            f"{(end - guarded)*1000:.3f}/{(end - start)*1000:.3f}"
+                        )
+                elif arm == "plan-fused":
+                    detail = await _explain_activation(db, fused, inserted=size)
+                else:
+                    if (await db.execute(fused)).one() != (size, False, size):
+                        raise RuntimeError("Incomplete fused activation")
+                    detail = f"combined ms {(time.monotonic() - start)*1000:.3f}"
+                await _verify_activations(db, [*peers, target.tournament_id])
+            finally:
+                await savepoint.rollback()
+            await _verify_activations(db, peers)
+            diagnostics.append(f"{label}, {arm}, {detail}.")
+
+
+async def _service_locks(runs, width, diagnostics):
+    from sqlalchemy import text
+    from apps.platform_api.app.services.tournament_workflow import finalize_deadlock_assignment_with_commitments
+    from python_packages.platform_infra.config import get_settings
+    from python_packages.platform_infra.models import Tournament, TournamentDeadlockAssignmentRun
+    from tools.platform_production_qa import cpu_percentages, read_cpu_totals
+
+    if width > get_settings().platform_db_pool_size or len(runs) % width:
+        raise RuntimeError("Cannot synchronize service lock width")
+    barrier = asyncio.Barrier(width)
+    durations, checkouts, rollbacks = [], [], []
+
+    async def lock(row):
+        async with _rollback_probe(checkouts) as db:
+            tournament = await db.get(Tournament, row.tournament_id)
+            run = await db.get(TournamentDeadlockAssignmentRun, row.id)
+            async with asyncio.timeout(15):
+                await barrier.wait()
+            start = time.monotonic()
+            outcome = await finalize_deadlock_assignment_with_commitments(
+                db, tournament=tournament, run_row=run,
+                actor_user_id=row.organizer_user_id, now=datetime.now(UTC),
+            )
+            await db.flush()
+            durations.append((time.monotonic() - start) * 1000)
+            state = (await db.execute(text("""
+                SELECT t.bracket_revision, a.status,
+                       (SELECT count(*) FROM platform.player_tournament_commitments c
+                        WHERE c.assignment_run_id = a.id AND c.tournament_id = t.id AND c.released_at IS NULL),
+                       (SELECT count(*) FROM platform.tournament_matches m WHERE m.tournament_id = t.id)
+                FROM platform.tournaments t JOIN platform.tournament_deadlock_assignment_runs a ON t.id = a.tournament_id
+                WHERE t.id = :cup AND a.id = :run
+            """), {"cup": row.tournament_id, "run": row.id})).one()
+            if outcome != (False, ()) or state != (1, "locked", FULL.teams * 7, FULL.teams - 1):
+                raise RuntimeError("Incomplete service lock")
+            end = time.monotonic()
+        rollbacks.append((time.monotonic() - end) * 1000)
+
+    system = read_cpu_totals()
+    start, cpu = time.monotonic(), time.process_time()
+    for offset in range(0, len(runs), width):
+        async with asyncio.TaskGroup() as group:
+            for row in runs[offset:offset + width]:
+                group.create_task(lock(row))
+    elapsed, cpu_ms = time.monotonic() - start, (time.process_time() - cpu) * 1000
+    cores = cpu_percentages(system, read_cpu_totals()).values()
+    busy = f"{sum(cores) / len(cores):.2f}%" if cores else "unavailable"
+    if len(rollbacks) != FULL.tournaments:
+        raise RuntimeError("Incomplete service rollback wave")
+    async with _rollback_probe() as db:
+        if await _published_runs(db, [run.tournament_id for run in runs]) != runs:
+            raise RuntimeError("Published runs changed during rollback")
+    diagnostics.append(
+        f"Service locks width {width}, {len(durations)} verified, elapsed {elapsed:.3f}s, "
+        f"runner process CPU {cpu_ms:.2f}ms, host mean CPU {busy}. Checkout ms {latency_summary(checkouts)}. "
+        f"Service through flush ms {latency_summary(durations)}. Rollback and close ms {latency_summary(rollbacks)}."
+    )
+
+
+async def compare_activations(tournament_ids, diagnostics):
+    async with asyncio.timeout(240):
+        async with _rollback_probe() as db:
+            runs = await _published_runs(db, tournament_ids)
+            await _compare_activation_arms(db, runs, diagnostics)
+        async with _rollback_probe() as db:
+            if await _published_runs(db, tournament_ids) != runs:
+                raise RuntimeError("Published runs changed during activation comparison")
+        for width in (1, 5, 10, 20):
+            await _service_locks(runs, width, diagnostics)
+
+
 @dataclass
 class BracketStep:
     rate: int
@@ -613,11 +852,13 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             if shape != FULL:
                 return await super().lifecycle_lock_wave(tournaments, lock, bounded_map, read_detail, tournament_users)
             remaining = len(tournaments)
-            durations, checked = [], set()
+            post_durations, durations, checked = [], [], set()
 
             async def lock_then_read(tournament):
                 nonlocal remaining
+                start = time.monotonic()
                 result = await lock(tournament)
+                post_durations.append((time.monotonic() - start) * 1000)
                 remaining -= 1
                 if result["payload"].get("status") == "locked":
                     # Leave the first user for the authoritative roster check.
@@ -639,6 +880,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 if isinstance(result, BaseException):
                     raise result
             self.diagnostics.append(
+                f"Lock POSTs {len(post_durations)}, interval ms {latency_summary(post_durations)}. "
                 f"Detail reads started while other lock responses were outstanding: {len(checked)}. "
                 f"Validated-read interval ms {latency_summary(durations)}."
             )
@@ -755,6 +997,8 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     self.tournament_ids, self.diagnostics,
                     after_lock=name == "post_assignment_detail_read",
                 )
+                if name == "assignment_lock":
+                    await compare_activations(self.tournament_ids, self.diagnostics)
             failures = TransportFailures()
             server.begin(name)
             started = time.monotonic()

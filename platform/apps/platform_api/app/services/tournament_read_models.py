@@ -9,11 +9,17 @@ from time import perf_counter
 from typing import Any, Literal, TypeVar
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.platform_api.app.api.schemas import TournamentBracketResponse, TournamentBracketTeamResponse
+from apps.platform_api.app.services.bracket_projection import (
+    load_bracket_matches,
+    load_bracket_roster_rows,
+    load_bracket_summary_rows,
+)
 from apps.platform_api.app.services.tournament_versions import tournament_state_version
 from python_packages.platform_infra.db import release_db_connection, session_factory
 from python_packages.platform_infra.models import Tournament
@@ -29,6 +35,7 @@ ReadModelKind = Literal[
     "bracket_full",
 ]
 ReadModelT = TypeVar("ReadModelT", bound=BaseModel)
+_TEAM_LIST = TypeAdapter(list[TournamentBracketTeamResponse])
 
 
 class TournamentViewChanged(Exception):
@@ -168,6 +175,19 @@ async def _redis_get(
         return None, get_ms, False
 
 
+def _cas_args(
+    tournament_id: str, model: ReadModelKind, revision: int, payload: bytes,
+) -> tuple[str, int, str, str, bytes, str]:
+    return (
+        _SET_IF_NEWER_SCRIPT,
+        1,
+        read_model_key(tournament_id, model),
+        str(int(revision)),
+        _encode_envelope(revision=revision, payload=payload),
+        str(READ_MODEL_SAFETY_TTL_SECONDS),
+    )
+
+
 async def _redis_set_if_newer(
     *,
     tournament_id: str,
@@ -175,21 +195,10 @@ async def _redis_set_if_newer(
     revision: int,
     payload: bytes,
 ) -> tuple[bool, float]:
-    key = read_model_key(tournament_id, model)
-    envelope = _encode_envelope(revision=revision, payload=payload)
     started_at = perf_counter()
     client = redis_client(decode_responses=False, shared=True)
     try:
-        stored = bool(
-            await client.eval(
-                _SET_IF_NEWER_SCRIPT,
-                1,
-                key,
-                str(int(revision)),
-                envelope,
-                str(READ_MODEL_SAFETY_TTL_SECONDS),
-            )
-        )
+        stored = bool(await client.eval(*_cas_args(tournament_id, model, revision, payload)))
         set_ms = (perf_counter() - started_at) * 1000
         record_redis_read_model_event(
             model=model,
@@ -215,6 +224,52 @@ async def _redis_set_if_newer(
             revision=revision,
         )
         return False, set_ms
+
+
+async def _publish_projections(
+    tournament_id: str, revision: int, values: dict[ReadModelKind, Any],
+) -> None:
+    """Keep a separate revision guard for each key in one bounded round trip."""
+    payloads = {
+        model: _TEAM_LIST.dump_json(value) if model == "teams" else _serialize_payload(value)
+        for model, value in values.items()
+    }
+    if len(payloads) == 1:
+        model, payload = next(iter(payloads.items()))
+        await _redis_set_if_newer(
+            tournament_id=tournament_id, model=model, revision=revision, payload=payload,
+        )
+        return
+
+    started_at = perf_counter()
+    try:
+        client = redis_client(decode_responses=False, shared=True)
+        async with client.pipeline(transaction=False) as pipeline:
+            for model, payload in payloads.items():
+                pipeline.eval(*_cas_args(tournament_id, model, revision, payload))
+            results = await pipeline.execute(raise_on_error=False)
+    except _REDIS_UNAVAILABLE as exc:
+        # A dropped connection leaves individual results unknown. A missing
+        # or stale projection is rebuilt by the next authorized reader.
+        results = [exc] * len(payloads)
+
+    # Request logs sum SET time across events. Carry the whole batch on the
+    # first outcome without adding a synthetic key or another lifecycle span.
+    batch_set_ms = (perf_counter() - started_at) * 1000
+    for (model, payload), result in zip(payloads.items(), results, strict=True):
+        if isinstance(result, Exception):
+            outcome = "error"
+            logger.warning(
+                "Redis read-model SET failed model=%s tournament_id=%s error=%s",
+                model, tournament_id, type(result).__name__,
+            )
+        else:
+            outcome = "write" if result else "stale_write_skipped"
+        record_redis_read_model_event(
+            model=model, outcome=outcome, set_ms=batch_set_ms,
+            payload_bytes=len(payload), revision=revision,
+        )
+        batch_set_ms = 0.0
 
 
 async def read_model_read_or_build(
@@ -358,29 +413,35 @@ async def _build_selected_read_models_from_authoritative_db(
     """Build selected projections from one bounded team/match/profile load."""
 
     from apps.platform_api.app.api.routes import tournaments as tournament_routes
-    from apps.platform_api.app.api.schemas import TournamentBracketResponse
-    from apps.platform_api.app.services.tournament_teams import load_tournament_team_state
 
     selected_set = set(selected)
     needs_full_teams = bool(
         selected_set & {"teams", "workspace_detail", "bracket_full"}
     )
     needs_summary_teams = "bracket_summary" in selected_set
-    needs_teams = needs_full_teams or needs_summary_teams
-    team_rows = []
+    match_rows = []
     member_rows = []
     member_profiles: dict[str, Any] = {}
-    if needs_teams:
-        team_rows, member_rows = await load_tournament_team_state(
-            db_session,
-            tournament_id=tournament.id,
-            include_members=needs_full_teams,
+    if needs_full_teams:
+        team_rows, member_rows = await load_bracket_roster_rows(
+            db_session, tournament_id=tournament.id,
         )
-        if needs_full_teams and member_rows:
-            member_profiles = await tournament_routes.deadlock_assignment_member_profiles(
+        if member_rows:
+            member_profiles = await tournament_routes.resolve_bracket_member_profiles(
                 db_session,
-                member_rows,
+                [
+                    (row.user_id, row.handle, row.profile_display_name, row.user_display_name, row.avatar_asset_id)
+                    for row in member_rows
+                ],
             )
+        if selected_set & {"bracket_summary", "bracket_full"}:
+            match_rows = await load_bracket_matches(
+                db_session, tournament_id=tournament.id,
+            )
+    else:
+        match_rows, team_rows = await load_bracket_summary_rows(
+            db_session, tournament_id=tournament.id,
+        )
     full_teams = (
         tournament_routes.serialize_deadlock_bracket_teams(
             team_rows,
@@ -400,12 +461,6 @@ async def _build_selected_read_models_from_authoritative_db(
         if needs_summary_teams
         else []
     )
-    match_rows = []
-    if selected_set & {"bracket_summary", "bracket_full"}:
-        match_rows = await tournament_routes.tournament_matches_in_order(
-            db_session,
-            tournament_id=tournament.id,
-        )
     total_rounds = max((match.round_number for match in match_rows), default=1)
     bracket_status = "ready" if match_rows else "teams_ready" if team_rows else "pending"
     capabilities = tournament_routes.bracket_capabilities(
@@ -466,30 +521,24 @@ async def refresh_tournament_read_models(
             tournament = await db_session.scalar(
                 select(Tournament).where(Tournament.id == str(tournament_id))
             )
-            if tournament is None:
-                await delete_tournament_read_models(tournament_id, selected)
-                return
-            revision = tournament_state_version(tournament)
-            values = await _build_selected_read_models_from_authoritative_db(
-                db_session,
-                tournament=tournament,
-                selected=selected,
-            )
-            if await _current_version(db_session, tournament_id) != revision:
-                return
+            if tournament is not None:
+                revision = tournament_state_version(tournament)
+                values = await _build_selected_read_models_from_authoritative_db(
+                    db_session,
+                    tournament=tournament,
+                    selected=selected,
+                )
+                if await _current_version(db_session, tournament_id) != revision:
+                    return
         # All values are detached projections. Return the connection before
         # serializing large rosters and waiting for Redis.
-        for model, value in values.items():
-            payload = _serialize_payload(value)
-            await _redis_set_if_newer(
-                tournament_id=tournament_id,
-                model=model,
-                revision=revision,
-                payload=payload,
-            )
+        if tournament is None:
+            await delete_tournament_read_models(tournament_id, selected)
+        else:
+            await _publish_projections(tournament_id, revision, values)
     except Exception:
         logger.exception(
-            "Failed to open authoritative DB for tournament read-model refresh "
+            "Failed tournament read-model refresh "
             "tournament_id=%s models=%s",
             tournament_id,
             selected,

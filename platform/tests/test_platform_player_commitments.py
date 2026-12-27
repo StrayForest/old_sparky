@@ -8,17 +8,19 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError
 
 from apps.platform_api.app.services.player_commitments import (
     PlayerCommitmentConflict,
+    activate_materialized_assignment,
     active_commitments_by_user,
     create_assignment_commitments,
     ensure_commitment_dates_available,
     historical_assignment_roster_members,
     is_commitment_conflict,
+    lock_commitment_users,
     reactivate_team_commitments,
     reactivate_viable_tournament_commitments,
     reconcile_player_commitments,
@@ -343,10 +345,15 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
 
     async def test_concurrent_old_writers_cannot_double_book_the_final_day(self) -> None:
         users, tournaments, runs = await self._calendar_runs(overlap=True)
-        async with session_factory()() as first, session_factory()() as second:
+        async with session_factory()() as first, session_factory()() as second, session_factory()() as stale:
+            # Take an unlocked snapshot in a third session. Both legacy
+            # writers still compete at the default READ COMMITTED isolation.
+            await stale.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            run = await stale.get(TournamentDeadlockAssignmentRun, runs[1])
+            last_user = max(member.user_id for member in historical_assignment_roster_members(run))
             for index, db in enumerate((first, second)):
                 db.add(PlayerTournamentCommitment(
-                    user_id=users[0], tournament_id=tournaments[index],
+                    user_id=last_user, tournament_id=tournaments[index],
                     assignment_run_id=runs[index], team_id="1", team_name="Team 1",
                 ))
             await first.flush()
@@ -365,12 +372,31 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
 
             async with asyncio.timeout(15):
                 await asyncio.gather(compete(), finish())
+
+            # After the winning commit, take the usual locks. The stale
+            # snapshot misses the winner, forcing exclusion on the last row.
+            tournament = await stale.get(Tournament, tournaments[1], with_for_update=True)
+            await stale.refresh(run, with_for_update=True)
+            await lock_commitment_users(stale, users)
+            self.assertIsNone(await stale.scalar(select(PlayerTournamentCommitment.id).where(
+                PlayerTournamentCommitment.user_id == last_user,
+            )))
+            _, members = await materialize_assignment_run_teams(
+                stale, tournament=tournament, run_row=run,
+            )
+            self.assertEqual(len(members), 14)
+            with self.assertRaises(IntegrityError) as rejected:
+                await activate_materialized_assignment(
+                    stale, run_row=run, activated_at=datetime.now(UTC), member_count=len(members),
+                )
+            self.assertTrue(is_commitment_conflict(rejected.exception))
+            await stale.rollback()
         async with session_factory()() as db:
             self.assertEqual(
-                list(await db.scalars(select(PlayerTournamentCommitment.tournament_id).where(
-                    PlayerTournamentCommitment.user_id == users[0]
-                ))),
-                [tournaments[0]],
+                (await db.execute(select(
+                    PlayerTournamentCommitment.tournament_id, PlayerTournamentCommitment.user_id,
+                ).where(PlayerTournamentCommitment.tournament_id.in_(tournaments)))).all(),
+                [(tournaments[0], last_user)],
             )
 
     async def test_elimination_releases_immediately_and_reopen_cannot_displace_a_new_roster(self) -> None:

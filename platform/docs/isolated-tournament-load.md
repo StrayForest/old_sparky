@@ -119,7 +119,8 @@ to four detail reads for its own tournament while peer locks remain
 outstanding. Check the same team and member counts as in the later detail
 phase and skip only those validated users there. The first viewer stays
 in the later phase for the roster check. The lock HTTP totals include
-these reads, while the API lock sample excludes them. The separate read
+these reads. Use the separate lock POST intervals for client lock latency.
+The API lock sample excludes the detail reads. The separate read
 intervals show overlap with outstanding client calls. They cannot establish
 simultaneous SQL execution.
 
@@ -141,6 +142,50 @@ conflict. This approximates a large population without a match. Keep it
 separate from first-lock measurements. Both post-lock cohorts share one
 240-second timeout. A mismatch, 15-second statement timeout or 240-second
 boundary timeout fails the wave. These queries measure the guard alone.
+
+### Rollback comparisons before the lock POSTs
+
+After the published guard comparison, verify all 20 published runs at
+revision zero, 8,960 distinct roster members and no matches or commitments.
+Use only the disposable workflow above. The following probes execute writes.
+
+1. Compare two activation paths for one published roster inside a single
+   transaction. A checks the original array guard before the separate insert.
+   B checks intersecting users and inserts from the same materialized roster
+   in one statement. Read the A/B/B/A intervals in order. Compare A's combined
+   interval with B. Repeat after activating the 19 other rosters in the same
+   transaction. Those 8,512 peer commitments are visible to the target
+   without an extra tournament filter.
+2. Read the separate `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` measurements
+   for each population. Every timing or plan arm has its own savepoint.
+   Require 448 inserted rows, roll back each savepoint and verify the peer
+   counts before continuing. The summary includes estimated cost, execution
+   time, buffer counts, commitment scan rows and loops, and trigger calls and
+   time. The total includes the assignment check (`0041`) and period trigger
+   (`0059`). Each must fire 448 times per insert. Plans and parameters stay
+   private. Roll back the transaction including the peers.
+3. Exercise the lock service through flush for all 20 tournaments at each
+   batch width of 1, 5, 10 and 20. Each task checks out an independent
+   session and preloads the parents before the batch starts together.
+   Require no rebalancing or unavailable players, 448 active commitments,
+   63 matches and a locked assignment at bracket revision 1. Roll back every
+   session. The separate [integration test](../tests/test_platform_tournament_teams.py)
+   checks each commitment against the published player and team identities.
+   Compare service times separately from checkout and rollback. The elapsed
+   batch series includes setup and verification. Runner process CPU covers
+   the driver and in-process service. Host mean CPU uses all cores and
+   includes PostgreSQL and other workloads.
+
+After the direct comparison and after each width, a new session must see
+the original published runs and initial counts. Any mismatch, failed task,
+15-second statement or synchronization timeout, or 240-second overall probe
+timeout stops the wave before real lock POSTs. Inspect the failed phase and
+residual counts after cleanup and use a fresh run for corrections.
+Rollback can leave warm pages, dead tuples and WAL. These measurements omit
+HTTP, commit and post-commit refresh costs. Use the actual HTTP wave to
+assess the complete operation.
+
+### HTTP lock and bracket diagnostics
 
 The test API also reports each real lock's first 64 cursor durations by
 completion ordinal and allowlisted SQLAlchemy execution label. Treat

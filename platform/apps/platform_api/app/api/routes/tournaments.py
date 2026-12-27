@@ -125,6 +125,8 @@ from apps.platform_api.app.services.media import (
     upload_size_hint,
 )
 from apps.platform_api.app.services.bracket_projection import (
+    BracketRosterMember,
+    BracketRosterTeam,
     BracketSummaryMatch,
     BracketSummaryTeam,
     load_bracket_summary_rows,
@@ -2280,7 +2282,14 @@ async def deadlock_assignment_member_profiles(
             .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
             .where(User.id.in_(user_ids))
         )
-    ).all()
+    ).tuples().all()
+    return await resolve_bracket_member_profiles(db_session, rows)
+
+
+async def resolve_bracket_member_profiles(
+    db_session: AsyncSession,
+    rows: Sequence[tuple[str, str | None, str | None, str, str | None]],
+) -> dict[str, TournamentTeamMemberProfile]:
     media_descriptors = await load_media_descriptors(
         db_session,
         tuple(row[4] for row in rows),
@@ -2304,8 +2313,8 @@ async def deadlock_assignment_member_profiles(
 
 
 def serialize_deadlock_bracket_teams(
-    teams: Sequence[TournamentTeam | BracketSummaryTeam],
-    team_members: Sequence[TournamentTeamMember],
+    teams: Sequence[TournamentTeam | BracketSummaryTeam | BracketRosterTeam],
+    team_members: Sequence[TournamentTeamMember | BracketRosterMember],
     *,
     include_members: bool = True,
     member_profiles: dict[str, TournamentTeamMemberProfile] | None = None,
@@ -2323,7 +2332,7 @@ def serialize_deadlock_bracket_teams(
     )
     team_by_id = {str(team.team_key).strip(): team for team in teams}
     ordered_teams = [team_by_id[seeded.team_id] for seeded in strength_order]
-    members_by_team: dict[str, list[TournamentTeamMember]] = {}
+    members_by_team: dict[str, list[TournamentTeamMember | BracketRosterMember]] = {}
     for member in team_members:
         members_by_team.setdefault(str(member.team_id), []).append(member)
     resolved_member_profiles = member_profiles or {}

@@ -1,4 +1,4 @@
-"""Read only the match and team columns used by a roster-free bracket."""
+"""Ordered column projections for bracket summaries and roster refreshes."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ from typing import NamedTuple
 from sqlalchemy import bindparam, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from python_packages.platform_infra.models import TournamentMatch, TournamentTeam
+from python_packages.platform_infra.models import (
+    PlayerProfile,
+    TournamentMatch,
+    TournamentTeam,
+    TournamentTeamMember,
+    User,
+)
 
 
 class BracketSummaryMatch(NamedTuple):
@@ -37,6 +43,27 @@ class BracketSummaryTeam(NamedTuple):
     starter_average_strength: float
 
 
+class BracketRosterTeam(NamedTuple):
+    team_key: str
+    name: str
+    captain_user_id: str | None
+    starter_strength: float
+    starter_average_strength: float
+    id: str
+
+
+class BracketRosterMember(NamedTuple):
+    team_id: str
+    user_id: str
+    roster_role: str
+    rank: str | None
+    subrank: int | None
+    handle: str | None
+    profile_display_name: str | None
+    user_display_name: str
+    avatar_asset_id: str | None
+
+
 # The tuples are the column allowlists and define the result order. Preserve
 # the ordering of the full loaders, including the team seed tie-breakers.
 _MATCHES = (
@@ -49,6 +76,49 @@ _TEAMS = (
     .where(TournamentTeam.tournament_id == bindparam("summary_tournament_id"))
     .order_by(TournamentTeam.team_key, TournamentTeam.id)
 )
+_ROSTER_TEAMS = _TEAMS.add_columns(TournamentTeam.id)
+# The composite member FK scopes team IDs to this tournament. Gameplay
+# belongs to the roster, while identity and media remain live.
+_MEMBERS = (
+    select(
+        TournamentTeamMember.team_id,
+        TournamentTeamMember.user_id,
+        TournamentTeamMember.roster_role,
+        TournamentTeamMember.rank,
+        TournamentTeamMember.subrank,
+        PlayerProfile.handle,
+        PlayerProfile.display_name,
+        User.display_name,
+        PlayerProfile.avatar_asset_id,
+    )
+    .select_from(TournamentTeamMember)
+    .join(User, User.id == TournamentTeamMember.user_id)
+    .outerjoin(PlayerProfile, PlayerProfile.user_id == User.id)
+    .where(TournamentTeamMember.tournament_id == bindparam("summary_tournament_id"))
+    .order_by(TournamentTeamMember.team_id, TournamentTeamMember.slot_number)
+)
+
+
+async def load_bracket_roster_rows(
+    db_session: AsyncSession,
+    *,
+    tournament_id: str,
+) -> tuple[list[BracketRosterTeam], list[BracketRosterMember]]:
+    params = {"summary_tournament_id": tournament_id}
+    teams = [BracketRosterTeam(*row) for row in await db_session.execute(_ROSTER_TEAMS, params)]
+    if not teams:
+        return [], []
+    members = await db_session.execute(_MEMBERS, params)
+    return teams, [BracketRosterMember(*row) for row in members]
+
+
+async def load_bracket_matches(
+    db_session: AsyncSession,
+    *,
+    tournament_id: str,
+) -> list[BracketSummaryMatch]:
+    matches = await db_session.execute(_MATCHES, {"summary_tournament_id": tournament_id})
+    return [BracketSummaryMatch(*row) for row in matches]
 
 
 async def load_bracket_summary_rows(
@@ -57,6 +127,6 @@ async def load_bracket_summary_rows(
     tournament_id: str,
 ) -> tuple[list[BracketSummaryMatch], list[BracketSummaryTeam]]:
     params = {"summary_tournament_id": tournament_id}
-    matches = await db_session.execute(_MATCHES, params)
+    matches = await load_bracket_matches(db_session, tournament_id=tournament_id)
     teams = await db_session.execute(_TEAMS, params)
-    return [BracketSummaryMatch(*row) for row in matches], [BracketSummaryTeam(*row) for row in teams]
+    return matches, [BracketSummaryTeam(*row) for row in teams]

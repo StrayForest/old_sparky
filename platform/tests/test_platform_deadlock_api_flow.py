@@ -1267,6 +1267,27 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertEqual(published_run_payload["status"], "published")
 
+        async def check_eager_roster(manager_bracket: dict) -> None:
+            # The first viewer after each commit must see the same ordered,
+            # complete roster as the organizer's uncached PostgreSQL read.
+            with patch.object(
+                tournament_routes, "load_tournament_team_state",
+                wraps=tournament_routes.load_tournament_team_state,
+            ) as fallback:
+                viewer = self._assert_status(
+                    await players[1]["client"].get(f"/api/v1/tournaments/{slug}/bracket"),
+                    200,
+                )
+            fallback.assert_not_awaited()
+            self.assertFalse(viewer["can_manage"])
+            self.assertFalse(viewer["capabilities"]["can_manage"])
+            for field in ("status", "revision", "teams", "matches"):
+                self.assertEqual(viewer[field], manager_bracket[field])
+
+        await check_eager_roster(self._assert_status(
+            await organizer["client"].get(f"/api/v1/tournaments/{slug}/bracket"), 200,
+        ))
+
         participant_state_payload = self._assert_status(
             await players[1]["client"].get(f"/api/v1/tournaments/{slug}/deadlock/auto-assignment"),
             200,
@@ -1385,6 +1406,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         )
         self.assertEqual(bracket_payload["status"], "ready")
         self.assertEqual(bracket_payload["revision"], 1)
+        await check_eager_roster(bracket_payload)
         self.assertEqual(len(bracket_payload["teams"]), 2)
         self.assertGreater(len(bracket_payload["teams"][0]["members"]), 0)
         roster_members = [

@@ -1,21 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import ClassVar
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 from starlette.requests import Request
 from starlette.responses import Response
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.services import tournament_read_models as read_models
 from apps.platform_api.app.services import tournament_workspace_access as workspace_access
+from python_packages.platform_infra import performance
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
 
@@ -260,11 +263,98 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
                 read_models, "_build_selected_read_models_from_authoritative_db",
                 return_value={"bracket_summary": _Projection(value="crossed")},
             ),
-            patch.object(read_models, "_redis_set_if_newer") as write,
+            patch.object(read_models, "redis_client") as redis,
         ):
-            await read_models.refresh_tournament_read_models("tournament-1", ("bracket_summary",))
+            await read_models.refresh_tournament_read_models(
+                "tournament-1", ("bracket_summary", "bracket_full"),
+            )
         refresh_session.execute.assert_awaited_once()
-        write.assert_not_awaited()
+        redis.assert_not_called()
+        await self._check_roster_refresh(advanced.updated_at)
+
+    async def _check_roster_refresh(self, updated_at: datetime) -> None:
+        tournament = SimpleNamespace(
+            id="tournament-1", status="registration_closed", updated_at=updated_at, bracket_revision=0,
+        )
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        session.scalar.return_value = tournament
+        session.execute.side_effect = [
+            [("A", "Alpha", "one", 9.0, 1.5, "internal")],
+            [
+                ("internal", "one", "captain", "Phantom", 6, "handle", "Name", "One", "asset"),
+                ("internal", "two", "substitute", "Oracle", 2, None, None, "Two", None),
+            ],
+            [],
+            SimpleNamespace(first=lambda: tournament),
+        ]
+        media = SimpleNamespace(
+            status="ready", variants=[SimpleNamespace(name="avatar-256", url="https://cdn.example/avatar")],
+        )
+        models = ("teams", "workspace_detail", "bracket_summary", "bracket_full")
+        revision = read_models.tournament_state_version(tournament)
+        keys = [read_models.read_model_key(tournament.id, model) for model in models]
+        newer = read_models._encode_envelope(revision=revision + 1, payload=b"newer")
+        store = {keys[1]: newer}
+        client = _FakeRedis(store)
+        pipe = MagicMock()
+
+        async def execute(*, raise_on_error: bool):
+            self.assertFalse(raise_on_error)
+            session.__aexit__.assert_awaited_once()
+            results = []
+            for call in pipe.eval.call_args_list:
+                script, count, key, version, _envelope, ttl = call.args
+                self.assertEqual((script, count), (read_models._SET_IF_NEWER_SCRIPT, 1))
+                self.assertEqual((version, ttl), (str(revision), str(read_models.READ_MODEL_SAFETY_TTL_SECONDS)))
+                if key == keys[2]:
+                    results.append(ResponseError("one key failed"))
+                else:
+                    results.append(await client.eval(*call.args))
+            return results
+
+        pipe.execute = AsyncMock(side_effect=execute)
+        with (
+            patch.object(read_models, "session_factory", return_value=lambda: session),
+            patch.object(tournament_routes, "load_media_descriptors", return_value={"asset": media}) as descriptors,
+            patch.object(read_models, "redis_client", return_value=client),
+            patch.object(client, "pipeline", create=True) as batch,
+            patch.object(read_models, "perf_counter", side_effect=(1.0, 1.125)),
+            patch.object(read_models, "record_redis_read_model_event") as record,
+        ):
+            batch.return_value.__aenter__.return_value = pipe
+            await read_models.refresh_tournament_read_models(tournament.id, models)
+
+        descriptors.assert_awaited_once_with(session, ("asset", None))
+        statements = [str(call.args[0]).lower() for call in session.execute.call_args_list]
+        self.assertEqual(len(statements), 4)  # teams, members with live identity, matches, version
+        self.assertIn("left outer join platform.player_profiles", statements[1])
+        self.assertIn(
+            "order by platform.tournament_team_members.team_id, platform.tournament_team_members.slot_number",
+            statements[1],
+        )
+        self.assertNotIn(" in (", statements[1])
+        self.assertNotIn("report_notes", statements[2])
+        batch.assert_called_once_with(transaction=False)
+        pipe.execute.assert_awaited_once_with(raise_on_error=False)
+        self.assertEqual(
+            [call.kwargs["outcome"] for call in record.call_args_list],
+            ["write", "stale_write_skipped", "error", "write"],
+        )
+        self.assertEqual([call.kwargs["set_ms"] for call in record.call_args_list], [125.0, 0, 0, 0])
+        self.assertEqual(store[keys[1]], newer)
+        self.assertNotIn(keys[2], store)
+        teams = json.loads(read_models._decode_envelope(store[keys[0]]).payload)
+        bracket = json.loads(read_models._decode_envelope(store[keys[3]]).payload)
+        self.assertEqual(bracket["teams"], teams)
+        self.assertEqual(bracket["status"], "teams_ready")
+        self.assertFalse(bracket["can_manage"])
+        first, second = teams[0]["members"]
+        self.assertEqual((first["handle"], first["avatar_url"]), ("handle", "https://cdn.example/avatar"))
+        self.assertTrue(first["is_captain"])
+        self.assertEqual((second["handle"], second["rank"], second["subrank"]), ("Two", "Oracle", 2))
+        self.assertTrue(second["is_substitute"])
+        self.assertIsNone(second["avatar_url"])
 
     async def _check_concurrent_score_read(self, repeated_change: bool) -> None:
         updated_at = datetime.now(UTC)
@@ -437,6 +527,30 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
             )
         self.assertIs(retry, built)
 
+        for reply, outcome in (([1, 1], "write"), (RedisConnectionError("offline"), "error")):
+            with (
+                self.subTest(pipeline=outcome),
+                patch.object(read_models, "redis_client", return_value=client),
+                patch.object(client, "pipeline", create=True) as batch,
+                patch.object(read_models, "perf_counter", side_effect=(2.0, 2.0625)),
+            ):
+                pipe = MagicMock()
+                batch.return_value.__aenter__.return_value = pipe
+                pipe.execute = AsyncMock(side_effect=[reply])
+                token = performance.start_request_metrics("POST", "/test")
+                try:
+                    await read_models._publish_projections(
+                        "tournament-1", 3, {"bracket_summary": built, "bracket_full": built},
+                    )
+                    metrics = performance.current_request_metrics()
+                    assert metrics is not None
+                    events = metrics.redis_read_model_events
+                    self.assertEqual([event["outcome"] for event in events], [outcome, outcome])
+                    self.assertEqual(sum(event["set_ms"] for event in events), 62.5)
+                    pipe.execute.assert_awaited_once()
+                finally:
+                    performance.reset_request_metrics(token)
+
     async def test_summary_refresh_does_not_load_members_or_profiles(self) -> None:
         tournament = SimpleNamespace(
             id="tournament-1",
@@ -447,35 +561,20 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
         match_loader = AsyncMock(return_value=[])
         profile_loader = AsyncMock()
 
-        with (
-            patch(
-                "apps.platform_api.app.services.tournament_teams.load_tournament_team_state",
-                team_loader,
-            ),
-            patch(
-                "apps.platform_api.app.api.routes.tournaments.tournament_matches_in_order",
-                match_loader,
-            ),
-            patch(
-                "apps.platform_api.app.api.routes.tournaments.deadlock_assignment_member_profiles",
-                profile_loader,
-            ),
-        ):
+        session = AsyncMock()
+        session.execute.side_effect = [[], []]
+        with patch.object(tournament_routes, "resolve_bracket_member_profiles", profile_loader):
             values = await read_models._build_selected_read_models_from_authoritative_db(
-                AsyncMock(),
+                session,
                 tournament=tournament,
                 selected=("bracket_summary",),
             )
 
-        team_loader.assert_awaited_once_with(
-            ANY,
-            tournament_id="tournament-1",
-            include_members=False,
-        )
-        match_loader.assert_awaited_once_with(
-            ANY,
-            tournament_id="tournament-1",
-        )
+        self.assertEqual(session.execute.await_count, 2)
+        for call in session.execute.call_args_list:
+            sql = str(call.args[0]).lower()
+            self.assertNotIn("tournament_team_members", sql)
+            self.assertNotIn("player_profiles", sql)
         profile_loader.assert_not_awaited()
         self.assertEqual(values["bracket_summary"].teams, [])
 
@@ -486,8 +585,6 @@ class TournamentReadModelTests(PlatformIsolatedAsyncioTestCase):
         session = AsyncMock()
         session.execute.return_value = SimpleNamespace(first=lambda: tournament)
         store: dict[str, bytes] = {}
-        team_loader.reset_mock()
-        match_loader.reset_mock()
 
         async def viewer(*, invite: bool):
             return await tournament_routes.build_tournament_bracket_response(

@@ -952,6 +952,7 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(len(locked), 2)
         self.assertEqual(checked, [2])
         self.assertEqual(covered, {2})
+        self.assertIn("Lock POSTs 2, interval ms", adapter.diagnostics[-1])
 
         launches, markers = [], []
 
@@ -1091,6 +1092,7 @@ class ProductionQaContractTests(unittest.TestCase):
         smoke = hosted_load.build_qa(hosted_load.SMOKE, Path(tempfile.gettempdir()), hosted_load.ServerSamples())
         with (
             patch.object(hosted_load, "compare_guards", new_callable=AsyncMock) as compare,
+            patch.object(hosted_load, "compare_activations", new_callable=AsyncMock) as activations,
             patch.object(hosted_load, "emit"),
         ):
             adapter.tournament_ids = identifiers
@@ -1099,6 +1101,120 @@ class ProductionQaContractTests(unittest.TestCase):
                     for phase in ("assignment_publish", "assignment_lock", "post_assignment_detail_read"):
                         await qa.run_lifecycle_phase(phase, AsyncMock())
             self.assertEqual([call.kwargs["after_lock"] for call in compare.await_args_list], [False, True])
+            activations.assert_awaited_once_with(identifiers, adapter.diagnostics)
+        await self._check_hosted_activations(identifiers)
+
+    async def _check_hosted_activations(self, identifiers):
+        from sqlalchemy.dialects.postgresql.asyncpg import dialect
+        from apps.platform_api.app.services import tournament_workflow
+        from python_packages.platform_infra import db
+
+        runs = [SimpleNamespace(
+            id=f"private-run-{i}", tournament_id=key, organizer_user_id="private-user", bracket_revision=0,
+        ) for i, key in enumerate(identifiers)]
+        sessions, rollbacks, savepoints, calls, diagnostics = [], [], [], [], []
+        guard_result = (448, False)
+        state = (1, "locked", 448, 63)
+        plan = {
+            "Execution Time": 3.5,
+            "Plan": {
+                "Node Type": "Seq Scan", "Relation Name": "player_tournament_commitments",
+                "Filter": "private-filter", "Total Cost": 90, "Plan Rows": 1, "Actual Rows": 8512,
+                "Actual Loops": 1, "Shared Hit Blocks": 7, "Shared Read Blocks": 8,
+                "Shared Dirtied Blocks": 9, "Temp Written Blocks": 0,
+            },
+        }
+        triggers = [{"Trigger Name": name, "Time": 2.5, "Calls": 448} for name in (
+            "trg_player_tournament_commitments_assignment_tournament",
+            "trg_player_commitment_period", "private-trigger",
+        )]
+
+        def session():
+            active = []
+            sessions.append(active)
+            driver = dialect()
+
+            async def begin_nested():
+                initial = active.copy()
+
+                async def rollback():
+                    active[:] = initial
+                    savepoints.append(len(initial))
+                return SimpleNamespace(rollback=rollback)
+
+            async def explain(sql, values):
+                self.assertTrue(sql.startswith("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "))
+                self.assertNotIn("private-", sql)
+                self.assertIn(identifiers[0], values)
+                writes = "INSERT INTO" in sql
+                if writes:
+                    active.append(identifiers[0])
+                return SimpleNamespace(scalar_one=lambda: [{**plan, "Triggers": triggers if writes else []}])
+
+            async def execute(statement, params=None):
+                label = statement.get_execution_options().get("assignment_lock_stage")
+                if label == "guard":
+                    calls.append("guard")
+                    return SimpleNamespace(one=lambda: guard_result)
+                if label == "activate":
+                    values = statement.compile(dialect=driver).params.values()
+                    active.append(next(key for key in identifiers if key in values))
+                    fused = len(statement.selected_columns) == 3
+                    calls.append("fused" if fused else "insert")
+                    return SimpleNamespace(one=lambda: (448, False, 448) if fused else (448,))
+                sql = str(statement)
+                if "LEFT JOIN" in sql:
+                    return SimpleNamespace(all=lambda: runs)
+                if "GROUP BY tournament_id" in sql:
+                    self.assertEqual(len(active), len(set(active)))
+                    return SimpleNamespace(all=lambda: [(key, 448, 448) for key in active])
+                if "count(DISTINCT user_id)" in sql:
+                    return SimpleNamespace(one=lambda: (0, 0, 8960, 8960))
+                if params:
+                    return SimpleNamespace(one=lambda: state)
+                self.assertEqual(sql, "SET LOCAL statement_timeout = '15s'")
+
+            return nullcontext(SimpleNamespace(
+                connection=AsyncMock(return_value=SimpleNamespace(dialect=driver, exec_driver_sql=explain)),
+                execute=execute, get=AsyncMock(), flush=AsyncMock(), begin_nested=begin_nested,
+                rollback=AsyncMock(side_effect=lambda: rollbacks.append(len(active))),
+            ))
+
+        with (
+            patch.object(db, "session_factory", return_value=session),
+            patch.object(tournament_workflow, "finalize_deadlock_assignment_with_commitments",
+                         new=AsyncMock(return_value=(False, ()))) as finalize,
+        ):
+            await hosted_load.compare_activations(identifiers, diagnostics)
+            self.assertEqual(calls[:7], ["guard", "insert", "fused", "fused", "guard", "insert", "guard"])
+            self.assertEqual(savepoints, [0] * 6 + [19] * 6)
+            self.assertEqual(rollbacks, [19] + [0] * 85)
+            self.assertEqual(finalize.await_count, 80)
+            self.assertEqual(len(rollbacks), len(sessions))
+            summary = " ".join(diagnostics)
+            self.assertNotIn("private-", summary)
+            self.assertIn("8512 peer commitments", summary)
+            self.assertIn("0041 448/2.500", summary)
+            self.assertIn("1/8512/1", summary)
+            for width in (1, 5, 10, 20):
+                self.assertIn(f"Service locks width {width}, 20 verified", summary)
+            guard_result = (448, True)
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, "baseline activation guard"):
+                await hosted_load.compare_activations(identifiers, [])
+            self.assertEqual(calls, ["guard"])
+            self.assertEqual(savepoints[-1], 0)
+            state = (1, "locked", 448, 62)
+            with self.assertRaises(ExceptionGroup):
+                await hosted_load._service_locks(runs, 5, [])
+            self.assertEqual(len(rollbacks), len(sessions))
+            with self.assertRaisesRegex(RuntimeError, "published rollback fixture"):
+                await hosted_load.compare_activations(identifiers[:-1] + [identifiers[0]], [])
+        with self.assertRaisesRegex(RuntimeError, "trigger count"):
+            hosted_load.activation_plan_summary([plan], inserted=448)
+        plan["Execution Time"] = float("nan")
+        with self.assertRaisesRegex(RuntimeError, "plan metric"):
+            hosted_load.activation_plan_summary([plan], inserted=0)
 
     async def _check_hosted_http(self, adapter):
         import httpx
