@@ -57,6 +57,7 @@ from python_packages.platform_infra.models import (
     PlayerTournamentCommitment,
     Tournament,
     TournamentDeadlockAssignmentRun,
+    TournamentDeadlockCaptainEntry,
     TournamentDeadlockCaptainRound,
     TournamentDeadlockReadyRound,
     TournamentDeadlockReadyVote,
@@ -175,6 +176,13 @@ class PlatformReadyProfileTests(PlatformIsolatedAsyncioTestCase):
                 "team_id": team_lead["team_id"], "slot_number": 1,
                 "allowed_roles": ["Carry"], "desired_heroes": ["Abrams"],
             },))
+            with self.subTest("ordered captain projection, repair and identity refresh"):
+                probe = await db.begin_nested()
+                try:
+                    await self._check_captain_entries(db, round_row, declined, now)
+                finally:
+                    await probe.rollback()
+                    await db.refresh(round_row)
             generated = AutoAssignmentEngine().solve(
                 inputs.captain_rows, inputs.ready_player_rows, inputs.dream_slot_rows
             )
@@ -242,6 +250,91 @@ class PlatformReadyProfileTests(PlatformIsolatedAsyncioTestCase):
                     TournamentMatch.tournament_id == tournament.id
                 )))
             await db.rollback()
+
+    async def _check_captain_entries(self, db, captain_round, declined, now):
+        entry = TournamentDeadlockCaptainEntry
+        scope = entry.round_id == captain_round.id
+        candidates = await tournament_workflow._regular_assignment_players(
+            db, captain_round.tournament_id, captain_round.source_ready_round_id,
+        )
+
+        async def read():
+            return (await db.execute(select(
+                entry.user_id, entry.offer_order, entry.state, entry.assigned_team_id, entry.responded_at,
+            ).where(scope).order_by(entry.offer_order))).all()
+
+        async def assigned():
+            return await tournament_workflow._assigned_captain_teams(db, captain_round=captain_round)
+
+        async def reconcile():
+            return await tournament_workflow._reconcile_captain_entries(
+                db, captain_round=captain_round, candidate_rows=candidates, now=now,
+            )
+
+        original = await read()
+        self.assertEqual(len(original), 28)
+        captains = {r.user_id: r.assigned_team_id for r in original if r.state == "assigned"}
+        self.assertEqual(len(captains), 4)
+        self.assertEqual(await assigned(), captains)
+        first, last = original[0], original[-1]
+        queued = scope & (entry.user_id == last.user_id)
+
+        # Older rounds may have only ordered offers, an assigned state
+        # without a team, or a team number without the assigned state.
+        await db.execute(update(entry).where(scope).values(
+            state="queued", assigned_team_id=None, responded_at=None,
+        ))
+        self.assertEqual(await assigned(), {r.user_id: str(r.offer_order) for r in original[:4]})
+        await db.execute(update(entry).where(scope, entry.user_id == first.user_id).values(state="assigned"))
+        await db.execute(update(entry).where(queued).values(assigned_team_id="9"))
+        self.assertEqual(await assigned(), {first.user_id: str(first.offer_order), last.user_id: "9"})
+        self.assertEqual(await reconcile(), ((), captains))
+        self.assertEqual(await read(), original)
+
+        for change in (
+            {"offer_order": 99}, {"assigned_team_id": "extra"}, {"state": "declined"},
+            {"responded_at": now - timedelta(seconds=1)},
+        ):
+            with self.subTest(change=next(iter(change))):
+                await db.execute(update(entry).where(queued).values(**change))
+                self.assertEqual(await reconcile(), ((), captains))
+                self.assertEqual(await read(), original)
+
+        # Equal cardinality with one unavailable user must still cancel that
+        # user and replace the missing candidate.
+        await db.execute(update(entry).where(queued).values(user_id=declined))
+        self.assertEqual(await reconcile(), ((declined,), captains))
+        extra = scope & (entry.user_id == declined)
+        self.assertEqual((await db.execute(select(
+            entry.state, entry.assigned_team_id, entry.responded_at,
+        ).where(extra))).one(), ("cancelled", None, now))
+        await db.execute(delete(entry).where(extra))
+        self.assertEqual(await read(), original)
+        await db.execute(delete(entry).where(queued))
+        self.assertEqual(await reconcile(), ((), captains))
+        self.assertEqual(await read(), original)
+
+        # Leave an obsolete identity in this session while PostgreSQL already
+        # has the canonical row. A scalar-only check would leave it stale.
+        await db.execute(update(entry).where(queued).values(state="offered"))
+        stale = await db.scalar(select(entry).where(queued))
+        await db.execute(update(entry).where(queued).values(state="queued").execution_options(
+            synchronize_session=False,
+        ))
+        self.assertEqual(stale.state, "offered")
+        self.assertEqual(await reconcile(), ((), captains))
+        self.assertEqual(stale.state, "queued")
+        with db.no_autoflush:
+            stale.assigned_team_id = "local"
+            self.assertEqual((await assigned())[last.user_id], "local")
+        await db.refresh(stale)
+        db.expunge(stale)
+        await db.execute(delete(entry).where(queued))
+        pending = entry(round_id=captain_round.id, user_id=last.user_id, offer_order=99)
+        db.add(pending)
+        self.assertEqual(await reconcile(), ((), captains))
+        self.assertEqual(pending.offer_order, last.offer_order)
+        self.assertEqual(await read(), original)
 
 
 class PlatformTournamentWorkflowTests(unittest.TestCase):

@@ -33,6 +33,7 @@ from python_packages.platform_infra.models import (
     PlayerProfile,
     PlayerTournamentCommitment,
     Tournament,
+    TournamentDeadlockCaptainEntry,
     TournamentDeadlockReadyRound,
     TournamentDeadlockReadyVote,
     TournamentDeadlockReadyVoteCountShard,
@@ -1257,14 +1258,40 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(duplicate_run_error.exception.status_code, 409)
         self.assertIn("already matches the current captain", str(duplicate_run_error.exception.detail))
 
-        published_run_payload = self._assert_status(
-            await organizer["client"].post(
-                f"/api/v1/tournaments/{slug}/deadlock/auto-assignment/{run_id}/publish"
-            ,
-                headers=same_origin_request_headers(organizer["client"]),
-            ),
-            200,
-        )
+        async def transition_assignment(action):
+            reads, hydrated = [], []
+
+            def observe_query(_conn, _cursor, statement, _params, context, _many):
+                sql = " ".join(statement.lower().split())
+                if "from platform.tournament_deadlock_captain_entries " in sql:
+                    reads.append((sql, context.execution_options.get("assignment_lock_stage")))
+
+            def observe_entry(_entry, _context):
+                hydrated.append(True)
+
+            connection = engine().sync_engine
+            event.listen(connection, "before_cursor_execute", observe_query)
+            event.listen(TournamentDeadlockCaptainEntry, "load", observe_entry)
+            try:
+                response = await organizer["client"].post(
+                    f"/api/v1/tournaments/{slug}/deadlock/auto-assignment/{run_id}/{action}",
+                    headers=same_origin_request_headers(organizer["client"]),
+                )
+            finally:
+                event.remove(TournamentDeadlockCaptainEntry, "load", observe_entry)
+                event.remove(connection, "before_cursor_execute", observe_query)
+            payload = self._assert_status(response, 200)
+            self.assertEqual(hydrated, [])
+            self.assertEqual(len(reads), 1)
+            sql, stage = reads[0]
+            self.assertNotIn("created_at", sql.split(" from ")[0])
+            self.assertIn("offer_order asc, platform.tournament_deadlock_captain_entries.created_at asc", sql)
+            self.assertEqual("responded_at" in sql, action == "lock")
+            self.assertEqual("for update" in sql, action == "lock")
+            self.assertEqual(stage, "captains" if action == "lock" else None)
+            return payload
+
+        published_run_payload = await transition_assignment("publish")
         self.assertEqual(published_run_payload["status"], "published")
 
         async def check_eager_roster(manager_bracket: dict) -> None:
@@ -1325,14 +1352,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         self.assertNotIn("dream_slots", participant_profile_payload)
         self.assertNotIn("stats", participant_profile_payload)
 
-        locked_run_payload = self._assert_status(
-            await organizer["client"].post(
-                f"/api/v1/tournaments/{slug}/deadlock/auto-assignment/{run_id}/lock"
-            ,
-                headers=same_origin_request_headers(organizer["client"]),
-            ),
-            200,
-        )
+        locked_run_payload = await transition_assignment("lock")
         self.assertEqual(locked_run_payload["status"], "locked")
         self.assertIsNotNone(locked_run_payload["locked_at"])
         self.assertEqual(len(locked_run_payload["teams"]), 2)

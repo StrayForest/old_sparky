@@ -8,7 +8,8 @@ from itertools import permutations
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
-from uuid import uuid4
+from unittest.mock import patch
+from uuid import UUID, uuid4
 
 from sqlalchemy import Select, String, any_, cast, delete, event, func, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -138,11 +139,15 @@ async def compare_assignment_guards(
 
 
 @asynccontextmanager
-async def _capture_roster_sql(db_session):
+async def _capture_roster_sql(db_session, *, published_members=None):
     statements = []
 
     def capture(_conn, _cursor, statement, parameters, _context, executemany):
-        statements.append((" ".join(statement.lower().split()), len(parameters), executemany))
+        sql = " ".join(statement.lower().split())
+        if published_members and sql.startswith("insert into platform.tournament_team_members "):
+            if [len(array) for array in parameters[1:]] != [published_members] * 8:
+                raise AssertionError("Expected one equal-length array per roster field")
+        statements.append((sql, len(parameters), executemany))
 
     connection = (await db_session.connection()).sync_connection
     event.listen(connection, "before_cursor_execute", capture)
@@ -248,19 +253,37 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                 run_row = await generate_deadlock_auto_assignment_run_for_tournament(
                     db_session, tournament=tournament, actor_user_id=user_ids[0]
                 )
-                async with _capture_roster_sql(db_session) as statements:
-                    await publish_deadlock_auto_assignment_run(
-                        tournament.slug,
-                        run_row.id,
-                        auth_session=SimpleNamespace(user=SimpleNamespace(id=user_ids[0]), now=now),
-                        db_session=db_session,
-                    )
+                generation = select(Tournament.profile_access_generation).where(
+                    Tournament.id == tournament.id
+                )
+                before = await db_session.scalar(generation)
+                with patch.object(TournamentTeamMember, "__init__") as member_init:
+                    async with _capture_roster_sql(
+                        db_session, published_members=teams_count * 7
+                    ) as statements:
+                        await publish_deadlock_auto_assignment_run(
+                            tournament.slug,
+                            run_row.id,
+                            auth_session=SimpleNamespace(user=SimpleNamespace(id=user_ids[0]), now=now),
+                            db_session=db_session,
+                        )
+                    member_init.assert_not_called()
+                self.assertEqual(await db_session.scalar(generation), before + teams_count * 7)
                 for table in ("tournament_teams", "tournament_team_members"):
                     inserts = [
-                        sql for sql, _, _ in statements if sql.startswith(f"insert into platform.{table} ")
+                        row for row in statements if row[0].startswith(f"insert into platform.{table} ")
                     ]
                     self.assertEqual(len(inserts), 1)
-                    self.assertIn("), (", inserts[0])
+                    sql, binds, many = inserts[0]
+                    if table == "tournament_team_members":
+                        self.assertEqual((binds, many), (9, False))
+                        self.assertIn("from unnest(", sql)
+                        self.assertEqual(sql.count("::integer[]"), 2)
+                        self.assertEqual(sql.count("::float[]"), 1)
+                        self.assertEqual(sql.count("::varchar[]"), 5)
+                        self.assertIn("gen_random_uuid()", sql)
+                    else:
+                        self.assertIn("), (", sql)
                     self.assertFalse(any(
                         sql.startswith(f"delete from platform.{table} ") for sql, _, _ in statements
                     ))
@@ -403,20 +426,27 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             self.assertEqual(workspace_bracket.teams[0].name, "The Normalized Five")
 
     async def test_materialization_is_idempotent_without_duplicate_rows(self) -> None:
-        tournament_id, run_id, _ = await self._seed_materialized_run()
+        tournament_id, run_id, users = await self._seed_materialized_run()
 
         async with session_factory()() as db_session:
             tournament = await db_session.get(Tournament, tournament_id)
             run_row = await db_session.get(TournamentDeadlockAssignmentRun, run_id)
             self.assertIsNotNone(tournament)
             self.assertIsNotNone(run_row)
-            await materialize_assignment_run_teams(
+            before = tournament.profile_access_generation
+            teams, members = await materialize_assignment_run_teams(
                 db_session,
                 tournament=tournament,
                 run_row=run_row,
                 now=datetime.now(UTC),
             )
             await db_session.commit()
+            self.assertEqual(len(teams), 1)
+            self.assertEqual([member.user_id for member in members], users)
+            self.assertFalse(any(isinstance(row, TournamentTeamMember) for row in members))
+            self.assertEqual(await db_session.scalar(select(Tournament.profile_access_generation).where(
+                Tournament.id == tournament_id
+            )), before + 14)
             self.assertEqual(
                 await db_session.scalar(
                     select(func.count()).select_from(TournamentTeam).where(
@@ -434,10 +464,85 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                 7,
             )
 
+        await self._check_member_repair(tournament_id, run_id, users)
         await self._cleanup()
         await self._check_published_roster_handoff()
         await self._cleanup()
         await self._check_concurrent_locks()
+
+    async def _check_member_repair(self, tournament_id, run_id, users) -> None:
+        async with session_factory()() as db:
+            tournament = await db.get(Tournament, tournament_id, with_for_update=True)
+            run = await db.get(TournamentDeadlockAssignmentRun, run_id)
+            run.result_snapshot = {"teams": [
+                {"team_id": "1", "starter_slots": [{
+                    "slot_number": 3,
+                    "assigned_player": {"user_id": users[0], "strength": 42.375},
+                }]},
+                {"team_id": "2"},
+            ]}
+
+            async def materialize(reuse=True):
+                return await materialize_assignment_run_teams(
+                    db, tournament=tournament, run_row=run, reuse_published=reuse,
+                )
+
+            member = TournamentTeamMember
+            where = member.tournament_id == tournament_id
+            fields = select(
+                member.id, member.created_at, member.updated_at, member.team_id, member.user_id,
+                member.slot_number, member.roster_role, member.assigned_role,
+                member.strength, member.rank, member.subrank,
+            ).where(where)
+            teams, records = await materialize(reuse=False)
+            self.assertEqual(records, ((users[0], 3, "starter", None, 42.375, None, None),))
+            for change in (
+                {"team_id": teams[1].id}, {"user_id": users[1]}, {"slot_number": 2},
+                {"slot_number": 6, "roster_role": "substitute"},
+                {"assigned_role": "Support"}, {"strength": 42.3751},
+                {"rank": "Oracle"}, {"subrank": 1},
+            ):
+                with self.subTest(change=change):
+                    previous = teams[0].id
+                    await db.execute(update(member).where(where).values(**change))
+                    teams, repaired = await materialize()
+                    self.assertNotEqual(teams[0].id, previous)
+                    self.assertEqual(repaired, records)
+                    row = (await db.execute(fields)).one()
+                    self.assertEqual(UUID(row.id).version, 4)
+                    self.assertEqual(str(UUID(row.id)), row.id)
+                    self.assertIsNotNone(row.created_at)
+                    self.assertIsNotNone(row.updated_at)
+                    self.assertEqual(row[3:], (teams[0].id, *records[0]))
+
+            # The database matches but a previously loaded object is stale.
+            await db.execute(update(member).where(where).values(rank="Oracle"))
+            loaded = await db.scalar(select(member).where(where))
+            await db.execute(
+                update(member).where(where).values(rank=None).execution_options(synchronize_session=False)
+            )
+            self.assertEqual(loaded.rank, "Oracle")
+            self.assertEqual(await materialize(), (teams, records))
+            self.assertIsNone(loaded.rank)
+
+            # An unflushed replacement must participate in the locked comparison.
+            await db.delete(loaded)
+            await db.flush()
+            pending = member(tournament_id=tournament_id, team_id=teams[0].id, **records[0]._asdict())
+            db.add(pending)
+            self.assertIn(pending, db.new)
+            self.assertEqual(await materialize(), (teams, records))
+            self.assertIs(await db.get(member, pending.id), pending)
+
+            run.result_snapshot = {"teams": [{"team_id": "1"}]}
+            async with _capture_roster_sql(db) as statements:
+                _, empty = await materialize()
+            self.assertEqual(empty, ())
+            self.assertFalse(any(
+                sql.startswith("insert into platform.tournament_team_members ")
+                for sql, _, _ in statements
+            ))
+            await db.rollback()
 
     async def _published_wave(self, key):
         tournament_id, run_id, users = await self._seed_materialized_run(generate=True, wave=key)
@@ -639,11 +744,34 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
             self.assertEqual((run.status, tournament.bracket_revision), ("published", 0))
             generation = tournament.profile_access_generation
             await barrier.wait()
-            outcome = await finalize_deadlock_assignment_with_commitments(
-                session, tournament=tournament, run_row=run, actor_user_id=users[0], now=now
-            )
+            loaded = []
+
+            def record_member_load(_session, instance):
+                if isinstance(instance, TournamentTeamMember):
+                    loaded.append(instance.id)
+
+            event.listen(session.sync_session, "loaded_as_persistent", record_member_load)
+            try:
+                async with _capture_roster_sql(session) as statements:
+                    outcome = await finalize_deadlock_assignment_with_commitments(
+                        session, tournament=tournament, run_row=run, actor_user_id=users[0], now=now
+                    )
+            finally:
+                event.remove(session.sync_session, "loaded_as_persistent", record_member_load)
             await session.flush()
             await barrier.wait()
+            self.assertEqual(loaded, [])
+            locks = [
+                sql for sql, _, _ in statements
+                if "from platform.tournament_team_members " in sql and sql.endswith("for update")
+            ]
+            self.assertEqual(len(locks), 1)
+            self.assertIn(
+                "order by platform.tournament_team_members.team_id asc, "
+                "platform.tournament_team_members.slot_number asc for update",
+                locks[0],
+            )
+            self.assertNotIn("tournament_team_members.created_at", locks[0])
             self.assertEqual(outcome, (False, ()))
             self.assertEqual((run.status, tournament.bracket_revision), ("locked", 1))
             self.assertEqual(await session.scalar(select(Tournament.profile_access_generation).where(
@@ -848,13 +976,14 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
         self.assertLessEqual(binds, 4)
 
     async def test_invalid_materialization_rolls_back_as_one_transaction(self) -> None:
-        tournament_id, run_id, _ = await self._seed_materialized_run()
+        tournament_id, run_id, users = await self._seed_materialized_run()
 
         async with session_factory()() as db_session:
             current_run = await db_session.get(TournamentDeadlockAssignmentRun, run_id)
             tournament = await db_session.get(Tournament, tournament_id)
             self.assertIsNotNone(current_run)
             self.assertIsNotNone(tournament)
+            generation = tournament.profile_access_generation
             current_run.status = "superseded"
             await db_session.commit()
 
@@ -891,6 +1020,25 @@ class PlatformTournamentTeamMaterializationTests(PlatformIsolatedAsyncioTestCase
                     now=datetime.now(UTC),
                 )
             await db_session.rollback()
+
+            # A valid captain lets the team flush succeed. The missing reserve
+            # must fail the member INSERT and roll back both that flush and the
+            # preceding deletion of the original seven members.
+            tournament = await db_session.get(Tournament, tournament_id)
+            bad_run.result_snapshot = {"teams": [{
+                "team_id": "1", "captain": {"user_id": users[0]},
+                "reserve_slot": {"assigned_player": {"user_id": new_uuid()}},
+            }]}
+            db_session.add(bad_run)
+            await db_session.flush()
+            with self.assertRaisesRegex(TournamentTeamMaterializationError, "invalid roster"):
+                await materialize_assignment_run_teams(
+                    db_session, tournament=tournament, run_row=bad_run,
+                )
+            await db_session.rollback()
+            self.assertEqual(await db_session.scalar(select(Tournament.profile_access_generation).where(
+                Tournament.id == tournament_id
+            )), generation)
 
             teams, members = await load_tournament_team_state(
                 db_session,

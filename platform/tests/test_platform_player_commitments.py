@@ -376,6 +376,7 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
             # After the winning commit, take the usual locks. The stale
             # snapshot misses the winner, forcing exclusion on the last row.
             tournament = await stale.get(Tournament, tournaments[1], with_for_update=True)
+            generation = tournament.profile_access_generation
             await stale.refresh(run, with_for_update=True)
             await lock_commitment_users(stale, users)
             self.assertIsNone(await stale.scalar(select(PlayerTournamentCommitment.id).where(
@@ -385,6 +386,10 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
                 stale, tournament=tournament, run_row=run,
             )
             self.assertEqual(len(members), 14)
+            self.assertCountEqual(
+                [member.user_id for member in members],
+                [member.user_id for member in historical_assignment_roster_members(run)],
+            )
             with self.assertRaises(IntegrityError) as rejected:
                 await activate_materialized_assignment(
                     stale, run_row=run, activated_at=datetime.now(UTC), member_count=len(members),
@@ -392,6 +397,13 @@ class PlatformPlayerCommitmentTests(PlatformIsolatedAsyncioTestCase):
             self.assertTrue(is_commitment_conflict(rejected.exception))
             await stale.rollback()
         async with session_factory()() as db:
+            for table in (TournamentTeam, TournamentTeamMember):
+                self.assertIsNone(
+                    await db.scalar(select(table.id).where(table.tournament_id == tournaments[1]))
+                )
+            self.assertEqual(await db.scalar(select(Tournament.profile_access_generation).where(
+                Tournament.id == tournaments[1]
+            )), generation)
             self.assertEqual(
                 (await db.execute(select(
                     PlayerTournamentCommitment.tournament_id, PlayerTournamentCommitment.user_id,

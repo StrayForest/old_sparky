@@ -51,6 +51,7 @@ from python_packages.platform_domain.deadlock import (
     AutoAssignmentError,
     AutoAssignmentRunFreshness,
     AutoAssignmentRunWorkflowError,
+    CaptainRoundEntryState,
     CaptainRoundState,
     DEADLOCK_PLAYERS_PER_TEAM,
     ReadyCheckRoundState,
@@ -1278,14 +1279,10 @@ async def deadlock_finalized_captain_round_for_tournament(
         )
     )
 
-async def deadlock_captain_entries_for_round(
-    db_session: AsyncSession,
-    *,
-    round_id: int,
-    for_update: bool = False,
-) -> list[TournamentDeadlockCaptainEntry]:
+
+def _captain_entries_stmt(round_id: int, *columns: Any, for_update: bool = False) -> Select:
     stmt = (
-        select(TournamentDeadlockCaptainEntry)
+        select(*columns)
         .where(TournamentDeadlockCaptainEntry.round_id == round_id)
         .order_by(
             TournamentDeadlockCaptainEntry.offer_order.asc(),
@@ -1296,9 +1293,27 @@ async def deadlock_captain_entries_for_round(
         stmt = stmt.with_for_update().execution_options(
             populate_existing=True, assignment_lock_stage="captains"
         )
+    return stmt
+
+
+async def deadlock_captain_entries_for_round(
+    db_session: AsyncSession,
+    *,
+    round_id: int,
+    for_update: bool = False,
+) -> list[TournamentDeadlockCaptainEntry]:
+    stmt = _captain_entries_stmt(round_id, TournamentDeadlockCaptainEntry, for_update=for_update)
+    return (await db_session.scalars(stmt)).all()
+
+
+def _has_local_captain_entries(db_session: AsyncSession) -> bool:
+    # Keep ORM autoflush and identity refresh behavior for callers already
+    # working with entries, including expired objects and pending additions.
     return (
-        await db_session.scalars(stmt)
-    ).all()
+        any(key[0] is TournamentDeadlockCaptainEntry for key in db_session.identity_map.keys())
+        or any(isinstance(row, TournamentDeadlockCaptainEntry) for row in db_session.new)
+    )
+
 
 async def prune_participant_from_active_ready_round(
     db_session: AsyncSession,
@@ -1533,15 +1548,23 @@ async def _assigned_captain_teams(
     *,
     captain_round: TournamentDeadlockCaptainRound,
 ) -> dict[str, str]:
-    entry_rows = await deadlock_captain_entries_for_round(db_session, round_id=captain_round.id)
+    if _has_local_captain_entries(db_session):
+        entries = await deadlock_captain_entries_for_round(db_session, round_id=captain_round.id)
+        entry_rows = [(row.user_id, row.offer_order, row.state, row.assigned_team_id) for row in entries]
+    else:
+        entry = TournamentDeadlockCaptainEntry
+        statement = _captain_entries_stmt(
+            captain_round.id, entry.user_id, entry.offer_order, entry.state, entry.assigned_team_id,
+        )
+        entry_rows = (await db_session.execute(statement)).all()
     team_ids_by_user_id = {
-        row.user_id: row.assigned_team_id or str(row.offer_order)
-        for row in entry_rows
-        if row.state == "assigned" or row.assigned_team_id is not None
+        user_id: team_id or str(order)
+        for user_id, order, state, team_id in entry_rows
+        if state == "assigned" or team_id is not None
     }
     if not team_ids_by_user_id:
         team_ids_by_user_id = {
-            row.user_id: str(index)
+            row[0]: str(index)
             for index, row in enumerate(entry_rows[:captain_round.teams_count], start=1)
         }
     return team_ids_by_user_id
@@ -1805,6 +1828,69 @@ async def _reconcile_captain_entries(
             fixture_captain_user_ids(candidate_rows, captain_round.teams_count) if manual_fixture else None
         ),
     )
+    unavailable_user_ids, unchanged_captain_ids = await _apply_prepared_captains(
+        db_session, captain_round, prepared_entries, now, manual_fixture=manual_fixture,
+    )
+    captain_round.status = "finalized"
+    captain_round.closed_at = captain_round.closed_at or now
+    captain_round.finalized_at = captain_round.finalized_at or now
+    await db_session.flush()
+    if unchanged_captain_ids:
+        # All entries are already locked. Preserve the response timestamp
+        # refresh with one UPDATE instead of one execution per captain.
+        await db_session.execute(
+            update(TournamentDeadlockCaptainEntry)
+            .where(
+                TournamentDeadlockCaptainEntry.round_id == captain_round.id,
+                TournamentDeadlockCaptainEntry.id.in_(unchanged_captain_ids),
+            )
+            .values(responded_at=now)
+            .execution_options(synchronize_session="evaluate")
+        )
+    assigned_teams = {
+        entry.user_id: entry.assigned_team_id
+        for entry in prepared_entries
+        if entry.assigned_team_id is not None
+    }
+    return tuple(sorted(unavailable_user_ids)), assigned_teams
+
+
+async def _apply_prepared_captains(
+    db_session: AsyncSession,
+    captain_round: TournamentDeadlockCaptainRound,
+    prepared_entries: tuple[CaptainRoundEntryState, ...],
+    now: datetime,
+    *,
+    manual_fixture: bool,
+) -> tuple[list[str], list[str]]:
+    if (
+        not manual_fixture and captain_round.status == "finalized"
+        and not _has_local_captain_entries(db_session)
+    ):
+        entry = TournamentDeadlockCaptainEntry
+        statement = _captain_entries_stmt(
+            captain_round.id, entry.id, entry.user_id, entry.offer_order, entry.state,
+            entry.assigned_team_id, entry.responded_at, for_update=True,
+        )
+        locked = (await db_session.execute(statement)).all()
+        # Compare the entire freshly ranked cohort. An old response on a
+        # queued entry also needs repair even if the assignments match.
+        if len(locked) == len(prepared_entries):
+            refresh = []
+            for row, expected in zip(locked, prepared_entries, strict=True):
+                entry_id, user_id, order, state, team_id, responded_at = row
+                if (
+                    user_id != expected.user_id or order != expected.offer_order
+                    or state != expected.state or team_id != expected.assigned_team_id
+                    or (state != "assigned" and responded_at is not None)
+                ):
+                    break
+                if state == "assigned" and responded_at != now:
+                    refresh.append(entry_id)
+            else:
+                return [], refresh
+
+    # A mismatch uses the original ordered ORM writer under the same locks.
     prepared_by_user_id = {entry.user_id: entry for entry in prepared_entries}
     entry_rows = await deadlock_captain_entries_for_round(
         db_session,
@@ -1849,28 +1935,8 @@ async def _reconcile_captain_entries(
             )
         )
 
-    captain_round.status = "finalized"
-    captain_round.closed_at = captain_round.closed_at or now
-    captain_round.finalized_at = captain_round.finalized_at or now
-    await db_session.flush()
-    if unchanged_captain_ids:
-        # All entries are already locked. Preserve the response timestamp
-        # refresh with one UPDATE instead of one execution per captain.
-        await db_session.execute(
-            update(TournamentDeadlockCaptainEntry)
-            .where(
-                TournamentDeadlockCaptainEntry.round_id == captain_round.id,
-                TournamentDeadlockCaptainEntry.id.in_(unchanged_captain_ids),
-            )
-            .values(responded_at=now)
-            .execution_options(synchronize_session="evaluate")
-        )
-    assigned_teams = {
-        entry.user_id: entry.assigned_team_id
-        for entry in prepared_entries
-        if entry.assigned_team_id is not None
-    }
-    return tuple(sorted(unavailable_user_ids)), assigned_teams
+    return unavailable_user_ids, unchanged_captain_ids
+
 
 async def deadlock_auto_assignment_run_for_tournament(
     db_session: AsyncSession,

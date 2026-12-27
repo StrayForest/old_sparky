@@ -86,6 +86,30 @@
   Only unchanged inputs and matching published rows permit reuse. It
   verifies complete, eligible teams before committing the normalized members
   and seeding the bracket in the same transaction.
+- Assignment freshness reads the captain user, offer order, state and team
+  for the round in offer and creation order. It retains assigned entries
+  and entries with a team ID. If neither exists, the first entries up to
+  the team count provide the legacy mapping. At first lock a regular
+  finalized round reads these fields plus entry ID and response time in
+  the same order under `FOR UPDATE`. Reuse requires the exact count and
+  ordered values from the new ranking, with no response time for unassigned
+  entries. One update refreshes differing assigned response times. A mismatch
+  loads the locked objects for repair. Manual fixtures and sessions with
+  pending or loaded entries use the ORM writer from the start.
+- Publication and roster replacement flush the team objects before inserting
+  members. One `INSERT ... SELECT` expands eight equal-length typed arrays
+  with `unnest`, preserving nullable roles and ranks. PostgreSQL generates a
+  UUID per member and supplies the timestamp defaults. An empty roster skips
+  the insert. The profile generation trigger from migration `20261223_0058`
+  sees every changed member in the statement.
+- Reuse locks all teams for the tournament in ID order, then members in
+  team ID and slot order. Fresh sessions compare each slot's player,
+  position, roster and assigned roles, strength, rank and subrank against
+  the validated snapshot. Sessions with pending or loaded member objects
+  keep the ORM flush and refresh behavior under the same locks. A missing,
+  extra or different team or slot requires full replacement. The handoff
+  returns members in snapshot order. A failure during insertion, commitment
+  activation or bracket creation rolls back the replacement.
 - Under these locks one PostgreSQL statement materializes the normalized
   roster for the tournament and assignment run once. It counts distinct
   users and uses `INTERSECT` to check their IDs against active commitments

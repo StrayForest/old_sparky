@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import isfinite
-from typing import Any
+from operator import attrgetter
+from typing import Any, NamedTuple
 
-from sqlalchemy import delete, select
+from sqlalchemy import String, bindparam, cast, delete, func, insert, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +25,16 @@ class TournamentTeamMaterializationError(TournamentWorkflowError):
     """The assignment snapshot cannot become a valid current team state."""
 
 
+class _Member(NamedTuple):
+    user_id: str
+    slot_number: int
+    roster_role: str
+    assigned_role: str | None
+    strength: float
+    rank: str | None
+    subrank: int | None
+
+
 @dataclass(frozen=True, slots=True)
 class _ParsedTeam:
     team_key: str
@@ -30,7 +42,7 @@ class _ParsedTeam:
     captain_user_id: str | None
     starter_strength: float
     starter_average_strength: float
-    members: tuple[dict[str, Any], ...]
+    members: tuple[_Member, ...]
 
 
 def _required_team_key(raw_team: dict[str, Any]) -> str:
@@ -91,7 +103,7 @@ def _member_payload(
     slot_number: int,
     roster_role: str,
     assigned_role: Any,
-) -> dict[str, Any]:
+) -> _Member:
     user_id = _player_user_id(player, field_name=f"{team_key}.{roster_role}")
     assert user_id is not None
     subrank = _integer(
@@ -102,21 +114,18 @@ def _member_payload(
         raise TournamentTeamMaterializationError(
             f"Assignment team field {team_key}.{roster_role}.subrank must be positive."
         )
-    return {
-        "user_id": user_id,
-        "slot_number": slot_number,
-        "roster_role": roster_role,
-        "assigned_role": (
-            str(assigned_role).strip() if assigned_role is not None else None
-        )
-        or None,
-        "strength": _number(
+    return _Member(
+        user_id=user_id,
+        slot_number=slot_number,
+        roster_role=roster_role,
+        assigned_role=(str(assigned_role).strip() if assigned_role is not None else None) or None,
+        strength=_number(
             player.get("strength"),
             field_name=f"{team_key}.{roster_role}.strength",
         ),
-        "rank": str(player.get("rank") or "").strip() or None,
-        "subrank": subrank,
-    }
+        rank=str(player.get("rank") or "").strip() or None,
+        subrank=subrank,
+    )
 
 
 def _parse_snapshot_teams(run_row: TournamentDeadlockAssignmentRun) -> tuple[_ParsedTeam, ...]:
@@ -153,7 +162,7 @@ def _parse_snapshot_teams(run_row: TournamentDeadlockAssignmentRun) -> tuple[_Pa
 
         raw_captain = raw_team.get("captain")
         captain_user_id = _player_user_id(raw_captain, field_name=f"{team_key}.captain")
-        members: list[dict[str, Any]] = []
+        members: list[_Member] = []
         if isinstance(raw_captain, dict):
             members.append(
                 _member_payload(
@@ -226,13 +235,13 @@ def _parse_snapshot_teams(run_row: TournamentDeadlockAssignmentRun) -> tuple[_Pa
 
         seen_slots: set[int] = set()
         for member in members:
-            slot_number = int(member["slot_number"])
+            slot_number = member.slot_number
             if slot_number in seen_slots:
                 raise TournamentTeamMaterializationError(
                     f"Assignment team {team_key!r} has duplicate slot {slot_number}."
                 )
             seen_slots.add(slot_number)
-            user_id = str(member["user_id"])
+            user_id = member.user_id
             if user_id in seen_user_ids:
                 raise TournamentTeamMaterializationError(
                     f"User {user_id!r} is assigned to more than one team slot."
@@ -258,12 +267,47 @@ def _parse_snapshot_teams(run_row: TournamentDeadlockAssignmentRun) -> tuple[_Pa
     return tuple(parsed)
 
 
+_MEMBER_COLUMNS = ("team_id", *_Member._fields)
+_TOURNAMENT_ID = bindparam("roster_tournament_id", type_=String(36))
+_LOCK_MEMBERS = (
+    select(TournamentTeamMember)
+    .where(TournamentTeamMember.tournament_id == _TOURNAMENT_ID)
+    .order_by(TournamentTeamMember.team_id.asc(), TournamentTeamMember.slot_number.asc())
+    .with_for_update()
+    .execution_options(populate_existing=True, assignment_lock_stage="members")
+)
+_LOCK_MEMBER_VALUES = _LOCK_MEMBERS.with_only_columns(
+    *(getattr(TournamentTeamMember, name) for name in _MEMBER_COLUMNS)
+)
+
+
+def _member_insert_statement():
+    table = TournamentTeamMember.__table__
+    arrays = []
+    for name in _MEMBER_COLUMNS:
+        scalar_type = table.c[name].type
+        # A cast to varchar(n)[] can truncate overlong input. Let the target
+        # column enforce its length, just as on an ordinary INSERT.
+        if isinstance(scalar_type, String):
+            scalar_type = String()
+        arrays.append(bindparam(f"{name}_values", type_=ARRAY(scalar_type)))
+    rows = func.unnest(*arrays).table_valued(*_MEMBER_COLUMNS).render_derived(name="members")
+    return insert(table).from_select(
+        ("id", "tournament_id", *_MEMBER_COLUMNS),
+        select(cast(func.gen_random_uuid(), String(36)), _TOURNAMENT_ID, *rows.c),
+        include_defaults=False,
+    )
+
+
+_INSERT_MEMBERS = _member_insert_statement()
+
+
 async def _lock_matching_published_teams(
     db_session: AsyncSession,
     *,
     run_row: TournamentDeadlockAssignmentRun,
     parsed_teams: tuple[_ParsedTeam, ...],
-) -> tuple[tuple[TournamentTeam, ...], tuple[TournamentTeamMember, ...]] | None:
+) -> tuple[tuple[TournamentTeam, ...], tuple[_Member, ...]] | None:
     # Lock the entire tournament's roster. Filtering by run would hide stale
     # teams, and a session may already hold pre-lock versions of these rows.
     teams = (
@@ -292,25 +336,24 @@ async def _lock_matching_published_teams(
             return None
         ordered_teams.append(team)
 
-    members = (
-        await db_session.scalars(
-            select(TournamentTeamMember)
-            .where(TournamentTeamMember.tournament_id == run_row.tournament_id)
-            .order_by(TournamentTeamMember.team_id.asc(), TournamentTeamMember.slot_number.asc())
-            .with_for_update()
-            .execution_options(populate_existing=True, assignment_lock_stage="members")
-        )
-    ).all()
+    params = {"roster_tournament_id": run_row.tournament_id}
+    # Existing objects must be refreshed under the lock, including stale
+    # values after a bulk update. Fresh sessions need only the slot values.
+    if any(key[0] is TournamentTeamMember for key in db_session.identity_map) or any(
+        isinstance(obj, TournamentTeamMember) for obj in db_session.new
+    ):
+        members = (await db_session.scalars(_LOCK_MEMBERS, params)).all()
+        values = attrgetter(*_Member._fields)
+        by_slot = {(row.team_id, row.slot_number): values(row) for row in members}
+    else:
+        members = (await db_session.execute(_LOCK_MEMBER_VALUES, params)).all()
+        by_slot = {(row.team_id, row.slot_number): row[1:] for row in members}
     if len(members) != sum(len(expected.members) for expected in parsed_teams):
         return None
-    by_slot = {(member.team_id, member.slot_number): member for member in members}
     ordered_members = []
     for team, expected in zip(ordered_teams, parsed_teams, strict=True):
-        for payload in expected.members:
-            member = by_slot.get((team.id, payload["slot_number"]))
-            if member is None or any(
-                getattr(member, field) != value for field, value in payload.items()
-            ):
+        for member in expected.members:
+            if by_slot.get((team.id, member.slot_number)) != member:
                 return None
             ordered_members.append(member)
     return tuple(ordered_teams), tuple(ordered_members)
@@ -323,7 +366,7 @@ async def materialize_assignment_run_teams(
     run_row: TournamentDeadlockAssignmentRun,
     now: datetime | None = None,
     reuse_published: bool = False,
-) -> tuple[tuple[TournamentTeam, ...], tuple[TournamentTeamMember, ...]]:
+) -> tuple[tuple[TournamentTeam, ...], tuple[_Member, ...]]:
     """Ensure the current team state matches one authoritative assignment run.
 
     Callers hold the tournament workflow lock. Only the first roster lock
@@ -391,29 +434,27 @@ async def materialize_assignment_run_teams(
             "The assignment contains users or team data that cannot be materialized."
         ) from exc
 
-    member_rows = tuple(
-        TournamentTeamMember(
-            id=new_uuid(),
-            tournament_id=tournament.id,
-            team_id=team_row.id,
-            user_id=str(member["user_id"]),
-            slot_number=int(member["slot_number"]),
-            roster_role=str(member["roster_role"]),
-            assigned_role=member["assigned_role"],
-            strength=float(member["strength"]),
-            rank=member["rank"],
-            subrank=member["subrank"],
-        )
-        for team_row, parsed_team in zip(team_rows, parsed_teams, strict=True)
-        for member in parsed_team.members
-    )
-    db_session.add_all(member_rows)
-    try:
-        await db_session.flush()
-    except IntegrityError as exc:
-        raise TournamentTeamMaterializationError(
-            "The assignment contains invalid roster membership or slots."
-        ) from exc
+    member_rows = tuple(member for team in parsed_teams for member in team.members)
+    if member_rows:
+        team_ids = [
+            team.id
+            for team, parsed in zip(team_rows, parsed_teams, strict=True)
+            for _ in parsed.members
+        ]
+        params = {
+            "roster_tournament_id": tournament.id,
+            "team_id_values": team_ids,
+            **{
+                f"{name}_values": values
+                for name, values in zip(_Member._fields, zip(*member_rows, strict=True), strict=True)
+            },
+        }
+        try:
+            await db_session.execute(_INSERT_MEMBERS, params)
+        except IntegrityError as exc:
+            raise TournamentTeamMaterializationError(
+                "The assignment contains invalid roster membership or slots."
+            ) from exc
 
     tournament.updated_at = (now or datetime.now(UTC)).astimezone(UTC)
     return team_rows, member_rows
