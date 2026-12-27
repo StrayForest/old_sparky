@@ -3123,7 +3123,94 @@ class ExternalLoadWorkflowContractTests(unittest.TestCase):
             "needs.resolve-load-source-and-profile",
             self.jobs["validate-external-inputs"],
         )
-        self.assertIn("needs.validate-external-inputs.result == 'success'", self.jobs["fixture-setup"])
+        jobs = yaml.safe_load(self.source)["jobs"]
+        setup = jobs["fixture-setup"]
+        self.assertEqual(setup["needs"], ["validate-external-inputs", "resolve-host-tools-pin"])
+        self.assertEqual(
+            setup["if"].strip(),
+            "needs.validate-external-inputs.result == 'success' && "
+            "needs.resolve-host-tools-pin.result == 'success' && "
+            "needs.resolve-host-tools-pin.outputs.host_tools_sha != ''",
+        )
+        resolver = jobs["resolve-host-tools-pin"]
+        self.assertEqual(resolver["needs"], "validate-external-inputs")
+        self.assertEqual(resolver["permissions"], {"contents": "read"})
+        self.assertNotIn("environment", resolver)
+        self.assertNotIn("secrets.", self.jobs["resolve-host-tools-pin"])
+        self.assertEqual(resolver["env"]["TARGET_SHA"], "${{ github.sha }}")
+        self.assertEqual(
+            resolver["env"]["APP_TARGET_SHA"],
+            "${{ needs.validate-external-inputs.outputs.app_target_sha }}",
+        )
+        checkout = next(step for step in resolver["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        script = next(step["run"] for step in resolver["steps"] if step.get("id") == "resolve")
+        self.assertLess(script.index("platform_host_tools_pin.py resolve"), script.index("git ls-tree"))
+        self._assert_fixture_pin_resolution(script)
+
+    def _assert_fixture_pin_resolution(self, script: str) -> None:
+        """Exercise the actual resolver shell with synthetic tree rows and no Git writes."""
+        git_stub = r"""
+git() {
+  case "$1" in
+    rev-parse) printf '%s\n' "$TARGET_SHA" ;;
+    status) return 0 ;;
+    ls-tree)
+      [[ "$2" == '--format=%(objectmode) %(objecttype) %(objectname)' &&
+         "$4" == -- && "$5" == platform/contracts/host_tools_pin.json ]] || return 2
+      case "$3" in
+        "$TARGET_SHA") printf '%s\n' "$RUNNER_ENTRY" ;;
+        "$APP_TARGET_SHA") printf '%s\n' "$APP_ENTRY" ;;
+        *) return 2 ;;
+      esac ;;
+    *) return 2 ;;
+  esac
+}
+"""
+        target, app = "a" * 40, "b" * 40
+        entry = "100644 blob " + "c" * 40
+        symlink = "120000 blob " + "c" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tool = root / "platform/tools/platform_host_tools_pin.py"
+            tool.parent.mkdir(parents=True)
+            tool.write_text(
+                'import os, sys\nprint("d" * 40)\nsys.exit(int(os.environ["RESOLVE_STATUS"]))\n',
+                encoding="ascii",
+            )
+            output = root / "output"
+            for case, source, runner_entry, app_entry, status, allowed in (
+                ("same commit", target, entry, entry, 0, True),
+                ("verified no-op", app, entry, entry, 0, True),
+                ("different blob", app, entry, "100644 blob " + "e" * 40, 0, False),
+                ("changed mode", app, entry, "100755 blob " + "c" * 40, 0, False),
+                ("missing app pin", app, entry, "", 0, False),
+                ("both missing", app, "", "", 0, False),
+                ("app symlink", app, entry, symlink, 0, False),
+                ("identical symlinks", app, symlink, symlink, 0, False),
+                ("invalid app source", "dev", entry, entry, 0, False),
+                ("strict resolution failed", app, entry, entry, 1, False),
+            ):
+                with self.subTest(case=case):
+                    output.write_bytes(b"")
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", git_stub + script], cwd=root,
+                        env={
+                            "PATH": "/usr/bin:/bin", "LC_ALL": "C", "RUNNER_TEMP": temporary,
+                            "GITHUB_WORKSPACE": temporary, "GITHUB_OUTPUT": str(output),
+                            "GITHUB_REF": "refs/heads/dev", "EXPECTED_REPOSITORY": "StrayForest/old_sparky",
+                            "TARGET_SHA": target, "APP_TARGET_SHA": source, "RESOLVE_STATUS": str(status),
+                            "RUNNER_ENTRY": runner_entry, "APP_ENTRY": app_entry,
+                        },
+                        capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="ascii"),
+                        "host_tools_sha=" + "d" * 40 + "\n" if allowed else "",
+                    )
+                    self.assertFalse((root / "retained-load-host-tools-pin").exists())
 
     def test_runner_environment_context_is_scoped_to_sampler_steps(self) -> None:
         jobs = yaml.safe_load(self.source)["jobs"]

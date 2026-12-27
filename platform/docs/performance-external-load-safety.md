@@ -14,6 +14,10 @@ quiet window, hidden control identity, dispatch and traffic measurements.
 Never substitute `external-vote`, schedule a run or invoke a helper directly.
 Run one attempt at a time. Stop if the active generation or app changes.
 
+Before fixture SSH, require successful input validation and host-tools resolution with a published generation. The secret-free resolver uses full Git history to validate the runner pin, then compares `platform/contracts/host_tools_pin.json` at `TARGET_SHA` and the authenticated `APP_TARGET_SHA`. Even a verified no-op requires the same regular Git blob and mode so setup and export cleanup agree on the generation. Stop before setup if resolution fails or either pin is absent, nonregular or different.
+
+After a pin refusal, verify that GitHub Actions reports `fixture-setup` as `skipped` for that exact run and attempt. Only then is there no fixture to abort, even if the namespace barrier reports `manual_required=1`. Award no load credit. If setup started or its status is uncertain, keep all containment and cleanup barriers in force and follow the retained-fixture emergency procedure.
+
 The private external handoff must carry these exact string values.
 
 | Field | Value |

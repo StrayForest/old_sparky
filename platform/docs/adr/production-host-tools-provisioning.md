@@ -261,13 +261,14 @@ Classify the full range from the active release, including permitted [activation
 - Only the dispatcher proof has the original verifier-plus-**C** source-only exception.
   Its **C** plus **P** requires runtime checks, installed-generation proof and app activation.
 - Parser **C** plus pin-only **P** after verifier activation requires authenticated recovery-only
-  reconciliation. Verify the app retains its old pin. A range still containing the runtime-sensitive
-  baseline fix requires normal runtime checks and app activation.
+  reconciliation. Verify the app retains its old pin. Including the external-load workflow's pin
+  check and its tests in **P** requires full Security, installed-generation proof and normal app
+  activation. A range still containing the runtime-sensitive baseline fix also requires runtime checks.
 
 **Block external load** until the exact `dev` pin resolves to the same installed generation as the
-[active app pin](../read-only-production-readiness.md). Setup can precede pin resolution and
-[export cleanup](../../tools/platform_workflow_remote_dispatch.py) requires matching pins.
-After a no-op with different pins, wait for app activation carrying **P** and recheck before dispatch.
+[active app pin](../read-only-production-readiness.md). The [external-load workflow](../../../.github/workflows/platform-production-external-load.yml)
+must verify matching pins before fixture setup. [Export cleanup](../../tools/platform_workflow_remote_dispatch.py)
+checks again. After a no-op with different pins, wait for app activation carrying **P** and recheck before dispatch.
 
 ### Closed source-versus-tested merge identity
 

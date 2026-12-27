@@ -3396,6 +3396,36 @@ class HostToolsBundleTests(unittest.TestCase):
         self.assertIn("`CURRENT.md` owns the installed active generation.", adr)
         self.assertNotIn("25c67089fdfca99f58d801cc529bb0e987f5ecf8", adr)
 
+        # Shipping the load guard alongside P must activate the app with its new pin.
+        activation = {
+            "platform/contracts/host_tools_pin.json",
+            "platform/docs/adr/production-host-tools-provisioning.md",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            ".github/workflows/platform-production-external-load.yml",
+            "platform/docs/performance-external-load-safety.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_external_load_workflow_contract.py",
+            "platform/tests/test_platform_secret_job_isolation.py",
+        }
+        source = ci_classifier.HOST_TOOLS_C_PR_SYSTEMD
+        pr = ci_classifier.classify(
+            sorted(activation), event="pull_request", target_sha=SOURCE_SHA, same_repository_dev_pr=True,
+        )
+        push = ci_classifier.classify(sorted(activation), event="push", branch="dev", target_sha=SOURCE_SHA)
+        cumulative = ci_classifier.classify_cumulative_baseline_paths(
+            sorted(source | activation), target_sha=SOURCE_SHA,
+        )
+        for manifest, deployable in ((pr, False), (push, True), (cumulative, True)):
+            with self.subTest(event=manifest["event"], files=manifest["files"]):
+                ci_classifier.validate_manifest(
+                    manifest, expected_target_sha=SOURCE_SHA, require_deployable=deployable,
+                )
+                self.assertEqual(manifest["class"], "full")
+                self.assertEqual(manifest["expected_gates"], list(ci_classifier.FULL_GATE_IDS))
+                self.assertEqual(manifest["deployable"], deployable)
+                self.assertFalse(manifest["fallback"] or manifest["runtime_sensitive"])
+                self.assertFalse(ci_classifier.is_host_tools_c_pr(manifest["files"]))
+
     def _installed_generation_fixture(
         self,
         root: Path,

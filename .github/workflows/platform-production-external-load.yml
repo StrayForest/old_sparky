@@ -643,6 +643,7 @@ jobs:
       host_tools_sha: ${{ steps.resolve.outputs.host_tools_sha }}
     env:
       TARGET_SHA: ${{ github.sha }}
+      APP_TARGET_SHA: ${{ needs.validate-external-inputs.outputs.app_target_sha }}
     steps:
       - name: Mask and remove control identity before host-tools resolution
         shell: bash
@@ -723,6 +724,17 @@ jobs:
           test "$(wc -l < "$pin_output" | tr -d '[:space:]')" = 1
           IFS= read -r host_tools_sha < "$pin_output"
           [[ "$host_tools_sha" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$APP_TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # A verified no-op may use a different app commit. Cleanup needs the same pin.
+          host_tools_pin_entry() {
+            git ls-tree --format='%(objectmode) %(objecttype) %(objectname)' "$1" -- platform/contracts/host_tools_pin.json
+          }
+          runner_pin="$(host_tools_pin_entry "$TARGET_SHA")"
+          app_pin="$(host_tools_pin_entry "$APP_TARGET_SHA")"
+          [[ "$runner_pin" =~ ^100(644|755)[[:space:]]blob[[:space:]][0-9a-f]{40}$ && "$app_pin" == "$runner_pin" ]] || {
+            echo "Runner and application must have an identical regular host-tools pin." >&2
+            exit 1
+          }
           printf 'host_tools_sha=%s\n' "$host_tools_sha" >> "$GITHUB_OUTPUT"
 
   # This job owns SSH only for trusted fixture setup. It does not checkout or
@@ -730,8 +742,13 @@ jobs:
   # external load runner.
   fixture-setup:
     name: Prepare external fixture with ephemeral SSH
-    needs: validate-external-inputs
-    if: needs.validate-external-inputs.result == 'success'
+    needs:
+      - validate-external-inputs
+      - resolve-host-tools-pin
+    if: >-
+      needs.validate-external-inputs.result == 'success' &&
+      needs.resolve-host-tools-pin.result == 'success' &&
+      needs.resolve-host-tools-pin.outputs.host_tools_sha != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     environment: production

@@ -120,7 +120,10 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
         source = _workflow("platform-production-external-load.yml")
         jobs = _job_blocks(source)
         self.assertIn("if: ${{ always() }}", jobs["validate-external-inputs"])
-        self.assertIn("needs: validate-external-inputs", jobs["fixture-setup"])
+        self.assertIn(
+            "needs:\n      - validate-external-inputs\n      - resolve-host-tools-pin\n    if:",
+            jobs["fixture-setup"],
+        )
         self.assertIn("environment: production", jobs["fixture-setup"])
         self.assertIn("manifest_ready:", jobs["fixture-setup"])
         derive = jobs["derive-diagnostic-source-binding"]
