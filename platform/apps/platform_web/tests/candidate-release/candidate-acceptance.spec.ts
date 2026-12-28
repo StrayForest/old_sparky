@@ -118,7 +118,11 @@ type RequestEvidence = {
   tournamentListRscExpectedCancellationCount: number;
   tournamentListRscCapturedDrainFailureCount: number;
   tournamentListRscOutsideDrainFailureCount: number;
-  firstTournamentListRscFailure?: { started: CandidateTournamentLinkPhase; failed: CandidateTournamentLinkPhase };
+  firstTournamentListRscFailure?: {
+    started: CandidateTournamentLinkPhase;
+    failed: CandidateTournamentLinkPhase;
+    flight: "prefetch_marked" | "unmarked_tree" | "other_rsc" | "unavailable";
+  };
   tournamentListRscFailuresTruncated: boolean;
   tournamentListRscFailureDiagnosticEmitted: boolean;
   requestFailureDiagnosticEmitted: boolean;
@@ -3151,10 +3155,20 @@ function recordCandidateTournamentListRscFailure(
     return;
   }
   evidence.tournamentListRscFailureCount += 1;
-  evidence.firstTournamentListRscFailure ??= {
-    started: metadata?.tournamentLinkStart ?? "unavailable",
-    failed: requestPage ? evidence.activeDeparturesByPage.get(requestPage)?.tournamentLinkPhase ?? "unavailable" : "unavailable",
-  };
+  if (!evidence.firstTournamentListRscFailure) {
+    const first: NonNullable<RequestEvidence["firstTournamentListRscFailure"]> = {
+      started: metadata?.tournamentLinkStart ?? "unavailable",
+      failed: requestPage ? evidence.activeDeparturesByPage.get(requestPage)?.tournamentLinkPhase ?? "unavailable" : "unavailable",
+      flight: "unavailable",
+    };
+    try {
+      const headers = request.headers();
+      first.flight = headers["next-router-prefetch"] || headers["next-router-segment-prefetch"]
+        ? "prefetch_marked"
+        : headers.rsc === "1" && headers["next-router-state-tree"] ? "unmarked_tree" : "other_rsc";
+    } catch { /* Missing diagnostic metadata cannot change strict failure handling. */ }
+    evidence.firstTournamentListRscFailure = first;
+  }
   if (capturedInStrictDrain) {
     evidence.tournamentListRscCapturedDrainFailureCount += 1;
   } else {
@@ -3180,6 +3194,7 @@ function emitCandidateTournamentListRscFailureDiagnostic(evidence: RequestEviden
       phase,
       first_link_start: evidence.firstTournamentListRscFailure?.started ?? "unavailable",
       first_link_failure: evidence.firstTournamentListRscFailure?.failed ?? "unavailable",
+      first_flight: evidence.firstTournamentListRscFailure?.flight ?? "unavailable",
       category: evidence.tournamentListRscFailuresTruncated
         ? "counter_saturated"
         : "unexpected_request_failure",
@@ -3890,6 +3905,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   assertCandidateTournamentListRscHealthy(evidence);
   await withCandidatePageDeparture(bracketPage, "page_close", () => bracketPage.close(), "bracket_navigation");
   assertCandidateTournamentListRscHealthy(evidence);
+  await page.bringToFront();
   await withCandidatePublicPageNavigation(
     page,
     "home_reset_navigation",
@@ -3901,6 +3917,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   // The server already rendered the link. Wait for RootLayout's client-only
   // insertion effect before draining viewport prefetches on this document.
   await expect(page.locator('next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]')).toHaveCount(1);
+  await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
   const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
   await expect(tournamentNavigationLink).toHaveCount(1);
   await expect(tournamentNavigationLink).toBeVisible();
@@ -3912,6 +3929,9 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     linkDeparture.tournamentLinkPhase = "focus";
     await tournamentNavigationLink.focus();
     await expect(tournamentNavigationLink).toBeFocused();
+    // Focus enables viewport prefetch. Observe intersection before draining
+    // requests, including when the router already has the route cached.
+    await expect(tournamentNavigationLink).toBeInViewport();
     // The earlier context drain precedes image settlement and focus. Keep any
     // later RSC requests inside this action until they reach a terminal event.
     await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation");
@@ -3922,6 +3942,7 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
     assertCandidateTournamentListRscHealthy(evidence);
     linkDeparture.tournamentLinkPhase = "destination";
     await expect(page).toHaveURL(/\/tournaments$/u);
+    await expect(tournamentNavigationLink).toContainClass("nav-link-active");
     await expect(card).toBeVisible();
     await expect.poll(async () => card.evaluate((node) => {
       const pictures = [...node.querySelectorAll("img")];

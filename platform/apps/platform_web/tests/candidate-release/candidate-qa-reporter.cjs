@@ -74,6 +74,7 @@ const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "phase",
   "first_link_start",
   "first_link_failure",
+  "first_flight",
   "category",
   "failure_count",
   "captured_drain_failure_count",
@@ -83,6 +84,7 @@ const TOURNAMENT_LIST_RSC_FAILURE_DIAGNOSTIC_KEYS = new Set([
   "truncated",
 ]);
 const TOURNAMENT_LINK_PHASES = new Set(["focus", "activation", "destination", "unavailable"]);
+const TOURNAMENT_FLIGHT_KINDS = new Set(["prefetch_marked", "unmarked_tree", "other_rsc", "unavailable"]);
 const TOURNAMENT_LIST_RSC_FAILURE_PHASES = new Set([
   "captured_drain_snapshot",
   "outside_captured_drain",
@@ -1736,7 +1738,11 @@ function safeTournamentListRscFailureDiagnostic(line, identity) {
     || !TOURNAMENT_LIST_RSC_FAILURE_PHASES.has(payload.phase)
     || !TOURNAMENT_LINK_PHASES.has(payload.first_link_start)
     || !TOURNAMENT_LINK_PHASES.has(payload.first_link_failure)
-    || (payload.failure_count === 0 && (payload.first_link_start !== "unavailable" || payload.first_link_failure !== "unavailable"))
+    || !TOURNAMENT_FLIGHT_KINDS.has(payload.first_flight)
+    || (payload.failure_count === 0 && (
+      payload.first_link_start !== "unavailable" || payload.first_link_failure !== "unavailable"
+      || payload.first_flight !== "unavailable"
+    ))
     || !TOURNAMENT_LIST_RSC_FAILURE_CATEGORIES.has(payload.category)
     || !boundedCount(payload.failure_count, 512)
     || !boundedCount(payload.captured_drain_failure_count, 512)
@@ -1761,6 +1767,7 @@ function safeTournamentListRscFailureDiagnostic(line, identity) {
   return `[candidate-tournament-list-rsc-failure-safe] journey=${identity.id}`
     + ` project=${payload.project} phase=${payload.phase} category=${payload.category}`
     + ` first_link_start=${payload.first_link_start} first_link_failure=${payload.first_link_failure}`
+    + ` first_flight=${payload.first_flight}`
     + ` failures=${payload.failure_count}`
     + ` captured_drain_failures=${payload.captured_drain_failure_count}`
     + ` outside_drain_failures=${payload.outside_drain_failure_count}`

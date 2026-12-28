@@ -389,6 +389,16 @@ function candidateNavigationDrainContractFailure(source) {
     && unwrap(call.arguments[1]).text === "navigation"
   ));
   if (anonymousDirectPageDepartures.length !== 0) return "anonymous_unlisted_page_departure";
+  const softLinkNavigations = anonymousNavigations.filter(({ call }) => (
+    call.arguments.length >= 2
+    && typescript.isStringLiteral(unwrap(call.arguments[1]))
+    && unwrap(call.arguments[1]).text === "tournament_link_click"
+  ));
+  if (softLinkNavigations.length !== 1) return "anonymous_tournament_link_click_missing_or_ambiguous";
+  const { call: softLink, index: softLinkIndex } = softLinkNavigations[0];
+  if (hasPriorTermination(anonymousStatements, softLinkIndex)) {
+    return "anonymous_tournament_link_click_unreachable";
+  }
   for (const [checkpoint, method] of activePageHardNavigations) {
     const matches = anonymousNavigations.filter(({ call }) => (
       call.arguments.length >= 2
@@ -468,16 +478,6 @@ function candidateNavigationDrainContractFailure(source) {
   if (adminNavigationCalls.length !== 1 || !isPageHardNavigation(adminNavigationCalls[0], "goto", "createdAdminPage")) {
     return "anonymous_admin_navigation_callback";
   }
-  const softLinkNavigations = anonymousNavigations.filter(({ call }) => (
-    call.arguments.length >= 2
-    && typescript.isStringLiteral(unwrap(call.arguments[1]))
-    && unwrap(call.arguments[1]).text === "tournament_link_click"
-  ));
-  if (softLinkNavigations.length !== 1) return "anonymous_tournament_link_click_missing_or_ambiguous";
-  const { call: softLink, index: softLinkIndex } = softLinkNavigations[0];
-  if (hasPriorTermination(anonymousStatements, softLinkIndex)) {
-    return "anonymous_tournament_link_click_unreachable";
-  }
   if (softLink.arguments.length !== 3) return "anonymous_tournament_link_click_arguments";
   if (!isIdentifier(unwrap(softLink.arguments[0]), "page")) {
     return "anonymous_tournament_link_click_page_binding";
@@ -553,6 +553,8 @@ function candidateNavigationDrainContractFailure(source) {
   if (softLinkDrain.length !== 1) return "anonymous_tournament_link_click_prepare_missing";
   const previousNavigation = anonymousNavigations.findLast(({ index }) => index < softLinkIndex);
   if (!previousNavigation) return "anonymous_tournament_link_hydration_missing";
+  const hardReload = anonymousNavigations.find(({ call }) => unwrap(call.arguments[1]).text === "tournament_hard_reload");
+  if (!hardReload || hardReload.index <= softLinkIndex) return "anonymous_tournament_hard_reload_order";
   const hydrationChecks = anonymousStatements.slice(previousNavigation.index + 1, softLinkDrain[0].index)
     .filter((statement) => {
       if (!typescript.isExpressionStatement(statement) || !typescript.isAwaitExpression(statement.expression)) return false;
@@ -599,6 +601,11 @@ function candidateNavigationDrainContractFailure(source) {
   if (!checksLinkFocus(linkSteps[focusIndex + 1]) || !checksLinkFocus(linkSteps[enterIndex - 1])) {
     return "anonymous_tournament_link_focus_recheck_missing";
   }
+  const viewportStep = linkSteps[focusIndex + 2];
+  if (focusIndex + 2 >= focusedPageDrains[0].index
+    || viewportStep?.getText(parsed) !== "await expect(tournamentNavigationLink).toBeInViewport();") {
+    return "anonymous_tournament_link_viewport_missing";
+  }
   const callbackDrain = directCalls(linkSteps, "settleCandidateContextRscFetchesBeforeNavigation")
     .filter(({ call }) => call.arguments.length === 2
       && isIdentifier(unwrap(call.arguments[0]), "anonymous")
@@ -628,6 +635,15 @@ function candidateNavigationDrainContractFailure(source) {
     && navigationCalls(unwrap(call.arguments[2]).body).length === 0
   ));
   if (pageCloses.length !== 4) return "anonymous_tournament_page_close_missing";
+  const bracketClose = pageCloses.find(({ call }) => isIdentifier(unwrap(call.arguments[0]), "bracketPage"));
+  const homeReset = anonymousNavigations.find(({ call }) => unwrap(call.arguments[1]).text === "home_reset_navigation");
+  if (!bracketClose || !homeReset || bracketClose.index >= homeReset.index
+    || anonymousStatements[homeReset.index - 1]?.getText(parsed) !== "await page.bringToFront();"
+    || !anonymousStatements.slice(homeReset.index + 1, softLinkDrain[0].index).some((step) => (
+      step.getText(parsed) === 'await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");'
+    ))) {
+    return "anonymous_tournament_home_page_not_foreground";
+  }
   const pageCloseDrains = directCalls(anonymousStatements, "settleCandidatePendingRscFetchesBeforeNavigation");
   for (const { call: closeCall, index: closeIndex } of pageCloses) {
     const closedPageName = unwrap(closeCall.arguments[0]);
@@ -663,6 +679,9 @@ function candidateNavigationDrainContractFailure(source) {
   }
   const softLinkSource = softLinkCallback.body.getText(parsed);
   if (!/expect\(page\)\.toHaveURL\(\/\\\/tournaments\$\/u\)/u.test(softLinkSource)
+    || !linkSteps.slice(enterIndex + 1, callbackDrain[0].index).some((step) => (
+      step.getText(parsed) === 'await expect(tournamentNavigationLink).toContainClass("nav-link-active");'
+    ))
     || !/expect\(card\)\.toBeVisible\(\)/u.test(softLinkSource)
     || !/item\.naturalWidth\s*>\s*0/u.test(softLinkSource)
     || softLinkSource.indexOf("settleCandidateContextRscFetchesBeforeNavigation")
@@ -721,9 +740,10 @@ test("candidate:anonymous-public-routes", async ({ page }) => {
   assertCandidateTournamentListRscHealthy(evidence);
   await withCandidatePageDeparture(bracketPage, "page_close", () => bracketPage.close(), "bracket_navigation");
   assertCandidateTournamentListRscHealthy(evidence);
+  await page.bringToFront();
   await withCandidatePublicPageNavigation(page, "home_reset_navigation", () => page.goto("/"), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "home_reset_navigation"));
-  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_hard_reload"));
   ${homeHydrationCheck}
+  await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
   const tournamentNavigationLink = page.locator('header.site-header nav a[href="/tournaments"]');
   await expect(tournamentNavigationLink).toHaveCount(1);
   await expect(tournamentNavigationLink).toBeVisible();
@@ -733,18 +753,21 @@ test("candidate:anonymous-public-routes", async ({ page }) => {
   await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {
     await tournamentNavigationLink.focus();
     await expect(tournamentNavigationLink).toBeFocused();
+    await expect(tournamentNavigationLink).toBeInViewport();
     await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation");
     assertCandidateTournamentListRscHealthy(evidence);
     await expect(tournamentNavigationLink).toBeFocused();
     await page.keyboard.press("Enter");
     assertCandidateTournamentListRscHealthy(evidence);
     await expect(page).toHaveURL(/\\/tournaments$/u);
+    await expect(tournamentNavigationLink).toContainClass("nav-link-active");
     await expect(card).toBeVisible();
     await expect.poll(async () => card.evaluate((node) => [...node.querySelectorAll("img")].every((item) => item.complete && item.naturalWidth > 0))).toBe(true);
     await settleCandidateContextRscFetchesBeforeNavigation(anonymous, "tournament_list_navigation");
     assertCandidateTournamentListRscHealthy(evidence);
   });
   assertCandidateTournamentListRscHealthy(evidence);
+  const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_hard_reload"));
   try {
     await withCandidatePublicPageNavigation(createdAdminPage, "admin_navigation", () => createdAdminPage.goto("/admin"));
   } catch {
@@ -844,6 +867,11 @@ assert.equal(
   "anonymous_unlisted_page_departure",
 );
 const anonymousHardReloadCall = 'const hardReload = await withCandidatePublicPageNavigation(page, "tournament_hard_reload", () => page.reload(), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_hard_reload"));';
+assert.equal(candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+  replaceAnonymousTestBody(navigationDrainFixture, anonymousHardReloadCall, ""),
+  homeHydrationCheck,
+  `${anonymousHardReloadCall}\n  ${homeHydrationCheck}`,
+)), "anonymous_tournament_hard_reload_order");
 assert.equal(
   candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
     navigationDrainFixture,
@@ -1013,6 +1041,24 @@ assert.equal(
   "the visible link is activated with Enter after focus",
 );
 const focusedPageDrain = 'await settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_list_navigation");';
+const focusedViewportCheck = "await expect(tournamentNavigationLink).toBeInViewport();";
+for (const [step, failure] of [
+  ["await page.bringToFront();", "anonymous_tournament_home_page_not_foreground"],
+  ['await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");', "anonymous_tournament_home_page_not_foreground"],
+  [focusedViewportCheck, "anonymous_tournament_link_viewport_missing"],
+  ['await expect(tournamentNavigationLink).toContainClass("nav-link-active");', "anonymous_tournament_link_destination_checks_missing"],
+]) {
+  for (const replacement of ["", step.replace("await ", ""), step.replace(/page|tournamentNavigationLink/u, "mobilePage"), `if (false) { ${step} }`]) {
+    assert.equal(candidateNavigationDrainContractFailure(
+      replaceAnonymousTestBody(navigationDrainFixture, step, replacement),
+    ), failure);
+  }
+}
+assert.equal(candidateNavigationDrainContractFailure(replaceAnonymousTestBody(
+  replaceAnonymousTestBody(navigationDrainFixture, focusedViewportCheck, ""),
+  focusedPageDrain,
+  `${focusedPageDrain} ${focusedViewportCheck}`,
+)), "anonymous_tournament_link_viewport_missing");
 for (const replacement of [
   "",
   focusedPageDrain.replace("await ", ""),
@@ -1682,6 +1728,7 @@ const tournamentListRscFailurePayload = (overrides = {}) => ({
   phase: "outside_captured_drain",
   first_link_start: "activation",
   first_link_failure: "destination",
+  first_flight: "unmarked_tree",
   category: "unexpected_request_failure",
   failure_count: 1,
   captured_drain_failure_count: 0,
@@ -1705,6 +1752,8 @@ const invalidTournamentListRscFailureEvents = [
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_link_start: "private-phase" })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_link_failure: "private-phase" })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_link_start: undefined })) },
+  { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_flight: "private-phase" })) },
+  { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ first_flight: undefined })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ category: "private-category" })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ failure_count: 513 })) },
   { title: rscDrainTitle, chunk: tournamentListRscFailureLine(tournamentListRscFailurePayload({ outside_drain_failure_count: 0 })) },
@@ -1736,6 +1785,7 @@ assert.deepEqual(reporterOutput.split("\n")
   "[candidate-tournament-list-rsc-failure-safe] journey=candidate:anonymous-public-routes@desktop-chromium"
     + " project=desktop-chromium phase=outside_captured_drain category=unexpected_request_failure"
     + " first_link_start=activation first_link_failure=destination"
+    + " first_flight=unmarked_tree"
     + " failures=1 captured_drain_failures=0 outside_drain_failures=1 expected_cancellations=1"
     + " policy_failures=1 truncated=false",
 ]);
@@ -4874,14 +4924,17 @@ assert.throws(() => tournamentListRscHelpers.assertHealthy(unownedCancellationEv
   /Candidate tournament-list RSC request failed/u,
   "a classified cancellation without the request's page owner cannot bypass the strict route counter");
 
-for (const duringNavigation of [false, true]) {
+for (const [duringNavigation, hasStateTree] of [[false, false], [true, false], [true, true]]) {
   const evidence = {
     ...healthyTournamentEvidence(),
     project: "pixel-5-chromium",
     journey: "candidate:anonymous-public-routes",
   };
-  const page = Object.freeze({ kind: "wrong-header-owner" });
-  const request = makeTournamentListRscRequest("/tournaments", { rsc: "1" });
+  const page = Object.freeze({ kind: "ordinary-flight-owner" });
+  const request = makeTournamentListRscRequest("/tournaments", {
+    rsc: "1",
+    ...(hasStateTree ? { "next-router-state-tree": "PRIVATE_TREE" } : {}),
+  });
   const tracker = createCandidateRequestCancellationTracker(candidateOrigin);
   const scope = duringNavigation ? tracker.beginOwnedAction(page, "navigation") : null;
   assert.equal(tracker.requestStarted(page, request, {
@@ -4892,7 +4945,7 @@ for (const duringNavigation of [false, true]) {
     rscHeader: "1",
     prefetchTier: null,
     hasSegmentPrefetch: false,
-    hasStateTree: false,
+    hasStateTree,
   }), true);
   assert.equal(tracker.failureOwnership(request), duringNavigation ? "started_during_navigation" : "outside_action");
   const expected = tracker.isExpectedCancellation(request, "chromium", "net::ERR_ABORTED");
@@ -4918,7 +4971,8 @@ for (const duringNavigation of [false, true]) {
     ? "first_link_start=activation first_link_failure=destination"
     : "first_link_start=unavailable first_link_failure=unavailable"),
   "start phase is immutable and unrelated pages never inherit the link action");
-  assert.doesNotMatch(reporterOutput, /candidate\.local\.test|_rsc=synthetic|ERR_ABORTED|candidate-policy-state-diagnostic-rejected-safe/u);
+  assert.ok(reporterOutput.includes(hasStateTree ? "first_flight=unmarked_tree" : "first_flight=other_rsc"));
+  assert.doesNotMatch(reporterOutput, /PRIVATE_TREE|candidate\.local\.test|_rsc=synthetic|ERR_ABORTED|candidate-policy-state-diagnostic-rejected-safe/u);
   tracker.requestFinished(request);
   if (scope) assert.equal(tracker.endOwnedAction(scope), true);
 }
