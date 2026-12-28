@@ -211,6 +211,10 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                 status, _, body = _https_request(private_port, "/assets/candidate.txt")
                 self.assertEqual((status, body), (200, b"candidate-asset\n"))
 
+                # During graceful reload the closed worker can still return 503
+                # after the new worker has already served a successful probe.
+                old_workers = public_gate._workers(process.pid)
+                self.assertEqual(len(old_workers), 1)
                 gate_path.write_bytes(public_gate.PUBLIC_GATE_OPEN_BYTES)
                 subprocess.run(
                     [nginx, "-s", "reload", "-p", str(root), "-c", str(nginx_config)],
@@ -218,6 +222,7 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                     capture_output=True,
                     timeout=10,
                 )
+                public_gate._wait_for_drain(old_workers, timeout=5)
                 _wait_for_status(https_port, "/", 200, process)
                 status, _, body = _wait_for_status(
                     https_port, "/api/v1/health/ready", 200, process
@@ -233,6 +238,7 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 301)
                 self.assertEqual(headers.get("location"), "https://old-sparky.com/candidate")
+                self.assertEqual(len(public_gate._workers(process.pid)), 1)
                 self._assert_upstream_reuse(https_port)
                 self._assert_home_cache_policy(https_port)
             finally:
