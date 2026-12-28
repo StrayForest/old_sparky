@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from datetime import UTC, date, datetime
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from sqlalchemy.dialects import postgresql
 from starlette.responses import Response
 
@@ -103,8 +104,19 @@ class _CatalogRedis:
     async def get(self, key: str) -> bytes | None:
         return self.values.get(key)
 
-    async def set(self, key: str, value: bytes, *, ex: int) -> None:
+    async def set(self, key: str, value: bytes, *, ex: int, nx: bool) -> bool:
+        if nx and key in self.values:
+            return False
         self.values[key] = value
+        return True
+
+    async def eval(
+        self, script: str, count: int, key: str, token: bytes, value: bytes, ttl: int
+    ) -> int:
+        if self.values.get(key) != token:
+            return 0
+        self.values[key] = value
+        return 1
 
 
 class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
@@ -131,6 +143,7 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
     async def test_public_list_filters_and_sorts_before_page_aggregation(self) -> None:
         db_session = Mock()
         db_session.connection = AsyncMock()
+        db_session.close = AsyncMock()
         db_session.scalar = AsyncMock()
         db_session.execute = AsyncMock(return_value=tournament_result())
         result = await list_tournaments(
@@ -188,10 +201,19 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
     async def test_public_list_cold_and_cached_responses_share_the_same_body(self) -> None:
         db_session = Mock()
         db_session.connection = AsyncMock()
-        db_session.execute = AsyncMock(
-            return_value=tournament_result(row_count=2, include_media=True)
-        )
+        db_session.close = AsyncMock()
+
+        async def read_page(statement):
+            # Let the other seven requests see the outstanding reservation.
+            await asyncio.sleep(0)
+            return tournament_result(row_count=2, include_media=True)
+
+        db_session.execute = AsyncMock(side_effect=read_page)
         redis = _CatalogRedis()
+        order = Mock()
+        order.attach_mock(db_session.close, "release")
+        redis.eval = AsyncMock(wraps=redis.eval)
+        order.attach_mock(redis.eval, "publish")
         media_descriptors = {
             "cover-asset": MediaDescriptorResponse(
                 asset_id="cover-asset",
@@ -249,9 +271,17 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://testserver",
             ) as client:
-                cold = await client.get("/tournaments", params={"limit": 1})
+                cold, *followers = await asyncio.gather(
+                    *(client.get("/tournaments", params={"limit": 1}) for _ in range(8))
+                )
                 warm = await client.get("/tournaments", params={"limit": 1})
 
+        self.assertEqual([call[0] for call in order.mock_calls], ["release", "publish"])
+        db_session.connection.assert_awaited_once()
+        for follower in followers:
+            self.assertEqual(follower.status_code, 200)
+            self.assertEqual(follower.content, cold.content)
+            self.assertEqual(follower.headers, cold.headers)
         self.assertEqual(cold.status_code, 200, cold.text)
         self.assertEqual(warm.status_code, 200, warm.text)
         self.assertEqual(cold.content, warm.content)
@@ -371,7 +401,7 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
         )
 
         with patch(
-            "apps.platform_api.app.api.routes.tournaments.get_public_tournament_list_cache",
+            "apps.platform_api.app.api.routes.tournaments.get_or_build_public_tournament_list",
             AsyncMock(return_value=cached),
         ):
             result = await list_tournaments(
@@ -392,9 +422,32 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
         db_session.execute.assert_not_called()
         db_session.connection.assert_not_called()
 
+    async def test_invalid_queries_cannot_alias_cached_public_pages(self) -> None:
+        db_session = Mock()
+        with patch(
+            "apps.platform_api.app.api.routes.tournaments.get_or_build_public_tournament_list"
+        ) as lookup:
+            for rank, cursor in (([], ""), (["oracle"], None), ([""], None)):
+                with self.subTest(rank=rank, cursor=cursor), self.assertRaises(HTTPException) as exc:
+                    await list_tournaments(
+                        search=None,
+                        rank=rank,
+                        open_registration=False,
+                        status_filter=None,
+                        participants_sort=None,
+                        date_sort=None,
+                        limit=9,
+                        cursor=cursor,
+                        db_session=db_session,
+                    )
+                self.assertEqual(exc.exception.status_code, 422)
+            lookup.assert_not_called()
+        db_session.connection.assert_not_called()
+
     async def test_public_status_and_date_sort_apply_before_pagination(self) -> None:
         db_session = Mock()
         db_session.connection = AsyncMock()
+        db_session.close = AsyncMock()
         db_session.scalar = AsyncMock()
         db_session.execute = AsyncMock(return_value=empty_result())
         result = await list_tournaments(
@@ -564,6 +617,7 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
     async def test_public_cursor_filters_after_the_last_created_tournament(self) -> None:
         db_session = Mock()
         db_session.connection = AsyncMock()
+        db_session.close = AsyncMock()
         db_session.execute = AsyncMock(return_value=empty_result())
         cursor = encode_cursor(
             {
@@ -597,6 +651,7 @@ class PlatformTournamentPaginationTests(PlatformIsolatedAsyncioTestCase):
     async def test_public_list_uses_an_extra_row_to_detect_more(self) -> None:
         db_session = Mock()
         db_session.connection = AsyncMock()
+        db_session.close = AsyncMock()
         db_session.scalar = AsyncMock()
         db_session.execute = AsyncMock(return_value=tournament_result(row_count=2))
         result = await list_tournaments(

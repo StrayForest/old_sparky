@@ -15,11 +15,25 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { NextRequest } from "next/server";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createAuthSessionActions, type AuthStatus } from "../../components/auth/auth-provider";
+import { NewPatchRibbon } from "../../components/home/home-page-content";
+import { notifyPlatformUnauthorized, registerPlatformUnauthorizedHandler } from "../../lib/auth-session-signal";
+import type { PlatformUser } from "../../lib/platform-types";
 import {
+  getMyTournamentSummaries,
+  getPublicHomeContent,
+  getTournamentSummaries,
   getTournamentWorkspace,
   PlatformApiError,
+  platformApiRequest,
+  prewarmPlatformCsrfToken,
+  resetPlatformCsrfToken,
   setTournamentReadyCheckChoice,
 } from "../../lib/platform-api";
+import { getInitialPublicCatalog } from "../../lib/server-public-catalog";
+import { isNewPatch } from "../../lib/patch-format";
 import {
   CPU_PROFILE_SAMPLING,
   categoryForFrame,
@@ -71,6 +85,337 @@ function deferred<T = void>() {
   });
   return { promise, resolve };
 }
+
+test("featured patch shows NEW only during its first three days", () => {
+  const publishedAt = "2026-07-09T12:00:00Z";
+  const published = Date.parse(publishedAt);
+  const threeDays = 3 * 24 * 60 * 60 * 1000;
+  expect(isNewPatch(publishedAt, published - 1)).toBe(false);
+  expect(isNewPatch(publishedAt, published)).toBe(true);
+  expect(isNewPatch(publishedAt, published + threeDays - 1)).toBe(true);
+  expect(isNewPatch(publishedAt, published + threeDays)).toBe(false);
+
+  const renderRibbon = (ageDays: number) => renderToStaticMarkup(createElement(NewPatchRibbon, {
+    publishedAt: new Date(Date.now() - ageDays * 86_400_000).toISOString(),
+  }));
+  expect(renderRibbon(2)).toBe('<span class="patch-new-ribbon">NEW</span>');
+  expect(renderRibbon(4)).toBe("");
+});
+
+test("home uses only the anonymous feed and its own revalidation policy", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      expect(String(input)).toMatch(/\/content\/home$/u);
+      expect(init?.credentials).toBe("omit");
+      expect(init?.next?.revalidate).toBe(300);
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      expect([...new Headers(init?.headers)]).toEqual([["accept", "application/json"]]);
+      return Response.json({ patches: [], videos: [] });
+    };
+    await expect(getPublicHomeContent()).resolves.toEqual({ patches: [], videos: [] });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("anonymous first page joins cold and expired bursts, never filters or personal reads", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalNow = Date.now;
+  let now = originalNow();
+  let reads = 0;
+  let result = deferred<Response>();
+  const page = (cursor: string) => Response.json([], { headers: { "X-Next-Cursor": cursor } });
+  try {
+    Date.now = () => now;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      expect(init?.cache).toBe("no-store");
+      if (url.pathname.endsWith("/mine")) {
+        expect(init?.credentials).toBe("include");
+        return page("mine");
+      }
+      expect(init?.credentials).toBe("omit");
+      expect([...new Headers(init?.headers)]).toEqual([["accept", "application/json"]]);
+      if (url.searchParams.has("cursor")) return page("other");
+      expect(url.search).toBe("?limit=9");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      reads += 1;
+      return result.promise;
+    };
+    for (const cursor of ["cold", "expired"]) {
+      const burst = Array.from({ length: 8 }, () => getInitialPublicCatalog());
+      expect(reads).toBe(cursor === "cold" ? 1 : 2);
+      result.resolve(page(cursor));
+      expect((await Promise.all(burst)).map((item) => item.nextCursor)).toEqual(Array(8).fill(cursor));
+      now += 14_999;
+      expect((await getInitialPublicCatalog()).nextCursor).toBe(cursor);
+      expect((await getMyTournamentSummaries()).nextCursor).toBe("mine");
+      expect((await getTournamentSummaries({ cursor })).nextCursor).toBe("other");
+      result = deferred<Response>();
+      now += 1;
+    }
+    const failed = getInitialPublicCatalog();
+    result.resolve(new Response(null, { status: 503 }));
+    await expect(failed).rejects.toMatchObject({ status: 503 });
+    result = deferred<Response>();
+    result.resolve(page("recovered"));
+    expect((await getInitialPublicCatalog()).nextCursor).toBe("recovered");
+    expect(reads).toBe(4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    Date.now = originalNow;
+  }
+});
+
+test("the shared first page rejects browser access", () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+  try {
+    expect(() => getInitialPublicCatalog()).toThrow("server-only");
+  } finally {
+    if (originalWindow) {
+      Object.defineProperty(globalThis, "window", originalWindow);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+});
+
+test("ready intent shares one token request and discards late results after session changes", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+  resetPlatformCsrfToken();
+  const signals: AbortSignal[] = [];
+  const sent: Array<string | null> = [];
+  let token = deferred<Response>();
+  const issued = "a".repeat(64);
+  const rotated = "b".repeat(64);
+  const vote = () => setTournamentReadyCheckChoice("ready-fixture", "yes");
+  try {
+    globalThis.fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/csrf")) {
+        expect(init?.credentials).toBe("include");
+        expect(init?.cache).toBe("no-store");
+        signals.push(init!.signal!);
+        return token.promise;
+      }
+      if (String(input).endsWith("/auth/login")) {
+        return Response.json({}, { headers: { "X-CSRF-Token": rotated } });
+      }
+      expect(String(input)).toMatch(/\/ready-check\/vote$/u);
+      sent.push(new Headers(init?.headers).get("X-CSRF-Token"));
+      return Response.json({ current_user_choice: "yes" });
+    };
+
+    const intents = [prewarmPlatformCsrfToken(), prewarmPlatformCsrfToken()];
+    const click = vote();
+    expect(signals).toHaveLength(1);
+    expect(sent).toEqual([]);
+    token.resolve(Response.json({ csrf_token: issued }));
+    await Promise.all([...intents, click]);
+    expect(sent).toEqual([issued]);
+
+    resetPlatformCsrfToken();
+    token = deferred<Response>();
+    const stale = prewarmPlatformCsrfToken();
+    const staleClick = vote();
+    await platformApiRequest("/auth/login", { method: "POST", csrfPolicy: "origin-only" });
+    expect(signals[1].aborted).toBe(true);
+    token.resolve(Response.json({ csrf_token: issued }));
+    await stale;
+    await expect(staleClick).rejects.toMatchObject({ name: "AbortError" });
+    await vote();
+    expect(sent).toEqual([issued, rotated]);
+    expect(signals).toHaveLength(2);
+
+    resetPlatformCsrfToken();
+    token = deferred<Response>();
+    const failed = prewarmPlatformCsrfToken();
+    token.resolve(new Response(null, { status: 503 }));
+    await failed;
+    token = deferred<Response>();
+    token.resolve(Response.json({ csrf_token: issued }));
+    await vote();
+    expect(signals).toHaveLength(4);
+    expect(sent).toEqual([issued, rotated, issued]);
+  } finally {
+    resetPlatformCsrfToken();
+    globalThis.fetch = originalFetch;
+    if (originalWindow) {
+      Object.defineProperty(globalThis, "window", originalWindow);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+});
+
+test("only current-session 401s clear the user and token, including on CSRF replay", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+  let clearCount = 0;
+  const unregister = registerPlatformUnauthorizedHandler(() => { clearCount += 1; });
+  const invalidSession = () => Response.json({ detail: "Session is invalid." }, { status: 401 });
+  const vote = () => setTournamentReadyCheckChoice("ready-fixture", "yes");
+  try {
+    for (const replay of [false, true]) {
+      for (const phase of ["before-response", "reading-body", "current"]) {
+        resetPlatformCsrfToken();
+        clearCount = 0;
+        const started = deferred();
+        const response = deferred<Response>();
+        const parsing = deferred();
+        const body = deferred();
+        const sent: Array<string | null> = [];
+        const rotated = "b".repeat(64);
+        let tokenReads = 0;
+        globalThis.fetch = async (input, init) => {
+          if (String(input).endsWith("/auth/csrf")) {
+            tokenReads += 1;
+            return Response.json({ csrf_token: String(tokenReads).repeat(64) });
+          }
+          if (String(input).endsWith("/auth/login")) {
+            return Response.json({}, { headers: { "X-CSRF-Token": rotated } });
+          }
+          sent.push(new Headers(init?.headers).get("X-CSRF-Token"));
+          if (replay && sent.length === 1) {
+            return Response.json({ detail: "CSRF token is missing or invalid." }, { status: 403 });
+          }
+          if (sent.length === (replay ? 2 : 1)) {
+            started.resolve();
+            return response.promise;
+          }
+          return Response.json({ current_user_choice: "yes" });
+        };
+        const oldVote = expect(vote()).rejects.toMatchObject({ status: 401 });
+        await started.promise;
+        if (phase === "reading-body") {
+          const delayed = invalidSession();
+          delayed.clone = () => {
+            const copy = invalidSession();
+            copy.json = async () => {
+              parsing.resolve();
+              await body.promise;
+              return { detail: "Session is invalid." };
+            };
+            return copy;
+          };
+          response.resolve(delayed);
+          await parsing.promise;
+        }
+        if (phase !== "current") {
+          await platformApiRequest("/auth/login", { method: "POST", csrfPolicy: "origin-only" });
+        }
+        if (phase === "reading-body") body.resolve();
+        else response.resolve(invalidSession());
+        await oldVote;
+        expect(clearCount).toBe(phase === "current" ? 1 : 0);
+        await vote();
+        expect(tokenReads).toBe((replay ? 2 : 1) + (phase === "current" ? 1 : 0));
+        expect(sent.at(-1)).toBe(phase === "current" ? String(tokenReads).repeat(64) : rotated);
+      }
+    }
+  } finally {
+    unregister();
+    resetPlatformCsrfToken();
+    globalThis.fetch = originalFetch;
+    if (originalWindow) {
+      Object.defineProperty(globalThis, "window", originalWindow);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+});
+
+test("delayed user refreshes cannot replace a later login, logout or invalidation", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+  resetPlatformCsrfToken();
+  const user: PlatformUser = {
+    id: "new-user", email: null, display_name: "Player", status: "active",
+    created_at: "2026-07-09T12:00:00Z", roles: [], can_create_public_tournaments: false,
+  };
+  const state: { user: PlatformUser | null; status: AuthStatus } = { user: null, status: "anonymous" };
+  const session = createAuthSessionActions(
+    (next) => { state.user = next; },
+    (next) => { state.status = next; },
+  );
+  const clearUser = () => session.replaceUser(null);
+  const unregister = registerPlatformUnauthorizedHandler(clearUser);
+  const issued = "a".repeat(64);
+  let pending = deferred<Response>();
+  const signals: AbortSignal[] = [];
+  const denied = () => Response.json({ detail: "Session is invalid." }, { status: 401 });
+  try {
+    globalThis.fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/login")) {
+        return Response.json({ user }, { headers: { "X-CSRF-Token": issued } });
+      }
+      if (String(input).endsWith("/users/me")) {
+        signals.push(init!.signal!);
+        // Deliberately finish even if the request was cancelled during parsing.
+        return pending.promise;
+      }
+      expect(String(input)).toMatch(/\/ready-check\/vote$/u);
+      expect(new Headers(init?.headers).get("X-CSRF-Token")).toBe(issued);
+      return Response.json({ current_user_choice: "yes" });
+    };
+
+    const beforeLogin = session.refreshUser();
+    const login = await platformApiRequest<{ user: PlatformUser }>("/auth/login", {
+      method: "POST", csrfPolicy: "origin-only",
+    });
+    session.replaceUser(login.user);
+    pending.resolve(denied());
+    await beforeLogin;
+    expect(signals[0].aborted).toBe(true);
+    expect(state).toEqual({ user, status: "authenticated" });
+    await setTournamentReadyCheckChoice("ready-fixture", "yes");
+
+    // Supersession without a new token also suppresses the global 401 signal.
+    pending = deferred<Response>();
+    const older = session.refreshUser();
+    const previous = pending;
+    pending = deferred<Response>();
+    const newer = session.refreshUser();
+    pending.resolve(Response.json(user));
+    await newer;
+    previous.resolve(denied());
+    await older;
+    expect(state).toEqual({ user, status: "authenticated" });
+    await setTournamentReadyCheckChoice("ready-fixture", "yes");
+
+    for (const clear of [clearUser, () => notifyPlatformUnauthorized("Session is invalid.")]) {
+      session.replaceUser(user);
+      pending = deferred<Response>();
+      const beforeClear = session.refreshUser();
+      clear();
+      pending.resolve(Response.json(user));
+      await beforeClear;
+      expect(state).toEqual({ user: null, status: "anonymous" });
+    }
+
+    pending = deferred<Response>();
+    const failed = session.refreshUser();
+    session.replaceUser(user);
+    pending.resolve(new Response(null, { status: 503 }));
+    await failed;
+    expect(state).toEqual({ user, status: "authenticated" });
+  } finally {
+    unregister();
+    session.cancelRefresh();
+    resetPlatformCsrfToken();
+    globalThis.fetch = originalFetch;
+    if (originalWindow) {
+      Object.defineProperty(globalThis, "window", originalWindow);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+});
 
 test("ready vote retries use bounded indexed delay and stop after two retries", async () => {
   const originalFetch = globalThis.fetch;
@@ -1087,8 +1432,10 @@ test("invite-only pages convert missing workspace proof into invite-code flow", 
 
   expect(detailPage).toContain("TournamentDetailClientPage");
   expect(detailPage).toContain("initialTournament={initialTournament}");
+  expect(detailPage).toContain("initialTournament = { denied: error.status }");
   expect(detailClientPage).toContain("PlatformApiError");
-  expect(detailClientPage).toContain("initialTournament?: TournamentDetail");
+  expect(detailClientPage).toContain('if ("denied" in tournament) return { status: "invite" }');
+  expect(detailClientPage).toContain("initialTournament?: TournamentDetailSeed");
   expect(detailClientPage).toContain("initialRequestRef");
   expect(detailClientPage).toContain("serverSeedVersionRef");
   expect(detailClientPage).toContain("serverSeedRef.current.payload !== initialTournament");

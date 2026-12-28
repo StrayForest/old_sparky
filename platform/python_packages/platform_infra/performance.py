@@ -191,6 +191,8 @@ class RequestPerformanceMetrics:
     compute_time_seconds: float = 0.0
     response_bytes: int = 0
     pool_checkout_wait_seconds: float = 0.0
+    pool_new_connection_seconds: float = 0.0
+    pool_new_connection_count: int = 0
     pool_connection_hold_seconds: float = 0.0
     pool_connection_hold_count: int = 0
     authenticated_read_admission_wait_seconds: float = 0.0
@@ -356,6 +358,24 @@ def install_sqlalchemy_query_metrics(sync_engine: Any) -> None:
         metrics.sql_query_count += 1
         metrics.sql_time_seconds += elapsed
         metrics.max_sql_time_seconds = max(metrics.max_sql_time_seconds, elapsed)
+
+    # Time successful physical connection setup within acquisition. Existing
+    # connections skip both signals. The remaining checkout span can include
+    # scheduling and pre-ping as well as waiting for an available connection.
+    @event.listens_for(sync_engine, "do_connect")
+    def before_connect(
+        _dialect: Any, connection_record: Any, _args: Any, _params: Any
+    ) -> None:
+        if _current_metrics.get() is not None:
+            connection_record.info["platform_connect_started_at"] = perf_counter()
+
+    @event.listens_for(sync_engine.pool, "connect")
+    def after_connect(_dbapi_connection: Any, connection_record: Any) -> None:
+        started_at = connection_record.info.pop("platform_connect_started_at", None)
+        metrics = _current_metrics.get()
+        if started_at is not None and metrics is not None:
+            metrics.pool_new_connection_count += 1
+            metrics.pool_new_connection_seconds += max(0.0, perf_counter() - started_at)
 
     # Pool events run on the synchronous engine behind SQLAlchemy's async
     # engine.  Store the timestamp on ConnectionRecord rather than on the
@@ -974,6 +994,11 @@ class RequestPerformanceMiddleware:
         timing_suffix = self._timing_suffix(metrics, now, selected=should_log)
         if not should_log:
             return
+        if metrics.pool_new_connection_count:
+            timing_suffix += (
+                f" pool_new_connection_count={metrics.pool_new_connection_count}"
+                f" pool_new_connection_ms={metrics.pool_new_connection_seconds * 1000:.2f}"
+            )
 
         if metrics.diagnostic_request_perf_capture:
             selection_reason = "diagnostic_plan"

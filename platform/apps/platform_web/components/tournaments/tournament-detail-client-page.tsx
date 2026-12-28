@@ -11,10 +11,12 @@ import { useI18n } from "@/components/i18n-provider";
 import { getTournamentWorkspace, PlatformApiError } from "@/lib/platform-api";
 import type { TournamentDetail } from "@/lib/types";
 
+export type TournamentDetailSeed = TournamentDetail | { denied: 401 | 403 };
+
 type TournamentDetailClientPageProps = {
   slug: string;
   inviteCode?: string;
-  initialTournament?: TournamentDetail | null;
+  initialTournament?: TournamentDetailSeed;
 };
 
 type DetailState =
@@ -28,15 +30,21 @@ type InitialRequest = {
   slug: string;
   inviteCode: string | null;
   sessionIdentity: string;
-  payload: TournamentDetail;
+  payload: TournamentDetailSeed;
   version: number;
   retryGeneration: number;
 };
 
+function initialDetailState(tournament: TournamentDetailSeed | undefined): DetailState {
+  if (tournament === undefined) return { status: "loading" };
+  if ("denied" in tournament) return { status: "invite" };
+  return { status: "ready", tournament };
+}
+
 type ServerSeed = {
   slug: string;
   inviteCode: string | null;
-  payload: TournamentDetail | null | undefined;
+  payload: TournamentDetailSeed | undefined;
 };
 
 type DetailContext = {
@@ -90,7 +98,7 @@ export function TournamentDetailClientPage({
   inviteCode,
   initialTournament
 }: TournamentDetailClientPageProps) {
-  const ssrWorkspaceReady = Boolean(initialTournament);
+  const ssrWorkspaceReady = initialTournament !== undefined && !("denied" in initialTournament);
   const { status: authStatus, user } = useAuth();
   const { t } = useI18n();
   const sessionIdentity = `${authStatus}:${user?.id ?? "anonymous"}`;
@@ -102,10 +110,8 @@ export function TournamentDetailClientPage({
     payload: initialTournament
   });
   const [retryGeneration, setRetryGeneration] = useState(0);
-  const [state, setState] = useState<DetailState>(() => initialTournament
-    ? { status: "ready", tournament: initialTournament }
-    : { status: "loading" });
-  const initialRequestRef = useRef<InitialRequest | null>(initialTournament
+  const [state, setState] = useState<DetailState>(() => initialDetailState(initialTournament));
+  const initialRequestRef = useRef<InitialRequest | null>(initialTournament !== undefined
     ? {
         slug,
         inviteCode: normalizedInviteCode,
@@ -142,7 +148,7 @@ export function TournamentDetailClientPage({
     };
     const version = ++serverSeedVersionRef.current;
     requestGeneration.current += 1;
-    initialRequestRef.current = initialTournament
+    initialRequestRef.current = initialTournament !== undefined
       ? {
           slug,
           inviteCode: normalizedInviteCode,
@@ -171,9 +177,7 @@ export function TournamentDetailClientPage({
     && sameDetailContext(lifecycleSettledContextRef.current, currentContext);
   const lifecycleGeneration = lifecycleGenerationRef.current;
   const displayState = serverSeedChanged
-    ? initialTournament
-      ? { status: "ready" as const, tournament: initialTournament }
-      : { status: "loading" as const }
+    ? initialDetailState(initialTournament)
     : sameDetailContext(stateContextRef.current, currentContext)
       ? state
       : { status: "loading" as const };
@@ -197,9 +201,7 @@ export function TournamentDetailClientPage({
     ) {
       settleLifecycle(currentContext);
       stateContextRef.current = currentContext;
-      setState(initialTournament
-        ? { status: "ready", tournament: initialTournament }
-        : { status: "loading" });
+      setState(initialDetailState(initialTournament));
       return;
     }
     initialRequestRef.current = null;

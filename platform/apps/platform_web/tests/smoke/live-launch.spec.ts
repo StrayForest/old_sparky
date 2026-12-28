@@ -1743,19 +1743,15 @@ async function waitForImageRouteContent(
   patchId: string,
 ): Promise<void> {
   if (route === "/") {
-    const contentResponsePromise = page.waitForResponse((response) => (
-      new URL(response.url()).pathname.endsWith("/api/v1/content/home")
-    ));
     const navigationResponse = await liveQaGoto(page, route);
     expect(navigationResponse?.ok(), "home route should render successfully").toBe(true);
-    const contentResponse = await contentResponsePromise;
-    expect(contentResponse.ok(), "home content should load successfully").toBe(true);
-    await expect(page.locator(".home-content-error")).toHaveCount(0);
+    await expect(page.locator(".patch-showcase-loading, .home-loading-grid-videos")).toHaveCount(0);
     await expect(
       page.locator(
         ".patch-showcase:not(.patch-showcase-loading), .home-content-group .home-empty-state",
       ).first(),
     ).toBeVisible();
+    await expect(page.locator(".home-content-error")).toHaveCount(0);
     return;
   }
 

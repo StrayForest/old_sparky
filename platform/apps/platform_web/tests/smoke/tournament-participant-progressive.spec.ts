@@ -341,7 +341,12 @@ test("registered detail uses compact workspace state and ready vote avoids full 
   await expect.poll(() => authBootstrapRequests).toBe(1);
 
   const workspaceRequestsBeforeVote = [...workspaceRequests];
-  await page.getByRole("button", { name: "Подтвердить участие" }).click();
+  const readyButton = page.getByRole("button", { name: "Подтвердить участие" });
+  expect(csrfRequests).toBe(0);
+  await readyButton.focus();
+  await expect.poll(() => csrfRequests).toBe(1);
+  expect(readyVoteRequests).toBe(0);
+  await readyButton.click();
   await expect(page.getByRole("button", { name: "Отменить подтверждение" })).toBeVisible();
   await expect(page.getByText("Участие подтверждено").last()).toBeVisible();
   await expect.poll(() => readyVoteRequests).toBe(1);
@@ -559,13 +564,8 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
   });
   await page.goto(`/tournaments/${privateBearerSlug}`);
   await expect(page.locator(".tournament-invite-gate")).toBeVisible();
-  await expect.poll(() => bearerWorkspaceRequests.length).toBe(inviteTransitionStart + 2);
+  await expect.poll(() => bearerWorkspaceRequests.length).toBe(inviteTransitionStart + 1);
   await expectBearerWorkspaceRequests(page, [
-    {
-      slug: privateBearerSlug,
-      inviteCode: null,
-      workspaceView: "detail"
-    },
     {
       slug: privateBearerSlug,
       inviteCode: null,
@@ -579,14 +579,14 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
   await expect(page).toHaveURL(`${webBaseUrl}/tournaments/${privateBearerSlug}?invite_code=${privateBearerCode}`);
   await expect(page.getByTestId("tournament-read-only-registration")).toBeVisible();
   await expect(page.locator(".tournament-invite-gate")).toHaveCount(0);
-  await expect.poll(() => bearerWorkspaceRequests.length).toBe(inviteTransitionStart + 3);
+  await expect.poll(() => bearerWorkspaceRequests.length).toBe(inviteTransitionStart + 2);
   await expectBearerWorkspaceRequests(page, [{
     slug: privateBearerSlug,
     inviteCode: privateBearerCode,
     workspaceView: "detail"
   }], page.getByTestId("tournament-read-only-registration"), {
     previousGeneration: inviteLifecycleGeneration
-  }, () => bearerWorkspaceRequests.slice(inviteTransitionStart + 2));
+  }, () => bearerWorkspaceRequests.slice(inviteTransitionStart + 1));
 
   const refreshStart = bearerWorkspaceRequests.length;
   const refreshLifecycleGeneration = await readLifecycleGeneration(page);
@@ -664,9 +664,11 @@ test("expired, revoked, and wrong bearer codes fail closed without echoing secre
   ] as const;
 
   for (const { code, heading, status } of cases) {
+    const before = bearerWorkspaceRequests.length;
     const response = await page.goto(`/tournaments/${privateBearerSlug}?invite_code=${code}`);
     expect(response?.status()).toBe(200);
-    await expect(page.locator("main").getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await waitForWorkspaceQuiescence(page, page.locator("main").getByRole("heading", { name: heading, exact: true }));
+    expect(bearerWorkspaceRequests.length).toBe(before + 1);
     await expect(page.locator("body")).not.toContainText(code);
     expect(bearerWorkspaceRequests.at(-1)).toEqual({
       slug: privateBearerSlug,

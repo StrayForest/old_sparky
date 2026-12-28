@@ -14,8 +14,7 @@ import { useResendCooldown } from "@/components/auth/use-resend-cooldown";
 import { safeAuthReturnPath } from "@/lib/auth-navigation";
 import {
   PlatformApiError,
-  platformApiRequest,
-  resetPlatformCsrfToken
+  platformApiRequest
 } from "@/lib/platform-api";
 import type {
   PlatformAuthRegistrationResponse,
@@ -145,7 +144,6 @@ export function AuthForm({ mode, returnTo, steamAuthError = false, googleAuthErr
       }
       if (isRegister && "verification_required" in authResponse && authResponse.verification_required) {
         clearUser();
-        resetPlatformCsrfToken();
         setVerificationEmail(credentials.email.toLowerCase());
         setVerificationCode("");
         setTurnstileToken(null);

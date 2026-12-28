@@ -1,16 +1,11 @@
-"use client";
-
 import Link from "next/link";
 import { ChevronRight, Play } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
-import { useI18n } from "@/components/i18n-provider";
+import { createElement, Fragment, Suspense } from "react";
 import { Hero } from "@/components/layout/hero";
 import { CspImage } from "@/components/media/csp-image";
-import {
-  platformApiMessage,
-  platformApiRequest
-} from "@/lib/platform-api";
-import { formatPatchDate, formatPatchTitle } from "@/lib/patch-format";
+import { translate as t } from "@/lib/i18n";
+import { getPublicHomeContent } from "@/lib/platform-api";
+import { formatPatchDate, formatPatchTitle, isNewPatch } from "@/lib/patch-format";
 import type { PlatformHomeContent } from "@/lib/platform-types";
 
 const dateFormatter = new Intl.DateTimeFormat("ru-RU", {
@@ -55,37 +50,7 @@ const patchArtwork = [
   "/assets/preview/patch-archive-rift.webp"
 ] as const;
 
-const NEW_PATCH_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
-
-function isNewPatch(publishedAt: string, now = Date.now()) {
-  const publishedTime = Date.parse(publishedAt);
-  const age = now - publishedTime;
-  return Number.isFinite(publishedTime) && age >= 0 && age < NEW_PATCH_WINDOW_MS;
-}
-
 export function HomePageContent() {
-  const { t } = useI18n();
-  const [content, setContent] = useState<PlatformHomeContent | null>(null);
-  const [loadError, setLoadError] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-    void platformApiRequest<PlatformHomeContent>("/content/home")
-      .then((payload) => {
-        if (!cancelled) {
-          setContent(payload);
-        }
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          setLoadError(platformApiMessage(error, t("home.contentLoadFailed")));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [t]);
-
   return (
     <>
       <div className="page-noise" aria-hidden="true" />
@@ -127,76 +92,9 @@ export function HomePageContent() {
           ))}
         </section>
 
-        {loadError ? <div className="home-content-error" role="status">{loadError}</div> : null}
-
-        <section className="home-content-group" aria-labelledby="home-patches-title">
-          <HomeSectionHeading
-            eyebrow={t("home.patchesEyebrow")}
-            id="home-patches-title"
-            title={t("home.patchesTitle")}
-          />
-          {!content && !loadError ? <HomePatchLoading /> : null}
-          {content && content.patches.length === 0 ? (
-            <div className="home-empty-state" role="status">{t("home.noPatches")}</div>
-          ) : null}
-          {content && content.patches.length > 0 ? (
-            <div className="patch-showcase">
-              <article className="patch-featured">
-                {isNewPatch(content.patches[0].published_at) ? <span className="patch-new-ribbon">NEW</span> : null}
-                <span aria-hidden="true" className="patch-featured-art">
-                  <CspImage fill sizes="(max-width: 820px) 100vw, 60vw" src={patchArtwork[0]} alt="" />
-                </span>
-                <div className="patch-featured-copy">
-                  <h3 className="patch-title">{formatPatchTitle(content.patches[0].title)}</h3>
-                  <span className="patch-date">{formatPatchDate(content.patches[0].published_at)}</span>
-                  <Link className="patch-read-action" href={`/patches/${content.patches[0].id}`}>
-                    {t("home.readPatch")}
-                    <ChevronRight aria-hidden="true" size={16} />
-                  </Link>
-                </div>
-              </article>
-              <div className="patch-archive">
-                {content.patches.slice(1, 4).map((patch, index) => (
-                  <Link className="patch-compact-card" href={`/patches/${patch.id}`} key={patch.id}>
-                    <span aria-hidden="true" className="patch-compact-art">
-                      <CspImage fill sizes="(max-width: 820px) 100vw, 32vw" src={patchArtwork[index + 1]} alt="" />
-                    </span>
-                    <span className="patch-compact-copy">
-                      <strong className="patch-title">{formatPatchTitle(patch.title)}</strong>
-                      <span className="patch-date">{formatPatchDate(patch.published_at)}</span>
-                    </span>
-                  </Link>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </section>
-
-        <section className="home-content-group" aria-labelledby="home-videos-title">
-          <HomeSectionHeading
-            eyebrow={t("home.videosEyebrow")}
-            id="home-videos-title"
-            title={t("home.videosTitle")}
-          />
-          {!content && !loadError ? <HomeVideoLoading count={4} /> : null}
-          {content && content.videos.length === 0 ? (
-            <div className="home-empty-state" role="status">{t("home.noVideos")}</div>
-          ) : null}
-          <div className="video-feed">
-            {content?.videos.slice(0, 4).map((video) => (
-              <a className="video-card" href={video.url} key={video.id} rel="noreferrer" target="_blank">
-                <span className="video-thumbnail">
-                  <CspImage alt="" height={270} src={video.thumbnail_url} width={480} />
-                  <span className="video-play"><Play aria-hidden="true" fill="currentColor" size={18} /></span>
-                </span>
-                <span className="video-card-copy">
-                  <strong>{video.title}</strong>
-                  <span>{dateFormatter.format(new Date(video.published_at))}</span>
-                </span>
-              </a>
-            ))}
-          </div>
-        </section>
+        <Suspense fallback={<HomeFeedSections />}>
+          <HomeFeed />
+        </Suspense>
 
         <nav className="home-socials" aria-labelledby="home-socials-title">
           <HomeSectionHeading
@@ -227,6 +125,95 @@ export function HomePageContent() {
   );
 }
 
+async function HomeFeed() {
+  const content = await getPublicHomeContent().catch(() => null);
+  return <HomeFeedSections content={content} />;
+}
+
+export function NewPatchRibbon({ publishedAt }: { publishedAt: string }) {
+  return isNewPatch(publishedAt)
+    ? createElement("span", { className: "patch-new-ribbon" }, t("home.newPatch"))
+    : null;
+}
+
+function HomeFeedSections({ content }: { content?: PlatformHomeContent | null }) {
+  const loadError = content === null ? t("home.contentLoadFailed") : "";
+  return (
+    <>
+      {loadError ? <div className="home-content-error" role="status">{loadError}</div> : null}
+
+      <section className="home-content-group" aria-labelledby="home-patches-title">
+        <HomeSectionHeading
+          eyebrow={t("home.patchesEyebrow")}
+          id="home-patches-title"
+          title={t("home.patchesTitle")}
+        />
+        {!content && !loadError ? <HomePatchLoading /> : null}
+        {content && content.patches.length === 0 ? (
+          <div className="home-empty-state" role="status">{t("home.noPatches")}</div>
+        ) : null}
+        {content && content.patches.length > 0 ? (
+          <div className="patch-showcase">
+            <article className="patch-featured">
+              <NewPatchRibbon publishedAt={content.patches[0].published_at} />
+              <span aria-hidden="true" className="patch-featured-art">
+                <CspImage fill sizes="(max-width: 820px) 100vw, 60vw" src={patchArtwork[0]} alt="" />
+              </span>
+              <div className="patch-featured-copy">
+                <h3 className="patch-title">{formatPatchTitle(content.patches[0].title)}</h3>
+                <span className="patch-date">{formatPatchDate(content.patches[0].published_at)}</span>
+                <Link className="patch-read-action" href={`/patches/${content.patches[0].id}`}>
+                  {t("home.readPatch")}
+                  <ChevronRight aria-hidden="true" size={16} />
+                </Link>
+              </div>
+            </article>
+            <div className="patch-archive">
+              {content.patches.slice(1, 4).map((patch, index) => (
+                <Link className="patch-compact-card" href={`/patches/${patch.id}`} key={patch.id}>
+                  <span aria-hidden="true" className="patch-compact-art">
+                    <CspImage fill sizes="(max-width: 820px) 100vw, 32vw" src={patchArtwork[index + 1]} alt="" />
+                  </span>
+                  <span className="patch-compact-copy">
+                    <strong className="patch-title">{formatPatchTitle(patch.title)}</strong>
+                    <span className="patch-date">{formatPatchDate(patch.published_at)}</span>
+                  </span>
+                </Link>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      <section className="home-content-group" aria-labelledby="home-videos-title">
+        <HomeSectionHeading
+          eyebrow={t("home.videosEyebrow")}
+          id="home-videos-title"
+          title={t("home.videosTitle")}
+        />
+        {!content && !loadError ? <HomeVideoLoading count={4} /> : null}
+        {content && content.videos.length === 0 ? (
+          <div className="home-empty-state" role="status">{t("home.noVideos")}</div>
+        ) : null}
+        <div className="video-feed">
+          {content?.videos.slice(0, 4).map((video) => (
+            <a className="video-card" href={video.url} key={video.id} rel="noreferrer" target="_blank">
+              <span className="video-thumbnail">
+                <CspImage alt="" height={270} src={video.thumbnail_url} width={480} />
+                <span className="video-play"><Play aria-hidden="true" fill="currentColor" size={18} /></span>
+              </span>
+              <span className="video-card-copy">
+                <strong>{video.title}</strong>
+                <span>{dateFormatter.format(new Date(video.published_at))}</span>
+              </span>
+            </a>
+          ))}
+        </div>
+      </section>
+    </>
+  );
+}
+
 function HomeSectionHeading({ eyebrow, id, title }: { eyebrow: string; id: string; title: string }) {
   return (
     <header className="home-section-heading">
@@ -241,7 +228,7 @@ function HomeSectionHeading({ eyebrow, id, title }: { eyebrow: string; id: strin
 
 function HomeVideoLoading({ count }: { count: number }) {
   return (
-    <div className="home-loading-grid home-loading-grid-videos" aria-label="Загрузка" role="status">
+    <div className="home-loading-grid home-loading-grid-videos" aria-label={t("home.loading")} role="status">
       {Array.from({ length: count }, (_, index) => <span key={index} />)}
     </div>
   );
@@ -249,7 +236,7 @@ function HomeVideoLoading({ count }: { count: number }) {
 
 function HomePatchLoading() {
   return (
-    <div aria-label="Загрузка" className="patch-showcase patch-showcase-loading" role="status">
+    <div aria-label={t("home.loading")} className="patch-showcase patch-showcase-loading" role="status">
       <span className="patch-featured" />
       <span className="patch-archive">
         {Array.from({ length: 3 }, (_, index) => <span className="patch-compact-card" key={index} />)}

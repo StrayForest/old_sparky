@@ -207,9 +207,9 @@ from apps.platform_api.app.services.tournament_runtime_cache import (
     register_tournament_runtime_cache_invalidator,
 )
 from apps.platform_api.app.services.tournament_catalog_cache import (
-    get_public_tournament_list_cache,
+    PublicTournamentListCacheEntry,
+    get_or_build_public_tournament_list,
     public_tournament_list_cache_key,
-    set_public_tournament_list_cache,
 )
 from apps.platform_api.app.services.tournament_catalog_read_models import (
     refresh_tournament_list_read_model_after_commit,
@@ -3562,20 +3562,16 @@ def _set_tournament_list_headers(
 
 
 def _tournament_list_response(
-    body: bytes,
-    *,
-    limit: int,
-    has_more: bool,
-    next_cursor: str | None,
+    entry: PublicTournamentListCacheEntry,
 ) -> Response:
     """Return the already validated catalogue DTOs as their canonical JSON."""
 
-    response = Response(content=body, media_type="application/json")
+    response = Response(content=entry.body, media_type="application/json")
     _set_tournament_list_headers(
         response,
-        limit=limit,
-        has_more=has_more,
-        next_cursor=next_cursor,
+        limit=entry.limit,
+        has_more=entry.has_more,
+        next_cursor=entry.next_cursor,
     )
     return response
 
@@ -3613,6 +3609,20 @@ async def list_tournaments(
     cursor: str | None = Query(default=None, max_length=2048),
     db_session: AsyncSession = Depends(get_lazy_db_session),
 ) -> Response:
+    # Validate before key normalization: unsupported ranks or an empty cursor
+    # must not alias an otherwise valid page on a warm cache.
+    try:
+        rank = list(normalize_tournament_allowed_ranks(rank))
+    except TournamentWorkflowError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid tournament rank filter.",
+        ) from exc
+    sort_key = tournament_cursor_sort(
+        participants_sort=participants_sort,
+        date_sort=date_sort,
+    )
+    decoded_cursor = decode_tournament_cursor(cursor, sort_key=sort_key)
     cache_key = public_tournament_list_cache_key(
         search=search,
         rank=rank,
@@ -3623,16 +3633,41 @@ async def list_tournaments(
         limit=limit,
         cursor=cursor,
     )
-    cached = await get_public_tournament_list_cache(cache_key)
-    if cached is not None:
-        return _tournament_list_response(
-            cached.body,
-            limit=cached.limit,
-            has_more=cached.has_more,
-            next_cursor=cached.next_cursor,
-        )
 
-    await checkout_db_connection(db_session)
+    async def build() -> PublicTournamentListCacheEntry:
+        try:
+            return await _load_public_tournament_page(
+                db_session,
+                search=search,
+                rank=rank,
+                open_registration=open_registration,
+                status_filter=status_filter,
+                participants_sort=participants_sort,
+                date_sort=date_sort,
+                limit=limit,
+                sort_key=sort_key,
+                decoded_cursor=decoded_cursor,
+            )
+        finally:
+            await release_db_connection(db_session)
+
+    entry = await get_or_build_public_tournament_list(cache_key, build)
+    return _tournament_list_response(entry)
+
+
+async def _load_public_tournament_page(
+    db_session: AsyncSession,
+    *,
+    search: str | None,
+    rank: list[str],
+    open_registration: bool,
+    status_filter: str | None,
+    participants_sort: str | None,
+    date_sort: str | None,
+    limit: int,
+    sort_key: str,
+    decoded_cursor: dict[str, Any] | None,
+) -> PublicTournamentListCacheEntry:
     projection = TournamentListReadModel
     filters = [
         projection.visibility == "public",
@@ -3657,11 +3692,6 @@ async def list_tournaments(
     if rank_filter is not None:
         filters.append(rank_filter)
 
-    sort_key = tournament_cursor_sort(
-        participants_sort=participants_sort,
-        date_sort=date_sort,
-    )
-    decoded_cursor = decode_tournament_cursor(cursor, sort_key=sort_key)
     page_stmt = select(projection).where(*filters)
     cursor_filter = tournament_cursor_filter(
         decoded_cursor,
@@ -3704,6 +3734,7 @@ async def list_tournaments(
             projection.id.desc(),
         )
 
+    await checkout_db_connection(db_session)
     rows = list((await db_session.execute(page_stmt.limit(limit + 1))).scalars().all())
     has_more = len(rows) > limit
     if has_more:
@@ -3744,16 +3775,8 @@ async def list_tournaments(
         if has_more and rows
         else None
     )
-    body = _tournament_list_body(serialized)
-    await set_public_tournament_list_cache(
-        cache_key,
-        body=body,
-        limit=limit,
-        has_more=has_more,
-        next_cursor=next_cursor,
-    )
-    return _tournament_list_response(
-        body,
+    return PublicTournamentListCacheEntry(
+        body=_tournament_list_body(serialized),
         limit=limit,
         has_more=has_more,
         next_cursor=next_cursor,

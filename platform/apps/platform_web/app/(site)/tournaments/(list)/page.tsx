@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { Hero } from "@/components/layout/hero";
 import { TournamentListClient } from "@/components/tournaments/tournament-list-client";
-import { getTournamentSummaries } from "@/lib/platform-api";
+import { getInitialPublicCatalog } from "@/lib/server-public-catalog";
 
 export const metadata: Metadata = {
   title: "Турниры",
@@ -9,10 +9,7 @@ export const metadata: Metadata = {
 };
 
 export default async function TournamentsPage() {
-  const initialPage = await getTournamentSummaries(
-    { limit: 9 },
-    { revalidateSeconds: 15 },
-  );
+  const initialPage = await getInitialPublicCatalog();
 
   return (
     <>

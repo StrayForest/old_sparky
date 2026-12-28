@@ -26,6 +26,7 @@ import type {
 } from "@/lib/types";
 import type {
   PlatformDeadlockDreamSlot,
+  PlatformHomeContent,
   PlatformMediaAccepted,
   PlatformMediaDeleteAccepted,
   PlatformMediaDescriptor,
@@ -302,7 +303,10 @@ export type PlatformRequestInit = RequestInit & {
 
 let cachedCsrfToken: string | null = null;
 let csrfTokenGeneration = 0;
-let pendingCsrfTokenRequest: Promise<string | null> | null = null;
+let pendingCsrfTokenRequest: {
+  controller: AbortController;
+  promise: Promise<string | null>;
+} | null = null;
 
 export class PlatformApiError extends Error {
   status: number;
@@ -347,8 +351,12 @@ async function platformFetch(
   );
 
   let sentCsrfToken: string | null = null;
+  const generation = csrfTokenGeneration;
   if (shouldProtectRequest) {
     const token = await getPlatformCsrfToken();
+    if (generation !== csrfTokenGeneration) {
+      throw new DOMException("Session changed", "AbortError");
+    }
     if (token) {
       headers.set(csrfHeaderName, token);
       sentCsrfToken = token;
@@ -356,10 +364,12 @@ async function platformFetch(
   }
 
   const response = await fetch(input, { ...requestInit, headers });
-  rememberIssuedCsrfToken(response);
   if (response.status === 401) {
-    resetPlatformCsrfToken();
-    await notifyIfSessionIsInvalid(response);
+    await handleUnauthorizedResponse(response, generation, requestInit.signal);
+    return response;
+  }
+  if (generation === csrfTokenGeneration) {
+    rememberIssuedCsrfToken(response);
   }
 
   const csrfTokenWasRejected = shouldProtectRequest
@@ -367,31 +377,43 @@ async function platformFetch(
     && await isRejectedCsrfToken(response);
   if (
     !csrfTokenWasRejected
+    || generation !== csrfTokenGeneration
     || !canReplayRequestBody(requestInit.body)
     || requestInit.signal?.aborted
   ) {
-    if (csrfTokenWasRejected && sentCsrfToken) {
+    if (csrfTokenWasRejected && sentCsrfToken && generation === csrfTokenGeneration) {
       invalidateRejectedCsrfToken(sentCsrfToken);
     }
     return response;
   }
 
   const freshToken = await refreshPlatformCsrfToken(sentCsrfToken as string);
-  if (!freshToken) {
+  if (!freshToken || generation !== csrfTokenGeneration) {
     return response;
   }
 
   const retryHeaders = new Headers(headers);
   retryHeaders.set(csrfHeaderName, freshToken);
   const retryResponse = await fetch(input, { ...requestInit, headers: retryHeaders });
-  rememberIssuedCsrfToken(retryResponse);
   if (retryResponse.status === 401) {
-    resetPlatformCsrfToken();
-    await notifyIfSessionIsInvalid(retryResponse);
-  } else if (await isRejectedCsrfToken(retryResponse)) {
+    await handleUnauthorizedResponse(retryResponse, generation, requestInit.signal);
+    return retryResponse;
+  }
+  if (generation === csrfTokenGeneration) {
+    rememberIssuedCsrfToken(retryResponse);
+  }
+  if (await isRejectedCsrfToken(retryResponse) && generation === csrfTokenGeneration) {
     invalidateRejectedCsrfToken(freshToken);
   }
   return retryResponse;
+}
+
+export async function prewarmPlatformCsrfToken(): Promise<void> {
+  try {
+    await getPlatformCsrfToken();
+  } catch {
+    // Intent is speculative. A subsequent action can start a fresh request.
+  }
 }
 
 async function getPlatformCsrfToken(): Promise<string | null> {
@@ -402,15 +424,17 @@ async function getPlatformCsrfToken(): Promise<string | null> {
     return cachedCsrfToken;
   }
   if (pendingCsrfTokenRequest) {
-    return pendingCsrfTokenRequest;
+    return pendingCsrfTokenRequest.promise;
   }
 
   const requestGeneration = csrfTokenGeneration;
+  const controller = new AbortController();
   const request = (async () => {
     const response = await fetch(`${apiBaseUrl}/auth/csrf`, {
       headers: { Accept: "application/json" },
       credentials: "include",
-      cache: "no-store"
+      cache: "no-store",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)])
     });
     if (response.status === 401 || response.status === 403) {
       return null;
@@ -431,12 +455,12 @@ async function getPlatformCsrfToken(): Promise<string | null> {
     }
     return payload.csrf_token;
   })();
-  pendingCsrfTokenRequest = request;
+  pendingCsrfTokenRequest = { controller, promise: request };
 
   try {
     return await request;
   } finally {
-    if (pendingCsrfTokenRequest === request) {
+    if (pendingCsrfTokenRequest?.promise === request) {
       pendingCsrfTokenRequest = null;
     }
   }
@@ -445,6 +469,7 @@ async function getPlatformCsrfToken(): Promise<string | null> {
 export function resetPlatformCsrfToken(): void {
   cachedCsrfToken = null;
   csrfTokenGeneration += 1;
+  pendingCsrfTokenRequest?.controller.abort();
   pendingCsrfTokenRequest = null;
 }
 
@@ -456,27 +481,35 @@ function rememberIssuedCsrfToken(response: Response): void {
   if (issuedToken.length < 32 || issuedToken.length > 128 || issuedToken === cachedCsrfToken) {
     return;
   }
+  resetPlatformCsrfToken();
   cachedCsrfToken = issuedToken;
-  csrfTokenGeneration += 1;
-  pendingCsrfTokenRequest = null;
 }
 
-async function notifyIfSessionIsInvalid(response: Response): Promise<void> {
+async function handleUnauthorizedResponse(
+  response: Response,
+  generation: number,
+  signal?: AbortSignal | null
+): Promise<void> {
+  if (generation !== csrfTokenGeneration || signal?.aborted) return;
+  let detail = "";
   try {
     const payload = await response.clone().json() as { detail?: unknown };
-    const detail = typeof payload.detail === "string" ? payload.detail : "";
-    notifyPlatformUnauthorized(detail);
+    detail = typeof payload.detail === "string" ? payload.detail : "";
   } catch {
     // A non-JSON 401 is not enough evidence to discard a known client session.
   }
+  // Login or a newer user refresh can supersede this response during parsing.
+  if (generation !== csrfTokenGeneration || signal?.aborted) return;
+  resetPlatformCsrfToken();
+  notifyPlatformUnauthorized(detail);
 }
 
 function invalidateRejectedCsrfToken(rejectedToken: string): void {
   if (cachedCsrfToken !== rejectedToken) {
     return;
   }
+  // Concurrent rejections in this session can join the same refresh.
   cachedCsrfToken = null;
-  csrfTokenGeneration += 1;
 }
 
 async function refreshPlatformCsrfToken(rejectedToken: string): Promise<string | null> {
@@ -484,7 +517,7 @@ async function refreshPlatformCsrfToken(rejectedToken: string): Promise<string |
     return cachedCsrfToken;
   }
   if (pendingCsrfTokenRequest) {
-    return pendingCsrfTokenRequest;
+    return pendingCsrfTokenRequest.promise;
   }
   invalidateRejectedCsrfToken(rejectedToken);
   return getPlatformCsrfToken();
@@ -530,7 +563,7 @@ export async function platformApiRequest<T>(
   const response = await platformFetch(platformApiUrl(path), {
     ...init,
     headers,
-    credentials: "include",
+    credentials: init.credentials ?? "include",
     cache: init.cache ?? "no-store"
   });
 
@@ -774,10 +807,16 @@ export function platformApiMessage(error: unknown, fallback: string, conflictFal
   return fallback;
 }
 
-type TournamentPageRequestOptions = {
-  signal?: AbortSignal;
-  revalidateSeconds?: number;
-};
+export function getPublicHomeContent(): Promise<PlatformHomeContent> {
+  return platformApiRequest<PlatformHomeContent>("/content/home", {
+    credentials: "omit",
+    cache: "force-cache",
+    next: { revalidate: 300 },
+    signal: AbortSignal.timeout(5_000)
+  });
+}
+
+type TournamentPageRequestOptions = { signal?: AbortSignal };
 
 export type TournamentWorkspaceRequestOptions = {
   participantsLimit?: number;
@@ -812,7 +851,7 @@ export async function getTournamentSummaries(
 
 export async function getMyTournamentSummaries(
   query: TournamentListQuery = {},
-  options: Pick<TournamentPageRequestOptions, "signal"> = {}
+  options: TournamentPageRequestOptions = {}
 ): Promise<TournamentPage> {
   return requestTournamentPage("/tournaments/mine", query, options);
 }
@@ -844,14 +883,12 @@ async function requestTournamentPage(
     params.set("date_sort", query.dateSort);
   }
 
+  const anonymousServerRead = path === "/tournaments" && typeof window === "undefined";
   const response = await platformFetch(`${apiBaseUrl}${path}?${params.toString()}`, {
     headers: { accept: "application/json" },
-    credentials: "include",
-    cache: path === "/tournaments" ? "default" : "no-store",
-    signal: options.signal,
-    ...(path === "/tournaments" && options.revalidateSeconds !== undefined
-      ? { next: { revalidate: options.revalidateSeconds } }
-      : {})
+    credentials: anonymousServerRead ? "omit" : "include",
+    cache: !anonymousServerRead && path === "/tournaments" ? "default" : "no-store",
+    signal: options.signal
   });
 
   if (!response.ok) {

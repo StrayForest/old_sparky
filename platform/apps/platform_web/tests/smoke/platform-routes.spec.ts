@@ -2270,29 +2270,27 @@ test("patch detail renders source icons for Urn, Rift, and Mid Boss objectives",
   ))).toBe(true);
 });
 
-test("featured patch shows NEW only during its first three days", async ({ page }, testInfo) => {
-  let publishedAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
-  await page.route("**/api/v1/content/home", async (route) => {
-    const response = await route.fetch();
-    const payload = await response.json();
-    payload.patches[0].published_at = publishedAt;
-    await route.fulfill({ response, json: payload });
+test("home streams patches and videos without a browser feed request", async ({ page }, testInfo) => {
+  let feedRequests = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/content/home") feedRequests += 1;
   });
 
-  await page.goto("/");
-  await expect(page.locator(".patch-new-ribbon")).toHaveText("NEW");
+  const document = await page.goto("/");
+  expect(document?.ok()).toBe(true);
+  const html = await document!.text();
+  expect(html).toContain("patch-featured-copy");
+  expect(html).toContain("Old Sparky Deadlock #1");
+  await expect(page.locator(".patch-featured")).toBeVisible();
+  await expect(page.locator(".video-card")).toHaveCount(4);
+  expect(feedRequests).toBe(0);
   if (testInfo.project.name === "desktop") {
     await page.locator(".patch-showcase").screenshot({
       animations: "allow",
       caret: "initial",
-      path: testInfo.outputPath("featured-patch-new.png"),
+      path: testInfo.outputPath("featured-patch.png"),
     });
   }
-
-  publishedAt = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString();
-  await page.reload();
-  await expect(page.locator(".patch-new-ribbon")).toHaveCount(0);
-  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("tournament cards keep compact and evenly aligned metadata", async ({ page }, testInfo) => {

@@ -25,6 +25,11 @@ client bundles. `/.well-known/security.txt` points to the HTTPS support form.
   one-time codes.
 - Sessions use a Secure, HttpOnly, host-only `__Host-` cookie with SameSite Lax.
   Unsafe cookie requests require same-origin evidence and a CSRF token.
+  Focusing or moving the pointer over an enabled Ready Check button can
+  fetch the token in advance. Only activating the button submits a vote.
+  The action shares any pending token request. Clearing the session cancels
+  that request and discards the cached token. A delayed `401` from the
+  previous session cannot clear the new session.
 - Profile, password, avatar, contacts, captain preferences and dream slots are
   owned by the authenticated account. New-password confirmation is an
   independent browser field; only the password manager may fill both.
@@ -135,6 +140,10 @@ exceptions live in the [security audit](application-security-audit.md).
   it never returns a different first unrevoked invite. Invite
   `max_uses`/`use_count`/`remaining_uses` fields are compatibility metadata,
   not bearer authorization or consumption state.
+- If the tournament detail workspace returns `401` or `403` during server
+  rendering, the page passes only the denial status to the invite gate.
+  Hydration skips the duplicate workspace read. Changing the invite code
+  or viewer identity triggers a fresh access check. An unknown slug returns `404`.
 - Custom invite codes at tournament creation and invite-code status lookup use
   the same strict raw-code validator: exactly 10–24 ASCII alphanumeric
   characters, canonicalized to uppercase. Punctuation, Unicode, control,
@@ -280,8 +289,9 @@ exceptions live in the [security audit](application-security-audit.md).
   without resubmitting the score.
 - Public and personal tournament cards are served from the rebuildable
   `tournament_list_read_models` projection with indexed filters and cursor/keyset
-  pagination. Source tables remain authoritative; `/tournaments/mine` is
-  private and uncached.
+  pagination. Invalid ranks or cursors on the public list return `422` even
+  when the [page is cached](production-architecture.md#request-and-data-flow).
+  Source tables remain authoritative. `/tournaments/mine` is private and uncached.
 
 Workflow changes require the dedicated workflow guardrails and role-matrix
 regression coverage.
@@ -304,10 +314,12 @@ patch ability references retain their icon and name without catalog ability
 description text. Source patch prose remains intact, and item/hero reference
 metadata keeps its existing display behavior.
 
-Home summaries use a bounded Redis fresh/stale cache. Patch details and asset
-catalogs have versioned keys. YouTube discovery returns at most four regular
-channel videos and validates thumbnail hosts. External failures must not make
-the home page unavailable.
+The home page displays its main links while the server streams patches and
+videos. The browser makes no separate feed request. A feed error leaves the
+rest of the page usable. Home summaries use a bounded Redis fresh/stale
+cache. Patch details and asset catalogs have versioned keys. YouTube
+discovery returns at most four regular channel videos and validates
+thumbnail hosts.
 
 ## Support delivery
 

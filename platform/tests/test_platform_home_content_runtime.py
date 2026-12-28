@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
+import httpx
+from fastapi import FastAPI
+
+from apps.platform_api.app.api.routes import content
 from apps.platform_api.app.services import home_content_runtime
 from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
 
@@ -70,6 +74,28 @@ def _lockup_page(*videos: tuple[str, str, str]) -> bytes:
 
 
 class PlatformHomeContentRuntimeTests(PlatformIsolatedAsyncioTestCase):
+    async def test_home_feed_has_one_public_policy_and_no_viewer_data(self) -> None:
+        app = FastAPI()
+        app.include_router(content.router, prefix="/api/v1/content")
+        refresh = AsyncMock(return_value={"generated_at": "2026-08-18T12:00:00Z", "viewer_id": 42})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test.invalid"
+        ) as client:
+            with patch.object(content, "refresh_home_content", refresh):
+                anonymous = await client.get("/api/v1/content/home")
+                with_cookie = await client.get("/api/v1/content/home", headers={"Cookie": "fixture=1"})
+
+        self.assertEqual(anonymous.status_code, 200)
+        self.assertEqual(
+            anonymous.headers.get_list("cache-control"),
+            ["public, max-age=300, stale-while-revalidate=900"],
+        )
+        self.assertNotIn("set-cookie", anonymous.headers)
+        self.assertNotIn("viewer_id", anonymous.json())
+        self.assertEqual(with_cookie.status_code, 200)
+        self.assertEqual(with_cookie.json(), anonymous.json())
+        self.assertEqual(refresh.await_args_list, [call(), call()])
+
     def test_legacy_video_renderer_parser_preserves_channel_order(self) -> None:
         page = """<script>var ytInitialData={"contents":[
           {"videoRenderer":{"videoId":"fresh123456","title":{"runs":[{"text":"Fresh video"}]},"publishedTimeText":{"simpleText":"2 hours ago"}}},

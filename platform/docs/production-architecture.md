@@ -154,16 +154,18 @@ Browser
 Browser -> cdn.old-sparky.com -> Cloudflare cache -> public R2 variants
 ```
 
-Public catalog requests use a short two-layer cache: the API may serve an
-anonymous query representation from Redis for five seconds, and Nginx emits
-`public, max-age=5, s-maxage=15, stale-while-revalidate=30` for the exact
-catalog path. Cloudflare catalog cache behavior is live-proven: anonymous
-requests produce `MISS` then `HIT`, while the actual production session cookie
-`__Host-old_sparky_session` and `Authorization` produce `DYNAMIC`. The cache
-is keyed only by normalized public filters, limit and cursor; Redis failures
-are treated as misses. Personal `/tournaments/mine` responses are private and
-never enter either response cache. Remaining dashboard evidence is tracked in
-the [Cloudflare production checklist](cloudflare-production-checklist.md).
+Next.js streams the home feed through Suspense. The anonymous `/api/v1/content/home` fetch times out after five seconds and revalidates every 300 seconds.
+Nginx passes through `public, max-age=300, stale-while-revalidate=900` only when the upstream returns that exact policy on a `200` GET or HEAD to the bare URI.
+Nginx defaults to `no-store` and always uses it for requests with `Cookie` or `Authorization`, responses with `Set-Cookie` or `Vary`, and `X-CSRF-Token` in either direction. Proxy caching stays off.
+
+For the anonymous, unfiltered first nine tournament cards, each Next.js process shares one in-flight request with a five-second timeout. The fetch omits credentials and bypasses the Next.js data cache.
+The process holds a successful page for 15 seconds. After expiry callers wait for a fresh read. Failures leave the slot empty.
+
+The API validates ranks and decodes the cursor for the selected sort before looking up normalized public filters, sort, limit and cursor in Redis. On a miss one worker reserves the `platform:tournament:list:v1` key for two seconds.
+It releases the database connection before caching the response for five seconds. Only the worker holding the current reservation can publish or remove its marker.
+Other readers wait without a database connection. A Redis lookup error or the 500 ms deadline sends them to PostgreSQL without publishing.
+
+Nginx emits `public, max-age=5, s-maxage=15, stale-while-revalidate=30` for GET and HEAD on the exact catalog path. The [Cloudflare production checklist](cloudflare-production-checklist.md) covers anonymous `MISS` then `HIT` and `DYNAMIC` for `__Host-old_sparky_session` or `Authorization`. Personal `/tournaments/mine` responses remain private and uncached.
 
 The catalog list path reads the rebuildable PostgreSQL
 `tournament_list_read_models` projection. Its rows contain the card fields,
@@ -465,11 +467,9 @@ its own diagnostic reads.
 
 ### Loopback HTTP
 
-The [Nginx vhost](../deploy/nginx/deadlock-platform.conf) sets [`keepalive 32`](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#keepalive) for each loopback upstream, `platform_api` and `platform_web`.
-This limits idle connections per worker. It does not establish reuse.
-Both `location /api/` and `location /` use HTTP/1.1 and set their own [proxy headers](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header).
-Neither inherits the server's `proxy_set_header Connection ""`. Both therefore use the pre-1.29.7 default `Connection: close` upstream.
-Neither requests a WebSocket upgrade. Check more specific locations separately.
+Each [Nginx](../deploy/nginx/deadlock-platform.conf) worker keeps up to [32 idle connections](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#keepalive) per loopback upstream (`platform_api` and `platform_web`). Connections close after three idle seconds or 64 requests.
+Public proxy locations explicitly use HTTP/1.1 and [clear the upstream Connection header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header) to allow reuse across client requests.
+The release renderer separately pins the readiness location and the private `127.0.0.1:8443` listener.
 
 ## Component ownership
 

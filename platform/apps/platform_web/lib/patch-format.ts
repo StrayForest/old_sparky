@@ -1,5 +1,10 @@
 const SOURCE_DATE_SUFFIX = /\s*(?:[-–—|]\s*)?\d{1,2}[-./]\d{1,2}[-./]\d{4}\s*$/u;
 
+export function isNewPatch(publishedAt: string, now = Date.now()): boolean {
+  const age = now - Date.parse(publishedAt);
+  return age >= 0 && age < 3 * 24 * 60 * 60 * 1000;
+}
+
 export function formatPatchTitle(title: string): string {
   return title.replace(SOURCE_DATE_SUFFIX, "").trim();
 }

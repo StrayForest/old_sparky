@@ -179,11 +179,7 @@ reference](retained-load-and-web-verification.md).
 
 ## Performance
 
-Canonical load and latency budgets belong to the versioned profiles in
-`platform/performance/profiles/` and are evaluated by
-`platform/tools/platform_load_acceptance.py`. Keep this runbook focused on
-measurement procedure and resource evidence rather than maintaining a second
-threshold inventory.
+The workflow `platform-production-external-load.yml` selects versioned JSON profiles by ID from `platform/performance/profiles/`. These profiles own load and latency budgets. `platform/tools/platform_load_acceptance.py` evaluates them.
 
 Measure one user step before tuning. Capture response bytes, status/304 ratio,
 p50/p95/p99, SQL/request, DB and compute time, pool checkout wait,
@@ -192,10 +188,11 @@ worker lifecycle. Use
 `tools/platform_production_qa.py --collect-performance` and
 `tools/platform_performance_audit.py`; detailed JSON stays under shared storage.
 For read-path diagnosis, distinguish checkout wait, connection hold, SQL and complete request time; see the [performance transport runbook](performance-transport-runbook.md) for attribution. The `connection_after_sql_time` diagnostic is `max(0, pool_connection_hold_ms - sum(db_sql_ms))`: held-connection time outside recorded SQL spans, not time after the last SQL statement. Workspace and `/users/me` release the session after materialization; exceptions still follow normal dependency teardown.
-Reviewed production load profiles are JSON contracts under
-`platform/performance/profiles/`, selected by ID in
-`platform-production-external-load.yml`; this runbook covers procedure and
-evidence, not profile parameters or acceptance thresholds.
+
+Selected `request_perf` rows include `pool_new_connection_count` and `pool_new_connection_ms` only when a request opens new physical database connections. Total setup time overlaps checkout. Scheduling and pre-ping can also contribute to `pool_checkout_wait_ms`. Check pool usage and concurrent waits before attributing a long checkout to pool exhaustion.
+
+For [public catalog reads](production-architecture.md#request-and-data-flow), separate direct Redis `hit` events from `coalesced` reads that waited for another worker. A `wait_timeout` falls back to SQL. A `superseded` write means the worker no longer owned the cache key.
+
 Use a small smoke run first, then an average/human-shaped run; run stress or
 breakpoint only in an approved low-traffic window and soak when leaks are
 suspected. Keep functional success separate from thresholds; correctness can

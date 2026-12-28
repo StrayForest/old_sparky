@@ -10,7 +10,7 @@ import {
   useState
 } from "react";
 import { registerPlatformUnauthorizedHandler } from "@/lib/auth-session-signal";
-import { PlatformApiError, platformApiRequest } from "@/lib/platform-api";
+import { PlatformApiError, platformApiRequest, resetPlatformCsrfToken } from "@/lib/platform-api";
 import type { PlatformUser } from "@/lib/platform-types";
 
 export type AuthStatus = "authenticated" | "anonymous" | "unavailable";
@@ -28,6 +28,49 @@ type AuthContextValue = {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+export function createAuthSessionActions(
+  setUser: (user: PlatformUser | null) => void,
+  setStatus: (status: AuthStatus) => void,
+) {
+  let pending: AbortController | null = null;
+
+  function cancelRefresh() {
+    pending?.abort();
+    pending = null;
+  }
+
+  function replaceUser(nextUser: PlatformUser | null) {
+    cancelRefresh();
+    if (!nextUser) {
+      resetPlatformCsrfToken();
+    }
+    setUser(nextUser);
+    setStatus(nextUser ? "authenticated" : "anonymous");
+  }
+
+  async function refreshUser() {
+    cancelRefresh();
+    const controller = new AbortController();
+    pending = controller;
+    try {
+      const nextUser = await platformApiRequest<PlatformUser>("/users/me", { signal: controller.signal });
+      if (!controller.signal.aborted) replaceUser(nextUser);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof PlatformApiError && error.status === 401) {
+        replaceUser(null);
+        return;
+      }
+      setStatus("unavailable");
+      throw error;
+    } finally {
+      if (pending === controller) pending = null;
+    }
+  }
+
+  return { replaceUser, refreshUser, cancelRefresh };
+}
+
 export function AuthProvider({
   children,
   initialStatus,
@@ -42,23 +85,10 @@ export function AuthProvider({
   // newer login/logout/profile mutation to a loading or anonymous state.
   const [user, setUser] = useState<PlatformUser | null>(initialUser);
   const [status, setStatus] = useState<AuthStatus>(initialStatus);
-  const replaceUser = useCallback((nextUser: PlatformUser | null) => {
-    setUser(nextUser);
-    setStatus(nextUser ? "authenticated" : "anonymous");
-  }, []);
+  const [{ replaceUser, refreshUser, cancelRefresh }] = useState(
+    () => createAuthSessionActions(setUser, setStatus)
+  );
   const clearUser = useCallback(() => replaceUser(null), [replaceUser]);
-  const refreshUser = useCallback(async () => {
-    try {
-      replaceUser(await platformApiRequest<PlatformUser>("/users/me"));
-    } catch (error) {
-      if (error instanceof PlatformApiError && error.status === 401) {
-        replaceUser(null);
-        return;
-      }
-      setStatus("unavailable");
-      throw error;
-    }
-  }, [replaceUser]);
   const updateUser = useCallback((userId: string, patch: AuthUserPatch) => {
     setUser((current) => {
       if (!current || current.id !== userId) {
@@ -67,10 +97,13 @@ export function AuthProvider({
       return typeof patch === "function" ? patch(current) : { ...current, ...patch };
     });
   }, []);
-  useEffect(
-    () => registerPlatformUnauthorizedHandler(clearUser),
-    [clearUser]
-  );
+  useEffect(() => {
+    const unregister = registerPlatformUnauthorizedHandler(clearUser);
+    return () => {
+      unregister();
+      cancelRefresh();
+    };
+  }, [cancelRefresh, clearUser]);
   const value = useMemo(
     () => ({ status, user, clearUser, refreshUser, setUser: replaceUser, updateUser }),
     [clearUser, refreshUser, replaceUser, status, updateUser, user]

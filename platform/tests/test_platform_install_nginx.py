@@ -162,9 +162,28 @@ class PlatformInstallNginxTests(unittest.TestCase):
     def test_web_upstream_uses_keepalive_without_websocket_headers(self) -> None:
         vhost = MODULE.DEFAULT_SOURCE.read_text(encoding="utf-8")
 
-        self.assertIn("upstream platform_web {", vhost)
-        self.assertIn("server 127.0.0.1:3000;", vhost)
-        self.assertIn("keepalive 32;", vhost)
+        for upstream, port in (("platform_api", 8010), ("platform_web", 3000)):
+            with self.subTest(upstream=upstream):
+                (pool,) = MODULE._extract_exact_blocks(vhost, f"upstream {upstream}")
+                self.assertIn(f"server 127.0.0.1:{port};", pool)
+                self.assertIn("keepalive 32;", pool)
+                self.assertIn("keepalive_timeout 3s;", pool)
+                self.assertIn("keepalive_requests 64;", pool)
+
+        for location in re.findall(r"^    (location .+) \{$", vhost, re.MULTILINE):
+            (block,) = MODULE._extract_exact_blocks(vhost, location)
+            if not any(line.startswith("proxy_pass ") for line in block):
+                continue
+            with self.subTest(location=location):
+                if location == "location = /api/v1/health/ready":
+                    self.assertEqual(block, MODULE.READINESS_SOURCE_DIRECTIVES)
+                    continue
+                self.assertIn("proxy_http_version 1.1;", block)
+                self.assertEqual(
+                    [line for line in block if line.startswith("proxy_set_header Connection ")],
+                    ['proxy_set_header Connection "";'],
+                )
+
         self.assertIn("proxy_pass http://platform_web;", vhost)
         self.assertNotIn("proxy_set_header Upgrade $http_upgrade;", vhost)
         self.assertNotIn("proxy_set_header Connection $platform_connection_upgrade;", vhost)
@@ -226,6 +245,13 @@ class PlatformInstallNginxTests(unittest.TestCase):
                     self.assertIn(f'proxy_set_header {header} "";', api_location)
 
         self.assertIn("proxy_set_header CF-Ray $http_cf_ray;", api_locations[-1])
+
+        (home,) = MODULE._extract_exact_blocks(vhost, "location = /api/v1/content/home")
+        (generic,) = MODULE._extract_exact_blocks(vhost, "location /api/")
+        self.assertEqual(
+            [line for line in home if "Cache-Control" not in line],
+            [line for line in generic if "Cache-Control" not in line],
+        )
 
         self.assertIn(
             '"~^tdiag-[0-9]{1,32}-[0-9]{5}$" $http_x_platform_timeout_diagnostic_id;',

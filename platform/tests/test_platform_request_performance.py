@@ -258,6 +258,12 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         ):
             performance.install_sqlalchemy_query_metrics(SimpleNamespace(pool=object()))
 
+        record = SimpleNamespace(info={})
+        with patch.object(performance, "perf_counter") as clock:
+            callbacks["do_connect"](None, record, [], {})
+            callbacks["connect"](None, record)
+            clock.assert_not_called()
+
         async def exercise():
             nonlocal now
             context = SimpleNamespace(execution_options={"assignment_lock_stage": "guard"})
@@ -268,7 +274,11 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
 
             def checkout():
                 nonlocal now
-                now += 0.003
+                now += 0.001
+                callbacks["do_connect"](None, record, [], {"private": 1})
+                now += 0.002
+                callbacks["connect"](connection, record)
+                self.assertEqual(record.info, {})
                 return connection
 
             with patch.object(db.AsyncAdaptedQueuePool, "connect", side_effect=checkout):
@@ -327,6 +337,8 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
             self.assertEqual(values["acquire_count"], 2)
             self.assertEqual(values["acquire_errors"], 1)
             self.assertAlmostEqual(values["acquire_ms"], 3)
+            self.assertEqual(metrics.pool_new_connection_count, 1)
+            self.assertAlmostEqual(metrics.pool_new_connection_seconds, 0.002)
             self.assertEqual(values["redis_count"], 2)
             self.assertEqual(values["redis_errors"], 1)
             self.assertEqual(values["pipeline_count"], 1)
@@ -643,6 +655,8 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         metrics.pool_checkout_wait_seconds = 0.2
         metrics.pool_connection_hold_seconds = 0.9
         metrics.pool_connection_hold_count = 1
+        metrics.pool_new_connection_count = 1
+        metrics.pool_new_connection_seconds = 0.125
         with (
             patch.object(performance, "get_settings", return_value=self.settings()),
             patch.object(performance.logger, "info") as log_info,
@@ -656,6 +670,7 @@ class RequestPerformanceMiddlewareTests(unittest.TestCase):
         self.assertIn("pool_checkout_wait_ms=200.00", rendered)
         self.assertIn("pool_connection_hold_ms=900.00", rendered)
         self.assertIn("pool_connection_hold_count=1", rendered)
+        self.assertIn("pool_new_connection_count=1 pool_new_connection_ms=125.00", rendered)
 
     def test_auth_bootstrap_stage_fields_are_emitted(self) -> None:
         middleware = performance.RequestPerformanceMiddleware(app=None)

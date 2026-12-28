@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import secrets
 from time import perf_counter
 from typing import Any
 
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from python_packages.platform_infra.config import get_settings
@@ -20,7 +23,20 @@ logger = logging.getLogger(__name__)
 
 PUBLIC_TOURNAMENT_LIST_CACHE_KEY_PREFIX = "platform:tournament:list:v1"
 PUBLIC_TOURNAMENT_LIST_CACHE_TTL_SECONDS = 5
+_RESERVATION_PREFIX = b"filling:"
+_RESERVATION_SECONDS = 2
+_LOOKUP_TIMEOUT_SECONDS = 0.5
+_WRITE_TIMEOUT_SECONDS = 0.1
 _REDIS_UNAVAILABLE = (RedisError, OSError, asyncio.TimeoutError)
+
+# Use the response key itself so deletion or expiry also invalidates a builder.
+# A late writer must never replace a new owner's reservation or response.
+_COMPARE_REPLACE = """
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+if not ARGV[2] then return redis.call("DEL", KEYS[1]) end
+redis.call("SET", KEYS[1], ARGV[2], "EX", ARGV[3])
+return 1
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,79 +112,109 @@ def _decode_entry(raw: bytes | str | None) -> PublicTournamentListCacheEntry | N
             has_more=has_more,
             next_cursor=next_cursor,
         )
-    except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+    except (TypeError, ValueError, UnicodeError):
         return None
 
 
-async def get_public_tournament_list_cache(
-    key: str,
-) -> PublicTournamentListCacheEntry | None:
-    if not _cache_enabled():
-        return None
-    started_at = perf_counter()
-    client = redis_client(decode_responses=False, shared=True)
-    try:
-        entry = _decode_entry(await client.get(key))
-        record_redis_read_model_event(
-            model="tournament_list_cache",
-            outcome="hit" if entry is not None else "miss",
-            get_ms=(perf_counter() - started_at) * 1000,
-            payload_bytes=len(entry.body) if entry is not None else 0,
-        )
-        return entry
-    except _REDIS_UNAVAILABLE as exc:
-        record_redis_read_model_event(
-            model="tournament_list_cache",
-            outcome="error",
-            get_ms=(perf_counter() - started_at) * 1000,
-        )
-        logger.warning("Redis tournament list GET failed error=%s", type(exc).__name__)
-        return None
+async def _lookup_or_reserve(
+    client: Redis, key: str, token: bytes
+) -> tuple[PublicTournamentListCacheEntry | None, str]:
+    delay = 0.005
+    waited = False
+    while True:
+        raw = await client.get(key)
+        if raw is None:
+            if await client.set(key, token, ex=_RESERVATION_SECONDS, nx=True):
+                return None, "miss"
+            # Another worker filled or reserved the key after our GET.
+            continue
+        if raw.startswith(_RESERVATION_PREFIX):
+            waited = True
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.04)
+            continue
+        entry = _decode_entry(raw)
+        if entry is not None:
+            return entry, "coalesced" if waited else "hit"
+        # Replace a corrupt envelope only if it is still the value we saw.
+        if await client.eval(_COMPARE_REPLACE, 1, key, raw, token, _RESERVATION_SECONDS):
+            return None, "miss"
 
 
-async def set_public_tournament_list_cache(
-    key: str,
-    *,
-    body: bytes,
-    limit: int,
-    has_more: bool,
-    next_cursor: str | None,
+async def _finish_reservation(
+    client: Redis, key: str, token: bytes, entry: PublicTournamentListCacheEntry | None
 ) -> None:
-    if not _cache_enabled():
-        return
-    try:
-        items = json.loads(body.decode("utf-8"))
-        if not isinstance(items, list):
-            return
+    started_at = perf_counter()
+    args = ()
+    if entry is not None:
         value = json.dumps(
             {
                 "v": 1,
-                "items": items,
-                "limit": int(limit),
-                "has_more": bool(has_more),
-                "next_cursor": next_cursor,
+                "items": json.loads(entry.body),
+                "limit": entry.limit,
+                "has_more": entry.has_more,
+                "next_cursor": entry.next_cursor,
             },
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-    except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
-        return
+        args = (value, PUBLIC_TOURNAMENT_LIST_CACHE_TTL_SECONDS)
+    try:
+        async with asyncio.timeout(_WRITE_TIMEOUT_SECONDS):
+            replaced = await client.eval(_COMPARE_REPLACE, 1, key, token, *args)
+        if entry is None:
+            return
+        outcome = "write" if replaced else "superseded"
+    except _REDIS_UNAVAILABLE as exc:
+        outcome = "error"
+        logger.warning("Redis tournament list SET failed error=%s", type(exc).__name__)
+    record_redis_read_model_event(
+        model="tournament_list_cache",
+        outcome=outcome,
+        set_ms=(perf_counter() - started_at) * 1000,
+        payload_bytes=len(entry.body) if entry is not None else 0,
+    )
+
+
+async def get_or_build_public_tournament_list(
+    key: str, build: Callable[[], Awaitable[PublicTournamentListCacheEntry]]
+) -> PublicTournamentListCacheEntry:
+    """Share one cache fill across API workers before taking a DB connection."""
+
+    if not _cache_enabled():
+        return await build()
 
     started_at = perf_counter()
     client = redis_client(decode_responses=False, shared=True)
+    token = _RESERVATION_PREFIX + secrets.token_hex(16).encode("ascii")
     try:
-        await client.set(key, value, ex=PUBLIC_TOURNAMENT_LIST_CACHE_TTL_SECONDS)
-        record_redis_read_model_event(
-            model="tournament_list_cache",
-            outcome="write",
-            set_ms=(perf_counter() - started_at) * 1000,
-            payload_bytes=len(body),
-        )
+        async with asyncio.timeout(_LOOKUP_TIMEOUT_SECONDS):
+            cached, outcome = await _lookup_or_reserve(client, key, token)
+    except asyncio.CancelledError:
+        # Cancellation may race the reply to SET NX.
+        await _finish_reservation(client, key, token, None)
+        raise
     except _REDIS_UNAVAILABLE as exc:
         record_redis_read_model_event(
             model="tournament_list_cache",
-            outcome="error",
-            set_ms=(perf_counter() - started_at) * 1000,
-            payload_bytes=len(body),
+            outcome="wait_timeout" if isinstance(exc, TimeoutError) else "error",
+            get_ms=(perf_counter() - started_at) * 1000,
         )
-        logger.warning("Redis tournament list SET failed error=%s", type(exc).__name__)
+        # No proven lease. Never publish over a slow builder or retry a DB error.
+        return await build()
+
+    record_redis_read_model_event(
+        model="tournament_list_cache",
+        outcome=outcome,
+        get_ms=(perf_counter() - started_at) * 1000,
+        payload_bytes=len(cached.body) if cached is not None else 0,
+    )
+    if cached is not None:
+        return cached
+    try:
+        entry = await build()
+        await _finish_reservation(client, key, token, entry)
+        return entry
+    except BaseException:
+        await _finish_reservation(client, key, token, None)
+        raise

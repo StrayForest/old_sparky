@@ -7,6 +7,7 @@ import {
   leaveTournament,
   PlatformApiError,
   platformApiMessage,
+  prewarmPlatformCsrfToken,
   registerForTournament,
   setTournamentReadyCheckChoice
 } from "@/lib/platform-api";
@@ -187,6 +188,9 @@ export function TournamentRegistrationActions({
     && (tournament.status === "registration_open" || tournament.status === "registration_closed")
   );
   const canToggleReady = Boolean(actorUserId && registered && readyCheckActive && !readyCheckClosed);
+  const warmReadyToken = canToggleReady && !state.saving && !readyRetryCooldown
+    ? prewarmPlatformCsrfToken
+    : undefined;
   const registrationIsStatus = Boolean(
     state.saving === null
     && (inactiveParticipant || (registered && !canCancelRegistration) || (!registered && teamsFormed))
@@ -470,6 +474,8 @@ export function TournamentRegistrationActions({
           <button
             className={checkedIn || canToggleReady ? "primary-action" : "disabled-action"}
             type="button"
+            onFocus={warmReadyToken}
+            onPointerEnter={warmReadyToken}
             onClick={handleReadyToggle}
             disabled={!canToggleReady || state.saving === "ready" || readyRetryCooldown}
             aria-busy={state.saving === "ready"}

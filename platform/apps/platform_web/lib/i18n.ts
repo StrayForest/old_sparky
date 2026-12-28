@@ -832,6 +832,8 @@ const translations: Record<string, string> = {
     "home.flowThreeCopy": "Команды формируются автоматически",
     "home.patchesEyebrow": "ОФИЦИАЛЬНЫЕ ОБНОВЛЕНИЯ",
     "home.patchesTitle": "Последние патчи Deadlock",
+    "home.loading": "Загрузка",
+    "home.newPatch": "NEW",
     "home.readPatch": "Читать изменения",
     "home.noPatches": "Обновления временно недоступны. Попробуйте позже.",
     "home.videosEyebrow": "КАНАЛ OLD SPARKY",

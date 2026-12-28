@@ -20,6 +20,8 @@ from tools import platform_nginx_public_gate as public_gate
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_VHOST = PLATFORM_ROOT / "deploy/nginx/deadlock-platform.conf"
 SOURCE_SECURITY_HEADERS = PLATFORM_ROOT / "deploy/nginx/snippets/deadlock-platform-security-headers.conf"
+HOME_PATH = "/api/v1/content/home"
+HOME_POLICY = "public, max-age=300, stale-while-revalidate=900"
 
 
 class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
@@ -189,7 +191,7 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                 _wait_for_listener(https_port, process)
                 _wait_for_listener(private_port, process)
 
-                for path in ("/", "/api/v1/health/ready", "/_next/static/candidate.txt", "/robots.txt"):
+                for path in ("/", HOME_PATH, "/api/v1/health/ready", "/_next/static/candidate.txt", "/robots.txt"):
                     status, headers, body = _https_request(https_port, path)
                     self.assertEqual(status, 503, (path, body))
                     self.assertIn(b"platform-origin-maintenance", body)
@@ -231,6 +233,8 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 301)
                 self.assertEqual(headers.get("location"), "https://old-sparky.com/candidate")
+                self._assert_upstream_reuse(https_port)
+                self._assert_home_cache_policy(https_port)
             finally:
                 subprocess.run(
                     [nginx, "-s", "quit", "-p", str(root), "-c", str(nginx_config)],
@@ -249,6 +253,61 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
                 web_thread.join(timeout=2)
                 api_server.server_close()
                 web_server.server_close()
+
+    def _assert_upstream_reuse(self, port: int) -> None:
+        # Each client opens its own TLS connection to the single Nginx worker.
+        # The HTTP handler counts requests on one accepted upstream socket.
+        for private_path, public_path, private_policy in (
+            ("/api/v1/tournaments/mine", HOME_PATH, "no-store"),
+            ("/tournaments", "/", "private, no-store"),
+        ):
+            with self.subTest(path=private_path):
+                first_status, first, _ = _https_request(
+                    port, private_path, headers={"Cookie": "fixture=1", "Connection": "close"}
+                )
+                next_status, second, _ = _https_request(port, public_path)
+                self.assertEqual((first_status, next_status), (200, 200))
+                self.assertEqual(first["cache-control"], private_policy)
+                self.assertEqual(first["x-fixture-cookie"], "present")
+                self.assertEqual(second["x-fixture-cookie"], "absent")
+                self.assertEqual(first["x-fixture-peer-port"], second["x-fixture-peer-port"])
+                self.assertEqual(int(first["x-fixture-sequence"]) + 1, int(second["x-fixture-sequence"]))
+                for headers in (first, second):
+                    self.assertEqual(headers["x-fixture-version"], "HTTP/1.1")
+                    self.assertEqual(headers["x-fixture-connection"], "absent")
+
+    def _assert_home_cache_policy(self, port: int) -> None:
+        for method in ("GET", "HEAD"):
+            status, headers, _ = _https_request(port, HOME_PATH, method=method)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["cache-control"], HOME_POLICY)
+            self.assertEqual(headers["x-content-type-options"], "nosniff")
+
+        for method, path, request_headers, expected_status in (
+            ("GET", HOME_PATH + "?filter=test", {}, 200),
+            ("GET", HOME_PATH + "/private", {}, 200),
+            ("GET", HOME_PATH, {"Cookie": "fixture=1"}, 200),
+            ("GET", HOME_PATH, {"Authorization": "Bearer fixture"}, 200),
+            ("GET", HOME_PATH, {"X-CSRF-Token": "fixture"}, 200),
+            ("POST", HOME_PATH, {}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "missing"}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "private"}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "conflict"}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "cookie"}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "csrf"}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "vary"}, 200),
+            ("GET", HOME_PATH, {"X-Fixture-Response": "error"}, 503),
+        ):
+            with self.subTest(
+                method=method, path=path, headers=tuple(request_headers),
+                scenario=request_headers.get("X-Fixture-Response"),
+            ):
+                status, headers, _ = _https_request(port, path, method=method, headers=request_headers)
+                self.assertEqual(status, expected_status)
+                self.assertEqual(headers["cache-control"], "no-store")
+                self.assertEqual(headers["x-content-type-options"], "nosniff")
+                if request_headers.get("X-Fixture-Response") == "cookie":
+                    self.assertEqual(headers["set-cookie"], "fixture=1")
 
     def test_wait_for_status_returns_the_accepted_response_without_repeating(self) -> None:
         responses = [
@@ -290,15 +349,40 @@ class CandidateNginxRenderedIntegrationTests(unittest.TestCase):
             [(18443, "/_next/static/candidate.txt")] * 2,
         )
 
+
 class _UpstreamHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     response_body = b""
+    sequence = 0
 
     def do_GET(self) -> None:
-        self.send_response(200)
+        self.sequence += 1
+        scenario = self.headers.get("X-Fixture-Response")
+        self.send_response(503 if scenario == "error" else 200)
+        self.send_header("X-Fixture-Sequence", str(self.sequence))
+        self.send_header("X-Fixture-Peer-Port", str(self.client_address[1]))
+        self.send_header("X-Fixture-Version", self.request_version)
+        self.send_header("X-Fixture-Connection", self.headers.get("Connection", "absent"))
+        self.send_header("X-Fixture-Cookie", "present" if "Cookie" in self.headers else "absent")
+        if self.path.partition("?")[0] == HOME_PATH:
+            if scenario != "missing":
+                self.send_header("Cache-Control", "private, no-store" if scenario == "private" else HOME_POLICY)
+            if scenario == "conflict":
+                self.send_header("Cache-Control", "no-store")
+            elif scenario == "cookie":
+                self.send_header("Set-Cookie", "fixture=1")
+            elif scenario == "csrf":
+                self.send_header("X-CSRF-Token", "fixture")
+            elif scenario == "vary":
+                self.send_header("Vary", "Cookie")
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(self.response_body)))
         self.end_headers()
-        self.wfile.write(self.response_body)
+        if self.command != "HEAD":
+            self.wfile.write(self.response_body)
+
+    do_HEAD = do_GET
+    do_POST = do_GET
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -330,7 +414,13 @@ def _http_request(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
         connection.close()
 
 
-def _https_request(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
+def _https_request(
+    port: int,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
     raw = socket.create_connection(("127.0.0.1", port), timeout=3)
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -339,10 +429,13 @@ def _https_request(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
     connection = http.client.HTTPConnection("old-sparky.com", port, timeout=3)
     connection.sock = wrapped
     try:
-        connection.request("GET", path, headers={"Host": "old-sparky.com"})
+        connection.request(method, path, headers={"Host": "old-sparky.com", **(headers or {})})
         response = connection.getresponse()
         body = response.read(64 * 1024)
-        return response.status, {key.lower(): value for key, value in response.getheaders()}, body
+        # Preserve every Cache-Control field so conflicting policies cannot be
+        # masked by a last-value-wins conversion to a dictionary.
+        fields = {name.lower(): ", ".join(response.headers.get_all(name)) for name in response.headers}
+        return response.status, fields, body
     finally:
         connection.close()
 

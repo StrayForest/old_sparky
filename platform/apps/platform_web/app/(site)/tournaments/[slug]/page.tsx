@@ -1,7 +1,10 @@
 import type { Metadata } from "next";
 import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
-import { TournamentDetailClientPage } from "@/components/tournaments/tournament-detail-client-page";
+import {
+  TournamentDetailClientPage,
+  type TournamentDetailSeed
+} from "@/components/tournaments/tournament-detail-client-page";
 import {
   getSsrAdmissionStageObserver,
   isSsrTraceSampled,
@@ -21,7 +24,6 @@ import {
   PlatformApiError
 } from "@/lib/platform-api";
 import { getServerTournamentWorkspace } from "@/lib/server-tournament-workspace";
-import type { TournamentDetail } from "@/lib/types";
 
 export const metadata: Metadata = {
   title: "Турнир"
@@ -46,13 +48,13 @@ export default async function TournamentDetailPage({
   const resolvedSearchParams = await searchParams;
   const inviteCode = normalizeTournamentInviteCode(resolvedSearchParams?.invite_code);
   const cookieHeader = (await cookies()).toString();
-  let initialTournament: TournamentDetail | undefined;
+  let initialTournament: TournamentDetailSeed | undefined;
 
   // Resolve existence before returning the client shell. A definitive API
   // 404 must become a document-level 404; otherwise an unknown slug commits
   // this route as HTTP 200 and only becomes an error after hydration. Private
   // tournaments intentionally remain client-owned when the server receives
-  // 401/403, preserving the invite gate and its loading behavior.
+  // 401/403. Pass only the status to open the invite gate without a replay.
   await run_with_workspace_cpu_diagnostic(async () => {
     const ssrTraceSampled = await isSsrTraceSampled();
     try {
@@ -101,6 +103,7 @@ export default async function TournamentDetailPage({
       if (!(error instanceof PlatformApiError && (error.status === 401 || error.status === 403))) {
         throw error;
       }
+      initialTournament = { denied: error.status };
     }
     if (ssrTraceSampled) {
       await recordSsrStage("page_component", performance.now() - startedAt);

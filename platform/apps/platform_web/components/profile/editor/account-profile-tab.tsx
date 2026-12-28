@@ -34,7 +34,6 @@ import {
   deleteCurrentProfileAvatar,
   platformApiMessage,
   platformApiRequest,
-  resetPlatformCsrfToken,
   updateCurrentAccountProfile,
   updateCurrentAccountSecurity,
   uploadCurrentProfileAvatar,
@@ -355,7 +354,6 @@ export function AccountProfileTab({
     startLogoutTransition(async () => {
       try {
         await platformApiRequest<void>("/auth/logout", { method: "POST" });
-        resetPlatformCsrfToken();
         clearUser();
         router.replace("/");
         router.refresh();
