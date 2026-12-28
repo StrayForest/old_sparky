@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 from collections.abc import Mapping
+import hashlib
 from html.parser import HTMLParser
 import ipaddress
 import json
@@ -41,26 +42,23 @@ DATABASE_COMMAND_TIMEOUT_SECONDS = 30.0
 
 EXPECTED_CSP_POLICY_TEMPLATE = (
     "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
-    "object-src 'none'; script-src 'nonce-{nonce}' 'unsafe-inline' 'unsafe-eval' "
-    "'strict-dynamic' https: http:; script-src-attr 'none'; "
-    "style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; "
+    "object-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; script-src-attr 'none'; "
+    "style-src 'self' 'nonce-{nonce}'; style-src-attr 'none'; "
     "img-src 'self' blob: https://cdn.old-sparky.com "
     "https://steamstore-a.akamaihd.net "
     "https://clan.fastly.steamstatic.com https://deadlock.io "
-    "https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com "
-    "https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://csi.gstatic.com; "
-    "connect-src 'self' https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net "
-    "https://fundingchoicesmessages.google.com https://csi.gstatic.com; "
-    "frame-src https://challenges.cloudflare.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com; font-src 'self'; manifest-src 'self'; "
+    "https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com; "
+    "connect-src 'self'; frame-src https://challenges.cloudflare.com; font-src 'self'; manifest-src 'self'; "
     "media-src 'none'; worker-src 'self'; report-uri /api/v1/security/csp-report; "
     "report-to csp-endpoint"
 )
 EXPECTED_REPORTING_ENDPOINTS = 'csp-endpoint="/api/v1/security/csp-report"'
-EXPECTED_ADSENSE_CLIENT = "ca-pub-7185165276065459"
-EXPECTED_ADSENSE_LOADER = (
-    "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client="
-    f"{EXPECTED_ADSENSE_CLIENT}"
-)
+# Rollback and failed-install recovery run this generation against the saved predecessor.
+# Pin the predecessor's exact nonce template and root script URL without fetching it.
+ROLLBACK_SOURCE = "313b4f702248f8d320fb0f47cb156c45ff048826"
+ROLLBACK_SLUG = "gha-52332024955-1-313b4f702248"
+ROLLBACK_CSP_SHA256 = "1be0cf1d4c7f7e8032e40f5f88c22cd909e2df0d2f933ce15448883c7e187eec"
+ROLLBACK_SCRIPT_SHA256 = "098d7a731ab16fb20000d1bda9524f705ec0bdeb0f879925545715be0e5ad8a1"
 EXPECTED_COMMON_SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -553,13 +551,38 @@ def non_document_csp_header_errors(headers: Mapping[str, str]) -> list[str]:
     return errors
 
 
+def is_rollback_baseline(app_dir: pathlib.Path) -> bool:
+    target = app_dir / "releases" / ROLLBACK_SLUG
+    if (app_dir / "current").resolve() != target:
+        return False
+    release = json.loads((target / "RELEASE.json").read_bytes())
+    transaction = json.loads((app_dir / "shared/.release-operation.json").read_bytes())
+    rollback = (
+        transaction.get("operation") == "rollback"
+        and transaction.get("public_gate_target_release") == str(target)
+        and transaction.get("public_gate_target_source_sha") == ROLLBACK_SOURCE
+    )
+    restored_install = (
+        transaction.get("operation") == "install"
+        and transaction.get("phase") == "recovery-restored"
+        and transaction.get("current_before") == str(target)
+    )
+    if (
+        release.get("release_slug") != ROLLBACK_SLUG
+        or release.get("source_git_commit") != ROLLBACK_SOURCE
+        or not (rollback or restored_install)
+    ):
+        raise ValueError("Rollback release and transaction identity differ")
+    return True
+
+
 class _InlinePolicyParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.inline_script_nonces: list[str | None] = []
         self.style_nonces: list[str | None] = []
         self.event_handler_count = 0
-        self.adsense_loader_srcs: list[str] = []
+        self.ad_scripts: list[str] = []
 
     def handle_starttag(
         self,
@@ -570,11 +593,8 @@ class _InlinePolicyParser(HTMLParser):
         if tag.lower() == "script":
             if "src" not in normalized:
                 self.inline_script_nonces.append(normalized.get("nonce"))
-            elif (
-                normalized.get("src") is not None
-                and "adsbygoogle.js" in normalized["src"]
-            ):
-                self.adsense_loader_srcs.append(normalized["src"])
+            elif (src := normalized["src"]) and "adsbygoogle.js" in src:
+                self.ad_scripts.append(src)
         elif tag.lower() == "style":
             self.style_nonces.append(normalized.get("nonce"))
         self.event_handler_count += sum(
@@ -595,6 +615,9 @@ def document_csp_header_errors(
     headers: Mapping[str, str],
     html: str,
     expected_mode: str,
+    *,
+    rollback_baseline: bool = False,
+    root_document: bool = False,
 ) -> list[str]:
     expected_header = CSP_HEADER_BY_MODE[expected_mode]
     other_header = next(
@@ -628,11 +651,21 @@ def document_csp_header_errors(
     decoded_length = _decoded_nonce_length(nonce)
     if decoded_length is None or decoded_length < 16:
         errors.append("CSP nonce has less than 128 bits of encoded entropy")
-    if values[0] != EXPECTED_CSP_POLICY_TEMPLATE.format(nonce=nonce):
+    template = values[0].replace(f"'nonce-{nonce}'", "'nonce-{nonce}'")
+    if rollback_baseline:
+        policy_matches = hashlib.sha256(template.encode()).hexdigest() == ROLLBACK_CSP_SHA256
+    else:
+        policy_matches = template == EXPECTED_CSP_POLICY_TEMPLATE
+    if not policy_matches:
         errors.append("unexpected CSP policy")
 
     parser = _InlinePolicyParser()
     parser.feed(html)
+    if rollback_baseline and root_document:
+        if [hashlib.sha256(src.encode()).hexdigest() for src in parser.ad_scripts] != [ROLLBACK_SCRIPT_SHA256]:
+            errors.append("unexpected rollback root script")
+    elif not rollback_baseline and parser.ad_scripts:
+        errors.append("unexpected advertising script")
     invalid_inline_scripts = sum(
         1 for tag_nonce in parser.inline_script_nonces if tag_nonce != nonce
     )
@@ -646,20 +679,6 @@ def document_csp_header_errors(
     return errors
 
 
-def adsense_markup_errors(html: str) -> list[str]:
-    parser = _InlinePolicyParser()
-    parser.feed(html)
-    errors: list[str] = []
-    if len(parser.adsense_loader_srcs) != 1:
-        errors.append(
-            "expected exactly one AdSense loader script, "
-            f"found {len(parser.adsense_loader_srcs)}"
-        )
-    elif parser.adsense_loader_srcs[0] != EXPECTED_ADSENSE_LOADER:
-        errors.append("unexpected AdSense loader source")
-    return errors
-
-
 async def check_http_document(
     client: httpx.AsyncClient,
     name: str,
@@ -669,7 +688,7 @@ async def check_http_document(
     expected_csp_mode: str,
     contains: str | None = None,
     require_common_security_headers: bool = False,
-    require_adsense_markup: bool = False,
+    rollback_baseline: bool = False,
 ) -> dict[str, object]:
     try:
         response = await client.get(url)
@@ -682,13 +701,13 @@ async def check_http_document(
             errors.append(f"missing body text: {contains}")
         if require_common_security_headers:
             errors.extend(common_security_header_errors(response.headers))
-        if require_adsense_markup:
-            errors.extend(adsense_markup_errors(response.text))
         errors.extend(
             document_csp_header_errors(
                 response.headers,
                 response.text,
                 expected_csp_mode,
+                rollback_baseline=rollback_baseline,
+                root_document=urllib.parse.urlsplit(url).path == "/",
             )
         )
         return {
@@ -744,6 +763,7 @@ async def check_csp_nonce_rotation(
     url: str,
     *,
     expected_csp_mode: str,
+    rollback_baseline: bool = False,
 ) -> dict[str, object]:
     header_name = CSP_HEADER_BY_MODE[expected_csp_mode]
     try:
@@ -757,6 +777,8 @@ async def check_csp_nonce_rotation(
                     response.headers,
                     response.text,
                     expected_csp_mode,
+                    rollback_baseline=rollback_baseline,
+                    root_document=True,
                 )
             )
         nonces: list[str] = []
@@ -825,7 +847,6 @@ async def run_edge_monitor(args: argparse.Namespace) -> list[dict[str, object]]:
                 expected_csp_mode=args.expected_csp_mode,
                 contains="Old Sparky Arena",
                 require_common_security_headers=True,
-                require_adsense_markup=True,
             ),
             check_http_document(
                 client,
@@ -916,6 +937,7 @@ async def main() -> int:
         return _emit_results(args, await run_edge_monitor(args))
 
     app_dir = pathlib.Path(args.app_dir)
+    rollback_baseline = is_rollback_baseline(app_dir)
     env_file = pathlib.Path(args.env_file) if args.env_file else app_dir / "shared/.env.platform"
 
     env = load_env(env_file)
@@ -985,7 +1007,7 @@ async def main() -> int:
                     expected_status=200,
                     expected_csp_mode=args.expected_csp_mode,
                     contains="Old Sparky Arena",
-                    require_adsense_markup=True,
+                    rollback_baseline=rollback_baseline,
                 ),
                 check_next_css_asset(
                     client,
@@ -1016,7 +1038,7 @@ async def main() -> int:
                     expected_csp_mode=args.expected_csp_mode,
                     contains="Old Sparky Arena",
                     require_common_security_headers=True,
-                    require_adsense_markup=True,
+                    rollback_baseline=rollback_baseline,
                 ),
                 check_http_document(
                     edge_client,
@@ -1026,6 +1048,7 @@ async def main() -> int:
                     expected_csp_mode=args.expected_csp_mode,
                     contains="Профиль, регистрации и управление турнирами.",
                     require_common_security_headers=True,
+                    rollback_baseline=rollback_baseline,
                 ),
                 check_http_document(
                     edge_client,
@@ -1035,6 +1058,7 @@ async def main() -> int:
                     expected_csp_mode=args.expected_csp_mode,
                     contains="Зарегистрируйтесь в web-платформе",
                     require_common_security_headers=True,
+                    rollback_baseline=rollback_baseline,
                 ),
                 check_next_css_asset(
                     edge_client,
@@ -1074,12 +1098,14 @@ async def main() -> int:
                     expected_status=404,
                     expected_csp_mode=args.expected_csp_mode,
                     require_common_security_headers=True,
+                    rollback_baseline=rollback_baseline,
                 ),
                 check_csp_nonce_rotation(
                     edge_client,
                     "edge_csp_nonce_rotation",
                     f"{args.edge_origin}/",
                     expected_csp_mode=args.expected_csp_mode,
+                    rollback_baseline=rollback_baseline,
                 ),
                 check_csp_report_endpoint(
                     edge_client,
