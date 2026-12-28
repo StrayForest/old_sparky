@@ -739,7 +739,6 @@ button {
     font-weight: 840;
   }
 
-  .card-date,
   .timer,
   .card-line {
     display: flex;
@@ -1014,7 +1013,6 @@ button {
   .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .schedule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
   .field {
     display: grid;
@@ -1049,7 +1047,6 @@ button {
   }
 
   .inline-group,
-  .date-time-row,
   .number-row,
   .segmented {
     display: flex;
@@ -1503,7 +1500,6 @@ button {
     .side-stack {
       grid-row: auto;
     }
-    .schedule-grid,
     .grid-4,
     .grid-3 {
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1544,7 +1540,6 @@ button {
     .grid-2,
     .grid-3,
     .grid-4,
-    .schedule-grid,
     .steps-panel,
     .info-grid,
     .team-grid,
@@ -1652,7 +1647,6 @@ body {
 .icon-button,
 .number-control .input,
 .arrows,
-.tz-button,
 .secondary-button,
 .primary-button,
 .upload-button,
@@ -2417,8 +2411,7 @@ img.rank-icon,
 }
 
 .upload-button,
-.limit-button,
-.tz-button {
+.limit-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2582,7 +2575,29 @@ img.rank-icon,
   padding: 0 42px 0 14px;
 }
 
+.schedule-panel {
+  container: schedule-panel / inline-size;
+}
+
+.schedule-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+@container schedule-panel (min-width: 520px) {
+  .schedule-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container schedule-panel (min-width: 740px) {
+  .schedule-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .schedule-field {
+  container: schedule-field / inline-size;
   min-width: 0;
   margin: 0;
   padding: 14px;
@@ -2597,9 +2612,9 @@ img.rank-icon,
 
 .schedule-field .date-time-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1.15fr) minmax(118px, .85fr) 54px;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr);
   align-items: end;
-  gap: 10px;
+  gap: 8px;
 }
 
 .schedule-input {
@@ -2617,17 +2632,29 @@ img.rank-icon,
   color: #8f877b;
   font-size: 11px;
   font-weight: 760;
-  text-transform: uppercase;
   letter-spacing: .03em;
+}
+
+.create-label-suffix {
+  font-weight: 400;
+}
+
+@container schedule-field (max-width: 240px) {
+  .schedule-input > span:first-child {
+    font-size: 10px;
+    letter-spacing: normal;
+  }
 }
 
 .schedule-picker {
   position: relative;
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
   min-height: 46px;
-  padding: 0;
+  padding: 0 10px;
   color: var(--text-main);
   background: rgba(3,4,4,.82);
   border: 1px solid rgba(120,76,26,.52);
@@ -2646,23 +2673,20 @@ img.rank-icon,
 }
 
 .schedule-display {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-height: 44px;
-  padding: 0 42px 0 14px;
   color: var(--text-main);
   font-size: 14px;
   font-weight: 740;
-  letter-spacing: 0;
-  text-transform: none;
 }
 
 .schedule-picker > svg {
-  position: absolute;
-  right: 14px;
-  color: var(--gold-bright);
-  pointer-events: none;
+  display: none;
+  flex: none;
+}
+
+@container schedule-field (min-width: 263px) {
+  .schedule-picker > svg {
+    display: block;
+  }
 }
 
 .schedule-popover {
@@ -2679,6 +2703,20 @@ img.rank-icon,
 .schedule-calendar {
   width: min(304px, 100vw - 80px);
   padding: 12px;
+}
+
+@container schedule-panel (520px <= width < 740px) {
+  .schedule-field:nth-child(2n) .schedule-calendar {
+    right: 0;
+    left: auto;
+  }
+}
+
+@container schedule-panel (min-width: 740px) {
+  .schedule-field:nth-child(3n) .schedule-calendar {
+    right: 0;
+    left: auto;
+  }
 }
 
 .schedule-calendar-head {
@@ -2754,6 +2792,8 @@ img.rank-icon,
 }
 
 .schedule-time-options {
+  right: 0;
+  left: auto;
   width: 100%;
   min-width: 118px;
   max-height: calc(7 * 34px + 2px);
@@ -2814,12 +2854,6 @@ img.rank-icon,
   color: var(--gold-bright);
   background: rgba(214,154,45,.09);
   border-color: rgba(242,182,50,.75);
-}
-
-.tz-button {
-  width: 54px;
-  min-width: 54px;
-  height: 46px;
 }
 
 .rank-select-layout {
@@ -3914,6 +3948,7 @@ img.rank-icon,
   display: flex;
   align-items: flex-start;
   flex-direction: column;
+  min-width: 0;
   gap: 8px;
 }
 
@@ -3928,13 +3963,22 @@ img.rank-icon,
   line-height: 1.45;
 }
 
-.account-avatar-copy .secondary-button {
-  min-height: 38px;
+.account-avatar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 2px;
-  cursor: pointer;
 }
 
-.account-avatar-copy .secondary-button.disabled {
+.account-avatar-actions .secondary-button {
+  min-height: 38px;
+  padding: 0 14px;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 760;
+}
+
+.account-avatar-actions .secondary-button.disabled {
   cursor: wait;
   opacity: .55;
 }
@@ -4403,14 +4447,12 @@ img.rank-icon,
   }
 
   .inline-group,
-  .date-time-row,
   .number-row,
   .segmented,
   .rank-actions {
     flex-wrap: wrap;
   }
 
-  .schedule-grid,
   .rank-select-layout {
     grid-template-columns: 1fr;
   }
@@ -4424,14 +4466,6 @@ img.rank-icon,
     width: 100%;
     min-width: 0;
     max-width: none;
-  }
-
-  .schedule-field .date-time-row {
-    grid-template-columns: 1fr;
-  }
-
-  .date-time-row .input {
-    flex: 1 1 132px;
   }
 
   .rank-actions {
@@ -6731,12 +6765,6 @@ ol.patch-change-list.patch-source-list > li::before {
 
 .media-upload-status.error {
   color: #ffb8aa;
-}
-
-.media-delete-button {
-  min-height: 34px;
-  padding: 5px 10px;
-  font-size: 12px;
 }
 
 .auth-help-links {

@@ -879,7 +879,7 @@ async function expectHomeFeedReady(page: import("@playwright/test").Page) {
   const main = page.locator("main.home-main");
   const patches = main.locator('[aria-labelledby="home-patches-title"]');
   const videos = main.locator('[aria-labelledby="home-videos-title"]');
-  await expect(patches.locator("article.patch-featured, .home-empty-state")).toBeVisible();
+  await expect(patches.locator("a.patch-featured, .home-empty-state")).toBeVisible();
   await expect(videos.locator(".video-feed:has(a.video-card), .home-empty-state")).toBeVisible();
   await expect(main.locator(".patch-showcase-loading, .home-loading-grid-videos")).toHaveCount(0);
   await expect(page.locator(".home-content-error")).toHaveCount(0);

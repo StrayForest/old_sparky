@@ -49,11 +49,16 @@ export function TournamentCard({ tournament, interactive = true }: TournamentCar
           <div className="card-main-info">
             <h2 className="card-title">{tournament.title}</h2>
             <div className="card-date">
-              <Calendar size={14} aria-hidden="true" />
               <span>
+                <Calendar size={14} aria-hidden="true" />
                 <span>{tournament.startsAtLabel}</span>
-                {tournament.startTimeLabel ? <span>{tournament.startTimeLabel}</span> : null}
               </span>
+              {tournament.startTimeLabel ? (
+                <span>
+                  <Clock size={14} aria-hidden="true" />
+                  <span>{tournament.startTimeLabel}</span>
+                </span>
+              ) : null}
             </div>
           </div>
           <div className="card-timers">

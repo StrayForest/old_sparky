@@ -141,7 +141,7 @@ export function HomeFeedSections({ content }: { content?: HomeFeed | null }) {
         ) : null}
         {content && content.patches.length > 0 ? (
           <div className="patch-showcase">
-            <article className="patch-featured">
+            <Link className="patch-featured" href={`/patches/${content.patches[0].id}`}>
               <NewPatchRibbon featuredNew={content.featuredNew} />
               <span aria-hidden="true" className="patch-featured-art">
                 <CspImage fill sizes="(max-width: 820px) 100vw, 60vw" src={patchArtwork[0]} alt="" />
@@ -149,12 +149,8 @@ export function HomeFeedSections({ content }: { content?: HomeFeed | null }) {
               <div className="patch-featured-copy">
                 <h3 className="patch-title">{content.patches[0].title}</h3>
                 <span className="patch-date">{content.patches[0].date}</span>
-                <Link className="patch-read-action" href={`/patches/${content.patches[0].id}`}>
-                  {t("home.readPatch")}
-                  <ChevronRight aria-hidden="true" size={16} />
-                </Link>
               </div>
-            </article>
+            </Link>
             <div className="patch-archive">
               {content.patches.slice(1).map((patch, index) => (
                 <Link className="patch-compact-card" href={`/patches/${patch.id}`} key={patch.id}>

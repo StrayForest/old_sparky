@@ -11,6 +11,7 @@ import {
   Mail,
   MapPin,
   Save,
+  Trash2,
   UserRound,
 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -464,47 +465,50 @@ export function AccountProfileTab({
             <div className="account-avatar-copy">
               <strong>{t("profile.avatarTitle")}</strong>
               <span>{t("profile.avatarHint")}</span>
-              <label
-                className={
-                  avatarSaveState === "saving"
-                    ? "secondary-button disabled"
-                    : "secondary-button"
-                }
-              >
-                <Camera size={17} />
-                {avatarSaveState === "saving"
-                  ? t("profile.mediaProcessing")
-                  : avatarSaveState === "error"
-                    ? t("common.retry")
-                    : t("profile.changeAvatar")}
-                <input
-                  accept="image/jpeg,image/png,image/webp"
-                  className="sr-only"
-                  data-testid="profile-avatar-input"
-                  disabled={avatarSaveState === "saving"}
-                  type="file"
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    if (file) {
-                      void uploadAvatar(file);
-                    }
-                    event.target.value = "";
-                  }}
-                />
-              </label>
-              {hasPreparedOrLegacyMedia(
-                profile.avatarMedia,
-                profile.avatarUrl
-              ) ? (
-                <button
-                  className="secondary-button media-delete-button"
-                  disabled={avatarSaveState === "saving"}
-                  onClick={() => void deleteAvatar()}
-                  type="button"
+              <div className="account-avatar-actions">
+                <label
+                  className={
+                    avatarSaveState === "saving"
+                      ? "secondary-button disabled"
+                      : "secondary-button"
+                  }
                 >
-                  {t("profile.deleteAvatar")}
-                </button>
-              ) : null}
+                  <Camera aria-hidden="true" size={17} />
+                  {avatarSaveState === "saving"
+                    ? t("profile.mediaProcessing")
+                    : avatarSaveState === "error"
+                      ? t("common.retry")
+                      : t("profile.changeAvatar")}
+                  <input
+                    accept="image/jpeg,image/png,image/webp"
+                    className="sr-only"
+                    data-testid="profile-avatar-input"
+                    disabled={avatarSaveState === "saving"}
+                    type="file"
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (file) {
+                        void uploadAvatar(file);
+                      }
+                      event.target.value = "";
+                    }}
+                  />
+                </label>
+                {hasPreparedOrLegacyMedia(
+                  profile.avatarMedia,
+                  profile.avatarUrl
+                ) ? (
+                  <button
+                    className="secondary-button media-delete-button"
+                    disabled={avatarSaveState === "saving"}
+                    onClick={() => void deleteAvatar()}
+                    type="button"
+                  >
+                    <Trash2 aria-hidden="true" size={17} />
+                    {t("profile.deleteAvatar")}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
 

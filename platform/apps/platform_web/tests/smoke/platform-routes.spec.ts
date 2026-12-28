@@ -706,7 +706,7 @@ async function expectLoadedHomeFeed(page: Page) {
   // while the skeleton still occupies the page.
   const main = page.locator("main.home-main");
   const showcase = main.locator(".patch-showcase:not(.patch-showcase-loading)");
-  const featuredPatch = showcase.locator("article.patch-featured");
+  const featuredPatch = showcase.locator("a.patch-featured");
   const videos = main.locator(".video-feed a.video-card");
   await expect(featuredPatch).toBeVisible();
   await expect(main.locator(".patch-showcase-loading, .home-loading-grid-videos, .home-content-error")).toHaveCount(0);
@@ -2437,11 +2437,23 @@ test("home uses a balanced hero, numbered workflow, and featured patch hierarchy
   await expect(page.locator(".home-section-heading")).toHaveCount(3);
   await expect(featuredPatch.locator(".patch-title")).toHaveText("Minor Update");
   await expect(featuredPatch.locator(".patch-date")).toHaveText("09-07-2026");
-  await expect(featuredPatch).toHaveJSProperty("tagName", "ARTICLE");
-  await expect(featuredPatch.getByRole("link", { name: "Читать изменения" })).toHaveAttribute(
-    "href",
-    "/patches/1836506165584438",
-  );
+  await expect(featuredPatch).toHaveAccessibleName(/Minor Update.*09-07-2026/);
+  await expect(featuredPatch).toHaveAttribute("href", "/patches/1836506165584438");
+  await expect(featuredPatch.locator("a, button")).toHaveCount(0);
+  const featuredCopy = await featuredPatch.evaluate((card) => {
+    const cardBox = card.getBoundingClientRect();
+    const titleBox = card.querySelector(".patch-title")!.getBoundingClientRect();
+    const dateBox = card.querySelector(".patch-date")!.getBoundingClientRect();
+    return {
+      leftPadding: titleBox.left - cardBox.left,
+      bottomPadding: cardBox.bottom - dateBox.bottom,
+      titleDateGap: dateBox.top - titleBox.bottom,
+    };
+  });
+  expect(featuredCopy.leftPadding).toBeGreaterThan(0);
+  expect(featuredCopy.bottomPadding).toBeGreaterThan(0);
+  expect(featuredCopy.titleDateGap).toBeGreaterThan(0);
+  expect(featuredCopy.titleDateGap).toBeLessThan(featuredCopy.bottomPadding);
   await expect(compactPatches.first()).toHaveAttribute("href", "/patches/1836506165584431");
   await expect(compactPatches.first().locator(".patch-title")).toHaveText("Minor Update");
   await expect(compactPatches.first().locator(".patch-date")).toHaveText("08-07-2026");
@@ -2546,6 +2558,8 @@ test("home uses a balanced hero, numbered workflow, and featured patch hierarchy
   await compactPatches.first().hover();
   await expect(compactPatches.first()).toHaveCSS("transform", "none");
   await expect(compactPatches.first()).toHaveCSS("border-color", "rgba(167, 139, 250, 0.52)");
+  await featuredPatch.hover();
+  await expect(featuredPatch).toHaveCSS("border-color", "rgba(167, 139, 250, 0.52)");
   const surfaceStyles = await page.evaluate(() => {
     const flow = document.querySelector<HTMLElement>(".home-flow-card")!;
     const flowNumber = flow.querySelector<HTMLElement>(".home-flow-number")!;
@@ -3029,7 +3043,7 @@ test("tournament end follows shifted starts and limits Ready Check to one day", 
   await scheduleDateInputs.nth(4).click();
   await calendar.getByRole("button", { name: /^19\./ }).click();
   await expect(scheduleDateInputs.nth(4)).toHaveAttribute("data-picker-value", /-19$/);
-  await expect(page.locator(".schedule-end .date-time-row > *")).toHaveCount(2);
+  await expect(page.locator(".schedule-end .date-time-row > *")).toHaveCount(1);
   await scheduleDateInputs.nth(2).click();
   await calendar.getByRole("button", { name: "Следующий месяц" }).click();
   await calendar.getByRole("button", { name: /^14\./ }).click();
@@ -3058,32 +3072,59 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   for (let index = 0; index < 5; index += 1) {
     await expect(scheduleDateInputs.nth(index)).toHaveAttribute("data-picker-value", expectedDate);
   }
-  await expect(page.locator(".schedule-end .schedule-input + .tz-button")).toHaveText("МСК");
-  await expectTournamentCardMetadata(page.locator(".create-preview-panel"));
+  const schedulePanel = page.locator(".schedule-panel");
+  const timeLabels = schedulePanel.locator(".schedule-input > span");
+  await expect(timeLabels.filter({ hasText: "Время по МСК" })).toHaveCount(4);
+  await expect(schedulePanel.getByText("МСК", { exact: true })).toHaveCount(0);
+  await expect(schedulePanel.getByText(/Даты считаются по Москве/)).toHaveCount(0);
+  const dateIcons = schedulePanel.locator(".schedule-picker svg.lucide-calendar");
+  const timeIcons = schedulePanel.locator(".schedule-picker svg.lucide-clock");
+  await expect(dateIcons).toHaveCount(5);
+  await expect(timeIcons).toHaveCount(4);
+  if (testInfo.project.name === "desktop" || testInfo.project.name === "wide-1300") {
+    await expect(dateIcons.filter({ visible: true })).toHaveCount(5);
+    await expect(timeIcons.filter({ visible: true })).toHaveCount(4);
+  }
+  const previewCard = page.locator(".create-preview-panel");
+  await expectTournamentCardMetadata(previewCard);
+  await expect(previewCard.locator(".card-date > span").nth(0).locator("svg.lucide-calendar")).toBeVisible();
+  const previewStart = previewCard.locator(".card-date > span").nth(1);
+  await expect(previewStart.locator("svg.lucide-clock")).toBeVisible();
+  await expect(previewStart).toHaveText(/^Старт в \d{2}:\d{2} МСК$/);
+  const panelWidth = await schedulePanel.locator(".schedule-grid").evaluate((grid) => grid.clientWidth);
+  const columns = panelWidth >= 740 ? 3 : panelWidth >= 520 ? 2 : 1;
+  if (testInfo.project.name === "desktop" || testInfo.project.name === "wide-1300") {
+    expect(columns).toBe(3);
+  } else if (testInfo.project.name === "mobile-layout") {
+    expect(columns).toBe(1);
+  }
   const fieldRows = await page.locator(".schedule-field").evaluateAll((fields) => fields.map((field) => {
     const date = field.querySelector('[data-picker-type="date"]')!.getBoundingClientRect();
-    const control = field.querySelector('[data-picker-type="time"]')?.getBoundingClientRect() ?? date;
-    const zone = field.querySelector(".tz-button")!.getBoundingClientRect();
+    const time = field.querySelector('[data-picker-type="time"]')?.getBoundingClientRect();
+    const section = field.getBoundingClientRect();
     return {
-      dateX: date.x, dateY: date.y, dateWidth: date.width, dateHeight: date.height,
-      controlY: control.y, controlHeight: control.height, zoneY: zone.y, zoneHeight: zone.height,
-      zoneGap: zone.left - control.right, zoneRight: zone.right
+      x: section.x, y: section.y, width: section.width,
+      dateWidth: date.width, dateHeight: date.height,
+      time: time ? { height: time.height, gap: time.left - date.right, offset: time.top - date.top } : null,
     };
   }));
   for (const [index, row] of fieldRows.entries()) {
-    if (index === 4 && fieldRows[0].dateY < fieldRows[0].controlY) {
-      expect(Math.abs(row.zoneRight - row.dateX - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.width - fieldRows[0].width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.dateWidth - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(row.x - fieldRows[index % columns].x)).toBeLessThanOrEqual(1);
+    if (index < columns) {
+      expect(Math.abs(row.y - fieldRows[0].y)).toBeLessThanOrEqual(1);
+      if (index > 0) {
+        expect(row.x).toBeGreaterThan(fieldRows[index - 1].x);
+      }
     } else {
-      expect(Math.abs(row.dateWidth - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
+      expect(row.y).toBeGreaterThan(fieldRows[index - columns].y);
     }
-    expect(Math.abs(row.dateX - fieldRows[index % 2].dateX)).toBeLessThanOrEqual(1);
-    expect(row.zoneGap).toBeGreaterThan(0);
-    expect(row.zoneGap).toBeLessThanOrEqual(10);
-    expect(Math.abs(row.controlY - row.zoneY)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.controlHeight - row.zoneHeight)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.dateHeight - row.controlHeight)).toBeLessThanOrEqual(1);
-    if (row.dateX > fieldRows[0].dateX) {
-      expect(Math.abs(row.dateY - fieldRows[index - 1].dateY)).toBeLessThanOrEqual(1);
+    expect(row.dateHeight).toBeLessThanOrEqual(46);
+    if (row.time) {
+      expect(row.time.gap).toBeGreaterThan(0);
+      expect(Math.abs(row.time.offset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(row.time.height - row.dateHeight)).toBeLessThanOrEqual(1);
     }
   }
   const firstDateMinimum = await scheduleDateInputs.first().getAttribute("data-picker-min");
@@ -3147,7 +3188,7 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   const elevenLines = Array.from({ length: 11 }, (_, index) => `Строка ${index + 1}`).join("\n");
   await descriptionInput.fill(elevenLines);
   await expect(descriptionInput).toHaveValue(Array.from({ length: 10 }, (_, index) => `Строка ${index + 1}`).join("\n"));
-  await expect(page.getByLabel("Формат матчей")).toHaveValue("bo1");
+  await expect(page.getByRole("combobox", { name: "Формат матчей до финала", exact: true })).toHaveValue("bo1");
   await expect(page.getByText("1. Закрытие регистрации")).toBeVisible();
   await expect(page.getByText("2. Подтверждение участия")).toBeVisible();
   await expect(page.getByText("3. Формирование команд")).toBeVisible();
@@ -3344,16 +3385,11 @@ test("mobile tournament creation ends with checklist, preview, and submit panel"
   await expect(submitPanel.getByRole("button", { name: "Создать турнир" })).toHaveAttribute("form", "create-tournament-form");
 
   const firstSchedule = page.locator(".schedule-field").first();
-  const timePicker = firstSchedule.locator('.schedule-picker[data-picker-type="time"]');
-  const timezone = firstSchedule.locator(".tz-button");
-  const timeBox = await timePicker.boundingBox();
-  const timezoneBox = await timezone.boundingBox();
-  expect(timeBox).not.toBeNull();
-  expect(timezoneBox).not.toBeNull();
-  expect(timezoneBox!.x).toBeGreaterThan(timeBox!.x + timeBox!.width);
-  expect(Math.abs(timezoneBox!.y - timeBox!.y)).toBeLessThanOrEqual(1);
-  expect(Math.abs(timezoneBox!.height - timeBox!.height)).toBeLessThanOrEqual(1);
-  expect(timezoneBox!.height).toBeLessThanOrEqual(40);
+  const timePicker = firstSchedule.getByRole("button", { name: "Время по МСК" });
+  await timePicker.click();
+  await expect(firstSchedule.getByRole("listbox", { name: "Выбор времени" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(firstSchedule.getByRole("listbox")).toHaveCount(0);
 
   await page.getByLabel(/Макс\. регистраций/).fill("99999");
   await page.getByRole("button", { name: "Максимум команд" }).click();
@@ -5215,8 +5251,10 @@ test("overlap warns before registration and permits joining and confirming", asy
   await page.goto("/tournaments/night-veil-open-5");
   const warning = page.getByTestId("tournament-commitment-blocked");
   await expect(warning).toContainText("Даты турниров пересекаются");
-  await expect(page.locator(".card-date")).toContainText("07.06 – 09.06.2026");
-  await expect(page.locator(".card-date")).toContainText("Старт в 20:30 МСК");
+  const dateRows = page.locator(".card-date > span");
+  await expect(dateRows).toHaveText(["07.06 – 09.06.2026", "Старт в 20:30 МСК"]);
+  await expect(dateRows.first().locator("svg.lucide-calendar")).toBeVisible();
+  await expect(dateRows.last().locator("svg.lucide-clock")).toBeVisible();
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
   await expect(page.getByRole("button", { name: "Подтвердить участие" })).toBeDisabled();
   await page.clock.runFor(60_000);
@@ -5846,6 +5884,33 @@ test("account keeps avatar media controls while hiding profile background and ac
   await expect(page.locator(".media-upload-status")).toHaveCount(0);
 
   const deleteAvatarButton = page.getByRole("button", { name: "Удалить фото" });
+  const changeAvatarButton = page.locator(".account-avatar-actions").getByText("Сменить", { exact: true });
+  await expect(deleteAvatarButton.locator("svg.lucide-trash-2")).toBeVisible();
+  const actions = page.locator(".account-avatar-actions");
+  const avatarGeometry = await actions.evaluate((row) => {
+    const first = row.querySelector("label")!;
+    const second = row.querySelector("button")!;
+    const change = first.getBoundingClientRect();
+    const remove = second.getBoundingClientRect();
+    const editor = row.closest(".account-avatar-editor")!;
+    const photo = editor.querySelector(".account-avatar-preview")!.getBoundingClientRect();
+    const copy = editor.querySelector(".account-avatar-copy")!.getBoundingClientRect();
+    const changeStyle = getComputedStyle(first);
+    const removeStyle = getComputedStyle(second);
+    return {
+      sameHeight: Math.abs(change.height - remove.height) <= 1,
+      sameFont: changeStyle.fontFamily === removeStyle.fontFamily
+        && changeStyle.fontSize === removeStyle.fontSize
+        && changeStyle.fontWeight === removeStyle.fontWeight
+        && changeStyle.lineHeight === removeStyle.lineHeight,
+      rightOfChange: remove.left > change.right && Math.abs(change.top - remove.top) <= 1,
+      copyAligned: copy.top >= photo.bottom
+        ? Math.abs(photo.left + photo.width / 2 - copy.left - copy.width / 2) <= 1
+        : Math.abs(photo.top + photo.height / 2 - copy.top - copy.height / 2) <= 1,
+    };
+  });
+  await expect(changeAvatarButton).toBeVisible();
+  expect(avatarGeometry).toEqual({ sameHeight: true, sameFont: true, rightOfChange: true, copyAligned: true });
   await expect(deleteAvatarButton).toHaveCSS("border-top-width", "1px");
   await expect(deleteAvatarButton).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await deleteAvatarButton.click();

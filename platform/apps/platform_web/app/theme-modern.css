@@ -609,7 +609,6 @@ body {
 .outline-button,
 .upload-button,
 .limit-button,
-.tz-button,
 .icon-button,
 .reset-area {
   color: var(--ui-text-soft);
@@ -757,14 +756,6 @@ body {
   color: var(--ui-text-soft);
 }
 
-.schedule-end-hint {
-  align-self: center;
-  margin: 0;
-  color: var(--ui-text-muted);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
 .schedule-error {
   margin: 12px 0 0;
   color: var(--ui-danger);
@@ -893,19 +884,17 @@ a.tournament-card:focus-visible {
 }
 
 .card-date {
-  gap: 6px;
+  display: grid;
+  gap: 2px;
   font-size: 11px;
   white-space: normal;
   font-variant-numeric: tabular-nums;
 }
 
-.card-date > svg {
-  align-self: flex-start;
-  flex: none;
-}
-
 .card-date > span {
   display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 6px;
   line-height: 15px;
 }
 
@@ -1640,9 +1629,14 @@ a.tournament-card:focus-visible {
   border-radius: var(--ui-radius-sm);
 }
 
-.patch-featured {
+.patch-featured,
+.patch-compact-card {
   position: relative;
+  display: block;
   isolation: isolate;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color .16s ease, border-color .16s ease;
 }
 
 .patch-new-ribbon {
@@ -1717,40 +1711,10 @@ a.tournament-card:focus-visible {
   font-size: 13px;
 }
 
-.patch-read-action {
-  min-height: 38px;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 8px;
-  padding: 0 16px;
-  color: #fff;
-  text-decoration: none;
-  background: linear-gradient(135deg, var(--ui-primary-deep), var(--ui-primary));
-  border: 1px solid rgba(167, 139, 250, .58);
-  border-radius: var(--ui-radius-sm);
-  box-shadow: 0 8px 22px rgba(109, 40, 217, .24);
-}
-
-.patch-read-action:hover,
-.patch-read-action:focus-visible {
-  background: linear-gradient(135deg, #7c3aed, #9f67f7);
-  border-color: rgba(196, 181, 253, .76);
-}
-
 .patch-archive {
   display: grid;
   grid-template-rows: repeat(3, minmax(0, 1fr));
   gap: 10px;
-}
-
-.patch-compact-card {
-  position: relative;
-  display: block;
-  isolation: isolate;
-  color: inherit;
-  text-decoration: none;
-  transition: background-color .16s ease, border-color .16s ease;
 }
 
 .patch-compact-art {
@@ -1769,8 +1733,7 @@ a.tournament-card:focus-visible {
     linear-gradient(90deg, rgba(5, 9, 19, .34), rgba(5, 9, 19, .12));
 }
 
-.patch-compact-card:hover,
-.patch-compact-card:focus-visible {
+:is(a.patch-featured, a.patch-compact-card):is(:hover, :focus-visible) {
   background: #10182a;
   border-color: rgba(167, 139, 250, .52);
 }
@@ -4225,19 +4188,14 @@ a.tournament-card:focus-visible {
   grid-column: 1;
 }
 
-.account-avatar-copy .media-delete-button {
-  width: fit-content;
-  min-width: 0;
-  min-height: 38px;
-  margin-top: 0;
-  padding: 0 14px;
+.account-avatar-actions .media-delete-button {
   color: #f7b5c0;
   background: rgba(90, 24, 42, .3);
   border-color: rgba(251, 113, 133, .4);
 }
 
-.account-avatar-copy .media-delete-button:hover,
-.account-avatar-copy .media-delete-button:focus-visible {
+.account-avatar-actions .media-delete-button:hover,
+.account-avatar-actions .media-delete-button:focus-visible {
   color: #ffe4e9;
   background: rgba(125, 32, 55, .45);
   border-color: rgba(251, 113, 133, .68);
@@ -4406,21 +4364,12 @@ a.tournament-card:focus-visible {
   }
 
   .schedule-grid {
-    gap: 8px;
+    gap: 10px;
   }
 
   .schedule-field {
     gap: 6px;
     padding: 10px;
-  }
-
-  .schedule-field .date-time-row {
-    grid-template-columns: minmax(0, 1fr) 42px;
-    gap: 6px;
-  }
-
-  .schedule-field:not(.schedule-end) .schedule-input:first-child {
-    grid-column: 1 / -1;
   }
 
   .schedule-input {
@@ -4429,20 +4378,6 @@ a.tournament-card:focus-visible {
 
   .schedule-picker {
     min-height: 40px;
-  }
-
-  .schedule-display {
-    min-height: 38px;
-  }
-
-  .schedule-field .tz-button {
-    width: 42px;
-    min-width: 42px;
-    min-height: 40px;
-    height: 40px;
-    align-self: end;
-    padding: 0 4px;
-    font-size: 10px;
   }
 
   .dream-selected-heroes:not(.empty) {
@@ -4466,7 +4401,6 @@ a.tournament-card:focus-visible {
   }
 
   .account-avatar-copy {
-    min-width: 0;
     gap: 6px;
   }
 
@@ -4483,6 +4417,30 @@ a.tournament-card:focus-visible {
 }
 
 @media (max-width: 520px) {
+  .account-avatar-editor {
+    flex-direction: column;
+  }
+
+  .account-avatar-copy {
+    align-items: center;
+    text-align: center;
+  }
+
+  .account-avatar-actions {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .account-avatar-actions .secondary-button {
+    min-width: 0;
+    gap: 6px;
+    padding-inline: 8px;
+  }
+
+  .account-avatar-actions .secondary-button > svg {
+    flex: none;
+  }
+
   .site-header .brand-mark {
     width: 36px;
     height: 36px;
@@ -4511,5 +4469,22 @@ a.tournament-card:focus-visible {
     min-width: 36px;
     height: 36px;
     flex-basis: 36px;
+  }
+}
+
+@media (max-width: 360px) {
+  .account-avatar-actions .secondary-button {
+    gap: 4px;
+    padding-inline: 5px;
+    font-size: 12px;
+  }
+
+  .account-avatar-actions .secondary-button:not(.disabled) {
+    white-space: nowrap;
+  }
+
+  .account-avatar-actions .secondary-button > svg {
+    width: 14px;
+    height: 14px;
   }
 }

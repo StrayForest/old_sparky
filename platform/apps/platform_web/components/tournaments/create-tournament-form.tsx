@@ -721,7 +721,7 @@ export function CreateTournamentForm({
             </div>
           </article>
 
-          <article className="panel panel-pad">
+          <article className="panel panel-pad schedule-panel">
             <h2 className="panel-title"><span>D.</span> Расписание</h2>
             <div className="field-grid schedule-grid">
               <ScheduleField label="1. Закрытие регистрации" dateValue={values.registrationClosesDate} timeValue={values.registrationClosesAt} minDate={scheduleMinimums.registration.date} minTime={scheduleMinimums.registration.time} onDateChange={(registrationClosesDate) => updateSchedule({ registrationClosesDate })} onTimeChange={(registrationClosesAt) => updateSchedule({ registrationClosesAt })} />
@@ -732,17 +732,14 @@ export function CreateTournamentForm({
                 <legend className="label">{t("organizer.tournamentEnd")}</legend>
                 <div className="date-time-row">
                   <SchedulePicker
-                    icon="date"
                     label={t("organizer.endDate")}
                     min={values.startsDate}
                     type="date"
                     value={values.endsOn}
                     onChange={(endsOn) => updateSchedule({ endsOn })}
                   />
-                  <span className="tz-button">{t("organizer.moscow")}</span>
                 </div>
               </fieldset>
-              <p className="schedule-end-hint">{t("organizer.endHint")}</p>
             </div>
             {scheduleIssue ? <p className="schedule-error" role="alert">{t(scheduleIssue)}</p> : null}
           </article>
@@ -783,17 +780,19 @@ export function CreateTournamentForm({
           <article className="panel panel-pad">
             <h2 className="panel-title"><span>F.</span> Форматы</h2>
             <div className="field-grid grid-2">
-              <label className="field">
-                <span className="label">Формат матчей</span>
+              <div className="field">
+                <label className="label" htmlFor="create-match-format">
+                  {t("tournament.matchFormat")} <span className="create-label-suffix">{t("organizer.beforeFinal")}</span>
+                </label>
                 <span className="filter-control select-control create-select-control">
-                  <select className="filter-select" value={values.matchFormat} onChange={(event) => update({ matchFormat: event.target.value as CreateFormValues["matchFormat"] })}>
+                  <select className="filter-select" id="create-match-format" value={values.matchFormat} onChange={(event) => update({ matchFormat: event.target.value as CreateFormValues["matchFormat"] })}>
                     <option value="bo1">BO1 (до 1 победы)</option>
                     <option value="bo3">BO3 (до 2 побед)</option>
                     <option value="bo5">BO5 (до 3 побед)</option>
                   </select>
                   <ChevronDown size={17} aria-hidden="true" />
                 </span>
-              </label>
+              </div>
               <label className="field">
                 <span className="label">Формат финала</span>
                 <span className="filter-control select-control create-select-control">
@@ -876,42 +875,42 @@ function ScheduleField({
   onDateChange: (value: string) => void;
   onTimeChange: (value: string) => void;
 }) {
+  const { t } = useI18n();
+
   return (
     <fieldset className="field schedule-field">
       <legend className="label">{label}</legend>
-      <span className="date-time-row">
+      <div className="date-time-row">
         <SchedulePicker
-          icon="date"
-          label="Дата"
+          label={t("organizer.scheduleDate")}
           min={minDate}
           type="date"
           value={dateValue}
           onChange={onDateChange}
         />
         <SchedulePicker
-          icon="time"
-          label="Время"
+          label={t("organizer.scheduleTime")}
+          labelSuffix={t("organizer.scheduleTimeZone")}
           min={dateValue === minDate ? minTime : undefined}
           type="time"
           value={timeValue}
           onChange={onTimeChange}
         />
-        <span className="tz-button" aria-label="Часовой пояс">МСК</span>
-      </span>
+      </div>
     </fieldset>
   );
 }
 
 function SchedulePicker({
-  icon,
   label,
+  labelSuffix,
   min,
   type,
   value,
   onChange
 }: {
-  icon: "date" | "time";
   label: string;
+  labelSuffix?: string;
   min?: string;
   type: "date" | "time";
   value: string;
@@ -958,18 +957,18 @@ function SchedulePicker({
     }
   }, [open, type]);
 
-  const Icon = icon === "date" ? Calendar : Clock;
+  const PickerIcon = type === "date" ? Calendar : Clock;
   const displayValue = value ? (type === "date" ? formatDisplayDate(value) : value) : "Выберите";
   const timeOptions = type === "time" ? buildTimeOptions(min) : [];
   const previousMonthDisabled = Boolean(min && monthStart(visibleMonth) <= monthStart(min));
 
   return (
     <div className="schedule-input" ref={pickerRef}>
-      <span>{label}</span>
+      <span>{label}{labelSuffix ? <> <span className="create-label-suffix">{labelSuffix}</span></> : null}</span>
       <button
         aria-expanded={open}
         aria-haspopup={type === "date" ? "dialog" : "listbox"}
-        aria-label={label}
+        aria-label={labelSuffix ? `${label} ${labelSuffix}` : label}
         className={open ? "schedule-picker active" : "schedule-picker"}
         data-picker-min={min ?? ""}
         data-picker-type={type}
@@ -978,7 +977,7 @@ function SchedulePicker({
         onClick={() => setOpen((current) => !current)}
       >
         <span className="schedule-display">{displayValue}</span>
-        <Icon size={17} aria-hidden="true" />
+        <PickerIcon aria-hidden="true" size={17} />
       </button>
       {open && type === "date" ? (
         <div aria-label="Выбор даты" className="schedule-popover schedule-calendar" role="dialog">
