@@ -651,6 +651,11 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
                 seeded_count = await fixtures._seed_candidate_redis(manifest, fixture_dir)
                 seeded_snapshot = dict(fake_redis.writes)
                 seeded_expirations = dict(fake_redis.expirations)
+                # The first SSR request must read the capture without taking a refresh lock.
+                with patch.object(home_content_security, "redis_client", return_value=fake_redis):
+                    feed = await home_content_security.refresh_home_content()
+                self.assertEqual([entry["id"] for entry in feed["patches"]], list(patch_ids))
+                self.assertEqual(fake_redis.writes, seeded_snapshot)
                 with (
                     patch.object(home_content, "redis_client", return_value=fake_redis),
                     patch.object(home_content_security, "redis_client", return_value=fake_redis),

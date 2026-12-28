@@ -2958,7 +2958,6 @@ def run_acceptance(
                                start_new_session=True)
         processes.append(web)
         _wait_http("http://127.0.0.1:8010/api/v1/health/ready", timeout=90, env=child_env)
-        _wait_http("http://127.0.0.1:3000/", timeout=90, env=child_env)
         task_worker, worker_node = _start_candidate_task_worker(
             venv / "bin" / "python", cwd=candidate, env=worker_env, run_id=run_id, role=args.role,
         )
@@ -2990,6 +2989,9 @@ def run_acceptance(
         _run([str(venv / "bin" / "python"), str(fixture), "prepare", "--marker", run_id,
               "--receipt", str(receipt_path)], cwd=candidate, env=fixture_env, timeout=120,
              stage_code="public_fixture", reason_code="fixture_setup_failed")
+        # Rendering / can populate Redis and the Next.js feed cache. Seed the captured feed first.
+        current_stage = "candidate_services"
+        _wait_http("http://127.0.0.1:3000/", timeout=90, env=child_env)
         web_dir = Path(__file__).resolve().parents[1] / "apps" / "platform_web"
         current_stage = "browser_journeys"
         _run_browser_tests(

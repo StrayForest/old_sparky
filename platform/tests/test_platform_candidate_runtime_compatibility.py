@@ -542,9 +542,11 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 self.assertEqual(outcome, "unsafe_root")
                 self.assertTrue(foreign_workspace.is_dir())
 
-    def _run_double_acceptance_mock(
+    def _run_acceptance_mock(
         self,
         *,
+        target: bool = False,
+        fail_at: str | None = None,
         fail_second_gateway: bool = False,
         fail_outer_cleanup: bool = False,
         identical_redis_run_id: bool = False,
@@ -553,7 +555,9 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             root = Path(temporary)
             output_root = root / "outputs"
             output_root.mkdir(mode=0o700)
-            browser_cache = root / "platform-baseline-playwright-browsers"
+            browser_cache = root / (
+                "platform-candidate-playwright-browsers" if target else "platform-baseline-playwright-browsers"
+            )
             browser_cache.mkdir(mode=0o700)
             baseline_archive = root / "baseline.tar.gz"
             baseline_archive.write_bytes(b"bounded baseline archive fixture")
@@ -570,11 +574,11 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             receipt_path = output_root / "gate-receipt.json"
             proof_path = output_root / "runtime-proof.json"
             args = Namespace(
-                role="baseline",
-                release_archive=baseline_archive,
-                archive_sha256=baseline_sha256,
-                release_slug=baseline_slug,
-                expected_source_sha=baseline_source,
+                role="target" if target else "baseline",
+                release_archive=candidate_archive if target else baseline_archive,
+                archive_sha256=candidate_sha256 if target else baseline_sha256,
+                release_slug=candidate_slug if target else baseline_slug,
+                expected_source_sha=candidate_source if target else baseline_source,
                 workflow_mode="baseline-reconcile",
                 outer_artifact_id="101",
                 outer_artifact_digest="sha256:" + "a" * 64,
@@ -634,7 +638,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 "commands": [],
                 "fixture_calls": [],
                 "browser_envs": [],
-                "wait_urls": [],
+                "events": [],
                 "gateway_addresses": [],
                 "browser_runs": [],
                 "receipt_writes": [],
@@ -736,6 +740,20 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                             fixture_receipt.write_bytes(b"fixture setup receipt")
                         call["fixture_receipt"] = fixture_receipt
                     records["fixture_calls"].append(call)
+                    records["events"].append(action)
+                    if action == fail_at:
+                        raise acceptance.CandidateError(
+                            "fixture failed", stage_code="public_fixture", reason_code="fixture_setup_failed"
+                        )
+
+            def wait_http(url: str, *, timeout: int, **_kwargs: object) -> None:
+                records["events"].append((url, timeout))
+                if url == fail_at:
+                    raise acceptance.CandidateError("readiness timed out", reason_code="service_readiness_failed")
+
+            def stop_group(process: object, **_kwargs: object) -> bool:
+                records["events"].append(process)
+                return True
 
             def database_probe(_python: Path, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
                 records["database_envs"].append((cwd, dict(env)))
@@ -798,6 +816,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0)
 
             def browser_run(*_args: object, state: dict[str, bool], env: dict[str, str], **_kwargs: object) -> None:
+                records["events"].append("browser")
                 records["browser_runs"].append(state.copy())
                 records["browser_envs"].append(dict(env))
 
@@ -858,26 +877,22 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                         "_install_candidate_ca_in_chromium_nss",
                         mock.Mock(return_value=root / "nssdb"),
                     ),
-                    (
-                        acceptance,
-                        "_wait_http",
-                        mock.Mock(side_effect=lambda url, **_kw: records["wait_urls"].append(url)),
-                    ),
+                    (acceptance, "_wait_http", wait_http),
                     (
                         acceptance,
                         "_start_candidate_task_worker",
-                        mock.Mock(return_value=(mock.Mock(), "candidate-worker")),
+                        mock.Mock(return_value=("worker", "candidate-worker")),
                     ),
                     (acceptance, "_wait_candidate_task_worker", mock.Mock()),
                     (acceptance, "_run_browser_tests", mock.Mock(side_effect=browser_run)),
                     (acceptance, "_validate_report", mock.Mock(side_effect=capture_report)),
-                    (acceptance, "_terminate_candidate_process_group", mock.Mock(return_value=True)),
+                    (acceptance, "_terminate_candidate_process_group", stop_group),
                     (acceptance, "_terminate_browser_process_group", mock.Mock(return_value=True)),
                     (acceptance, "_sudo_python", mock.Mock()),
                     (acceptance, "_cleanup_candidate_chromium_sandbox", mock.Mock()),
                     (acceptance, "CandidateGateway", FakeGateway),
                     (acceptance.ssl, "SSLContext", mock.Mock(side_effect=lambda *_a: FakeTls())),
-                    (acceptance.subprocess, "Popen", mock.Mock(return_value=mock.Mock())),
+                    (acceptance.subprocess, "Popen", mock.Mock(side_effect=["api", "web"] * 2)),
                     (acceptance.subprocess, "run", mock.Mock(side_effect=direct_subprocess_run)),
                     (acceptance.shutil, "rmtree", rmtree),
                     (acceptance, "_write_private_json", mock.Mock(side_effect=capture_write)),
@@ -885,7 +900,10 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 for owner, name, replacement in patch_values:
                     stack.enter_context(mock.patch.object(owner, name, replacement))
                 try:
-                    acceptance.run_baseline_runtime_compatibility(args)
+                    if target:
+                        acceptance.run_acceptance(args)
+                    else:
+                        acceptance.run_baseline_runtime_compatibility(args)
                 except acceptance.CandidateError as exc:
                     error = exc
 
@@ -907,7 +925,31 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             return records
 
     def test_double_acceptance_reuses_bound_e_inputs_and_never_replays_e_migration(self) -> None:
-        scenario = self._run_double_acceptance_mock()
+        api = "http://127.0.0.1:8010/api/v1/health/ready"
+        home = "http://127.0.0.1:3000/"
+        ready = [(api, 90), (f"{acceptance.ORIGIN}/_candidate/identity", 15), "fetch-public", "prepare"]
+        probes = [*ready, (home, 90), "browser"]
+        cleanup = ["worker", "web", "api", "cleanup"]
+        # Both the target and each baseline pass must seed before the first SSR read.
+        with self.subTest(role="target"):
+            target = self._run_acceptance_mock(target=True)
+            self.assertIsNone(target["error"])
+            self.assertEqual(target["events"][:len(probes)], probes)
+        for fail_at, stage, reason, events in (
+            (api, "candidate_services", "service_readiness_failed", [(api, 90), "web", "api"]),
+            ("prepare", "public_fixture", "fixture_setup_failed", [*ready, *cleanup]),
+            (home, "candidate_services", "service_readiness_failed", [*ready, (home, 90), *cleanup]),
+        ):
+            with self.subTest(fail_at=fail_at):
+                scenario = self._run_acceptance_mock(target=True, fail_at=fail_at)
+                error = scenario["error"]
+                self.assertIsInstance(error, acceptance.CandidateError)
+                self.assertEqual((error.stage_code, error.reason_code), (stage, reason))
+                self.assertFalse(error.cleanup_failed)
+                self.assertEqual(scenario["events"], events)
+                self.assertEqual(scenario["receipt_writes"], [])
+
+        scenario = self._run_acceptance_mock()
 
         error = scenario["error"]
         self.assertIsNone(
@@ -1076,8 +1118,10 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             ["redis://127.0.0.1:6379/13", "redis://127.0.0.1:6380/13"],
         )
         self.assertEqual(scenario["gateway_addresses"], [("127.0.0.1", 8443)] * 2)
-        self.assertEqual(len(scenario["wait_urls"]), 6)
-        self.assertEqual(scenario["wait_urls"][:3], scenario["wait_urls"][3:])
+        self.assertEqual(
+            [step for step in scenario["events"] if isinstance(step, tuple) or step in probes],
+            probes * 2,
+        )
 
         fixture_calls = scenario["fixture_calls"]
         public_fetches = [call for call in fixture_calls if call["action"] == "fetch-public"]
@@ -1101,7 +1145,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         self.assertFalse(scenario["outer_runtime_root_exists_after_run"])
 
     def test_double_acceptance_preserves_gateway_failure_when_both_cleanups_fail(self) -> None:
-        scenario = self._run_double_acceptance_mock(
+        scenario = self._run_acceptance_mock(
             fail_second_gateway=True,
             fail_outer_cleanup=True,
         )
@@ -1124,7 +1168,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         self.assertEqual(len(scenario["browser_runs"]), 1)
 
     def test_runtime_rejects_reused_redis_server_id_before_e_or_migration(self) -> None:
-        scenario = self._run_double_acceptance_mock(identical_redis_run_id=True)
+        scenario = self._run_acceptance_mock(identical_redis_run_id=True)
 
         error = scenario["error"]
         self.assertIsInstance(error, acceptance.CandidateError)
