@@ -334,10 +334,16 @@ HOST_TOOLS_C_PR_COMPANIONS = frozenset({
     "platform/docs/operations-runbook.md",
     "platform/docs/performance-external-load-safety.md",
 })
-# A separate source proof for the systemd parser has no optional companions.
+# Parser and deployment smoke proofs each require their exact set with no companions.
 HOST_TOOLS_C_PR_SYSTEMD = frozenset({
     "platform/tools/platform_release_systemd_state.py",
     "platform/tests/test_platform_release_systemd_state.py",
+    "platform/docs/deployment-runbook.md",
+})
+HOST_TOOLS_C_PR_DEPLOY_SMOKE = frozenset({
+    "platform/tools/platform_deploy_smoke_impl.py",
+    "platform/tests/test_platform_deploy_smoke.py",
+    "platform/tools/platform_test_catalog.py",
     "platform/docs/deployment-runbook.md",
 })
 HOST_TOOLS_C_PR_PROOF = frozenset({
@@ -827,7 +833,9 @@ def _is_dispatcher_c_pr(paths: set[str]) -> bool:
 def is_host_tools_c_pr(files: Sequence[str]) -> bool:
     paths = set(files)
     return len(paths) == len(files) and (
-        paths == HOST_TOOLS_C_PR_SYSTEMD or _is_dispatcher_c_pr(paths)
+        paths == HOST_TOOLS_C_PR_SYSTEMD
+        or paths == HOST_TOOLS_C_PR_DEPLOY_SMOKE
+        or _is_dispatcher_c_pr(paths)
     )
 
 

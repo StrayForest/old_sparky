@@ -5176,7 +5176,7 @@ class HostToolsBundleTests(unittest.TestCase):
                     )
                     self.assertIsNone(result)
 
-    def _assert_pr_source_proof(self, root: Path) -> None:
+    def _assert_pr_source_proof(self, root: Path, source_paths: frozenset[str]) -> None:
         source, _, generation = self._c_bootstrap_git_fixture(root)
 
         def git(*args: str) -> str:
@@ -5199,10 +5199,10 @@ class HostToolsBundleTests(unittest.TestCase):
         }))
         for name in ("platform_ci_classifier", "platform_host_tools_candidate", "platform_workflow_provenance"):
             shutil.copyfile(TOOLS_ROOT / f"{name}.py", source / "platform/tools" / f"{name}.py")
-        paths = sorted(ci_classifier.HOST_TOOLS_C_PR_REQUIRED)
+        paths = sorted(source_paths)
         for path in paths:
-            if path.startswith("platform/tests/"):
-                (source / path).parent.mkdir(exist_ok=True)
+            if not (source / path).exists():
+                (source / path).parent.mkdir(parents=True, exist_ok=True)
                 (source / path).write_text("# original\n")
         git("add", "-A")
         git("commit", "-qm", "active v5 generation")
@@ -5212,6 +5212,7 @@ class HostToolsBundleTests(unittest.TestCase):
                 output.write("\nraise RuntimeError('candidate code must never execute')\n")
         git("commit", "-qam", "C source only")
         head = git("rev-parse", "HEAD")
+        self.assertIsNone(self._validate_c_bootstrap_fixture(source, base, head))
         tree = git("rev-parse", "HEAD^{tree}")
         merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "synthetic merge")
         git("checkout", "-q", "--detach", merge)
@@ -5293,8 +5294,9 @@ class HostToolsBundleTests(unittest.TestCase):
             check_candidate()
 
     def test_c_bootstrap_validation_rejects_untrusted_route_metadata(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="c-pr-proof-") as temporary:
-            self._assert_pr_source_proof(Path(temporary))
+        for paths in (ci_classifier.HOST_TOOLS_C_PR_REQUIRED, ci_classifier.HOST_TOOLS_C_PR_DEPLOY_SMOKE):
+            with self.subTest(paths=paths), tempfile.TemporaryDirectory(prefix="c-pr-proof-") as temporary:
+                self._assert_pr_source_proof(Path(temporary), paths)
         with tempfile.TemporaryDirectory(prefix="c-bootstrap-route-") as temporary:
             source_root, before_sha, target_sha = self._c_bootstrap_git_fixture(Path(temporary))
             for override in (

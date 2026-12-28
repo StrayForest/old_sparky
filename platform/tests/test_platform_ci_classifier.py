@@ -24,8 +24,10 @@ from tools.platform_ci_classifier import (
     CANDIDATE_PACKAGING_REASON,
     HOST_TOOLS_C_ROUTE_COMPANION_FILES,
     HOST_TOOLS_C_PR_COMPANIONS,
+    HOST_TOOLS_C_PR_DEPLOY_SMOKE,
     HOST_TOOLS_C_PR_PROOF,
     HOST_TOOLS_C_PR_REQUIRED,
+    HOST_TOOLS_C_PR_SYSTEMD,
     HOST_TOOLS_C2_CLOSURE_TRIGGER_FILES,
     HOST_TOOLS_C2_TEST_COMPANION_FILES,
     HOST_TOOLS_C_LOCK_COMPANION_FILES,
@@ -1276,9 +1278,68 @@ class PlatformCiClassifierTests(unittest.TestCase):
         )
         self.assertTrue(historical["deployable"])
 
+    def _assert_deploy_smoke_c_pr(self) -> None:
+        source = {
+            "platform/tools/platform_deploy_smoke_impl.py",
+            "platform/tests/test_platform_deploy_smoke.py",
+            "platform/tools/platform_test_catalog.py",
+            "platform/docs/deployment-runbook.md",
+        }
+        verifier = {
+            "platform/tools/platform_ci_classifier.py",
+            "platform/tests/test_platform_ci_classifier.py",
+            "platform/tests/test_platform_host_tools_bundle.py",
+            "platform/docs/adr/production-host-tools-provisioning.md",
+        }
+        pin = {"platform/contracts/host_tools_pin.json"}
+        app = {"platform/apps/platform_web/proxy.ts", "platform/tools/platform_live_qa_guard.py"}
+        self.assertEqual(HOST_TOOLS_C_PR_DEPLOY_SMOKE, source)
+        self.assertTrue(is_host_tools_c_pr(sorted(source)))
+        for path in source:
+            with self.subTest(path=path):
+                self.assertFalse(is_host_tools_c_pr(sorted(source - {path})))
+                self.assertFalse(is_host_tools_c_pr([*sorted(source), path]))
+        for extra in (
+            pin | app | HOST_TOOLS_C_PR_PROOF | HOST_TOOLS_C_PR_SYSTEMD | HOST_TOOLS_C_PR_REQUIRED
+            | HOST_TOOLS_C_PR_COMPANIONS | {"AGENTS.md", "platform/docs/other.md", "platform/tools/platform_host_tools_pin.py"}
+        ) - source:
+            with self.subTest(extra=extra):
+                self.assertFalse(is_host_tools_c_pr(sorted(source | {extra})))
+
+        for paths in (verifier, source, verifier | source):
+            for event in ("pull_request", "push"):
+                with self.subTest(files=paths, event=event):
+                    manifest = classify(sorted(paths), event=event, branch="dev", target_sha=self.TARGET_SHA)
+                    validate_manifest(manifest, expected_target_sha=self.TARGET_SHA)
+                    self.assertEqual(manifest["class"], "full")
+                    self.assertEqual(manifest["expected_gates"], list(FULL_GATE_IDS))
+                    self.assertEqual(manifest["reason"], CANDIDATE_PACKAGING_REASON)
+                    self.assertFalse(manifest["deployable"] or manifest["runtime_sensitive"] or manifest["fallback"])
+                    with tempfile.TemporaryDirectory() as temporary:
+                        output = Path(temporary) / "output"
+                        _write_github_output(output, manifest)
+                        flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(flags["host_tools_c_pr_only"], str(paths == source and event == "pull_request").lower())
+        for latest, paths in ((verifier, verifier), (source, verifier | source)):
+            with self.subTest(latest=latest, cumulative=paths):
+                push = classify(sorted(latest), event="push", branch="dev", target_sha=self.TARGET_SHA)
+                route = classify_cumulative_baseline(push, sorted(paths), expected_target_sha=self.TARGET_SHA)
+                self.assertEqual(validate_cumulative_reconcile_route(route), {"no_op": True, "runtime_required": False})
+
+        # The original dispatcher verifier exception must not absorb a smoke or app release.
+        for paths in (HOST_TOOLS_C_PR_PROOF | source, verifier | source | pin, verifier | source | pin | app):
+            with self.subTest(files=paths):
+                self.assertFalse(is_host_tools_c_pr(sorted(paths)))
+                cumulative = classify_cumulative_baseline_paths(sorted(paths), target_sha=self.TARGET_SHA)
+                self.assertEqual(cumulative["expected_gates"], list(FULL_GATE_IDS))
+                self.assertTrue(cumulative["deployable"])
+                self.assertFalse(cumulative["fallback"])
+                self.assertEqual(cumulative["runtime_sensitive"], app <= paths)
+
     def test_candidate_packaging_is_full_ci_but_non_deployable_for_pr_and_push(self) -> None:
         self._assert_nonactivating_c_pr()
         self._assert_systemd_c_pr()
+        self._assert_deploy_smoke_c_pr()
         candidate_files = {
             ".github/workflows/platform-host-tools-candidate.yml",
             ".github/workflows/platform-codex-archive-retention-build.yml",

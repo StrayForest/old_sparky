@@ -246,6 +246,9 @@ separate same-repository PR using one [classifier](../../tools/platform_ci_class
   in `HOST_TOOLS_C_PR_REQUIRED`. Only `HOST_TOOLS_C_PR_COMPANIONS` may accompany them.
 - Parser proof requires exactly `HOST_TOOLS_C_PR_SYSTEMD` comprising `platform/tools/platform_release_systemd_state.py`,
   `platform/tests/test_platform_release_systemd_state.py` and [the deployment runbook](../deployment-runbook.md).
+- Deployment smoke proof requires exactly `HOST_TOOLS_C_PR_DEPLOY_SMOKE` comprising `platform/tools/platform_deploy_smoke_impl.py`,
+  `platform/tests/test_platform_deploy_smoke.py`, `platform/tools/platform_test_catalog.py` and [the deployment runbook](../deployment-runbook.md).
+  Keep the verifier and pin in separate PRs. The proof grants no activation authority for the cumulative range.
 
 Require full Security on **M**, independent review of **E**, identical trees and an event base
 matching the immutable `dev` classifier commit preceding **E**. Only base tools recompute the
