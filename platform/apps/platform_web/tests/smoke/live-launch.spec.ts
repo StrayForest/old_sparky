@@ -875,6 +875,16 @@ test.afterEach(async ({ page }, testInfo) => {
   await attachFailureEvidence();
 });
 
+async function expectHomeFeedReady(page: import("@playwright/test").Page) {
+  const main = page.locator("main.home-main");
+  const patches = main.locator('[aria-labelledby="home-patches-title"]');
+  const videos = main.locator('[aria-labelledby="home-videos-title"]');
+  await expect(patches.locator("article.patch-featured, .home-empty-state")).toBeVisible();
+  await expect(videos.locator(".video-feed:has(a.video-card), .home-empty-state")).toBeVisible();
+  await expect(main.locator(".patch-showcase-loading, .home-loading-grid-videos")).toHaveCount(0);
+  await expect(page.locator(".home-content-error")).toHaveCount(0);
+}
+
 const routes = [
   // Auth documents are covered by HTTP-only deploy smoke and the separate
   // human Turnstile gate; a production automation browser must not load them.
@@ -895,7 +905,13 @@ for (const route of routes) {
 
     await page.goto(route.path);
     await expect(page.getByRole("banner")).toBeVisible();
-    await expect(page.getByRole("heading", { name: route.text, exact: true }).first()).toBeVisible();
+    const heading = page.getByRole("heading", { name: route.text, exact: true });
+    if (route.path === "/") {
+      await expectHomeFeedReady(page);
+      await expect(heading).toBeVisible();
+    } else {
+      await expect(heading.first()).toBeVisible();
+    }
     await expectPlatformBodyFont(page);
     await expectNoHorizontalOverflow(page);
   });
@@ -1745,13 +1761,7 @@ async function waitForImageRouteContent(
   if (route === "/") {
     const navigationResponse = await liveQaGoto(page, route);
     expect(navigationResponse?.ok(), "home route should render successfully").toBe(true);
-    await expect(page.locator(".patch-showcase-loading, .home-loading-grid-videos")).toHaveCount(0);
-    await expect(
-      page.locator(
-        ".patch-showcase:not(.patch-showcase-loading), .home-content-group .home-empty-state",
-      ).first(),
-    ).toBeVisible();
-    await expect(page.locator(".home-content-error")).toHaveCount(0);
+    await expectHomeFeedReady(page);
     return;
   }
 

@@ -701,6 +701,20 @@ async function waitForAllTournamentCardAssets(page: Page) {
   }
 }
 
+async function expectLoadedHomeFeed(page: Page) {
+  // Suspense can place the completed feed in a hidden segment outside main
+  // while the skeleton still occupies the page.
+  const main = page.locator("main.home-main");
+  const showcase = main.locator(".patch-showcase:not(.patch-showcase-loading)");
+  const featuredPatch = showcase.locator("article.patch-featured");
+  const videos = main.locator(".video-feed a.video-card");
+  await expect(featuredPatch).toBeVisible();
+  await expect(main.locator(".patch-showcase-loading, .home-loading-grid-videos, .home-content-error")).toHaveCount(0);
+  await expect(videos).toHaveCount(4);
+  await expect(videos.filter({ visible: true })).toHaveCount(4);
+  return { showcase, featuredPatch, videos };
+}
+
 const routes = [
   { path: "/", name: "home", title: "Главная | Old Sparky Arena", visibleText: "Последние патчи Deadlock" },
   { path: "/patches/1836506165584438", name: "patch detail", title: "Патч Deadlock | Old Sparky Arena", visibleText: "Общие изменения" },
@@ -721,7 +735,12 @@ for (const route of routes) {
   test(`${route.name} route renders key content`, async ({ page }) => {
     await page.goto(route.path);
 
-    await expect(page.getByText(route.visibleText).filter({ visible: true }).first()).toBeVisible();
+    if (route.path === "/") {
+      await expectLoadedHomeFeed(page);
+      await expect(page.getByRole("heading", { name: route.visibleText, exact: true })).toBeVisible();
+    } else {
+      await expect(page.getByText(route.visibleText).filter({ visible: true }).first()).toBeVisible();
+    }
     await expect(page).toHaveTitle(route.title);
     await expect(page.getByRole("banner")).toBeVisible();
     await expect(page.getByRole("contentinfo")).toBeVisible();
@@ -2281,11 +2300,11 @@ test("home streams patches and videos without a browser feed request", async ({ 
   const html = await document!.text();
   expect(html).toContain("patch-featured-copy");
   expect(html).toContain("Old Sparky Deadlock #1");
-  await expect(page.locator(".patch-featured")).toBeVisible();
-  await expect(page.locator(".video-card")).toHaveCount(4);
+  const { showcase } = await expectLoadedHomeFeed(page);
+  await expect(page.locator('next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]')).toHaveCount(1);
   expect(feedRequests).toBe(0);
   if (testInfo.project.name === "desktop") {
-    await page.locator(".patch-showcase").screenshot({
+    await showcase.screenshot({
       animations: "allow",
       caret: "initial",
       path: testInfo.outputPath("featured-patch.png"),
@@ -2376,13 +2395,11 @@ test("home uses a balanced hero, numbered workflow, and featured patch hierarchy
   await page.setViewportSize({ width: 1920, height: 1080 });
   await page.goto("/");
 
-  const featuredPatch = page.locator(".patch-featured");
-  const compactPatches = page.locator(".patch-compact-card");
-  const videos = page.locator(".video-card");
+  const { showcase, featuredPatch, videos } = await expectLoadedHomeFeed(page);
+  const compactPatches = showcase.locator("a.patch-compact-card");
   await expect(featuredPatch).toHaveCount(1);
   await expect(compactPatches).toHaveCount(3);
-  await expect(videos).toHaveCount(4);
-  await expect(page.locator(".home-content-group").first()).toHaveCSS("border-top-width", "0px");
+  await expect(page.locator('.home-content-group[aria-labelledby="home-patches-title"]')).toHaveCSS("border-top-width", "0px");
   const heroActions = page.locator(".hero-actions");
   await expect(heroActions.getByRole("link", { name: "Найти турнир" })).toHaveAttribute("href", "/tournaments");
   await expect(heroActions.getByRole("link", { name: "Создать турнир" })).toHaveAttribute("href", "/tournaments/new");
@@ -2600,7 +2617,7 @@ test("home uses a balanced hero, numbered workflow, and featured patch hierarchy
   }));
   expect(new Set(headingContentGaps)).toEqual(new Set([13]));
   expect(new Set(await videos.evaluateAll((items) => items.map((item) => Math.round(item.getBoundingClientRect().top)))).size).toBe(1);
-  const patchGeometry = await page.locator(".patch-showcase").evaluate((showcase) => {
+  const patchGeometry = await showcase.evaluate((showcase) => {
     const whole = showcase.getBoundingClientRect();
     const featured = showcase.querySelector<HTMLElement>(".patch-featured")!.getBoundingClientRect();
     const archive = showcase.querySelector<HTMLElement>(".patch-archive")!.getBoundingClientRect();
@@ -2633,15 +2650,15 @@ test("home hierarchy collapses without overflow on configured viewports", async 
   const navigation = await page.goto("/");
   await expectRawRobotsResponse(navigation, 200, null);
   await expectRobotsTag(page, null);
-  await expect(page.locator("article.patch-featured")).toBeVisible();
+  const { showcase, featuredPatch } = await expectLoadedHomeFeed(page);
   await expectNoHorizontalOverflow(page);
 
   const viewportWidth = page.viewportSize()?.width ?? 1920;
   const flowTops = await page.locator(".home-flow-card").evaluateAll((cards) => (
     cards.map((card) => Math.round(card.getBoundingClientRect().top))
   ));
-  const featuredBox = await page.locator("article.patch-featured").boundingBox();
-  const archiveBox = await page.locator(".patch-archive").boundingBox();
+  const featuredBox = await featuredPatch.boundingBox();
+  const archiveBox = await showcase.locator(".patch-archive").boundingBox();
   expect(featuredBox).not.toBeNull();
   expect(archiveBox).not.toBeNull();
 
