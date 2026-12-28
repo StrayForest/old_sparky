@@ -37,8 +37,8 @@ DEADLOCK_ASSET_BASE_URL = "https://deadlock.io"
 HOME_CONTENT_KEY = "platform:home-content:v4"
 HOME_CONTENT_STALE_KEY = "platform:home-content:stale:v4"
 HOME_CONTENT_LOCK_KEY = "platform:home-content:refresh-lock:v4"
-PATCH_DETAIL_KEY_PREFIX = "platform:home-content:patch:v20:"
-PATCH_DETAIL_MIGRATION_SOURCE_PREFIX = "platform:home-content:patch:v19:"
+PATCH_DETAIL_KEY_PREFIX = "platform:home-content:patch:v21:"
+PATCH_DETAIL_MIGRATION_SOURCE_PREFIX = "platform:home-content:patch:v20:"
 PATCH_ASSET_CATALOG_KEY = "platform:home-content:patch-assets:v9"
 PATCH_ASSET_CATALOG_STALE_KEY = "platform:home-content:patch-assets-stale:v3"
 PATCH_ASSET_PENDING_RETRY_KEY = "platform:home-content:patch-assets-pending-retry:v1"
@@ -212,24 +212,22 @@ def _extract_patch_change_group_sources(value: str) -> list[dict[str, Any]]:
 
 def _extract_patch_heading_sources(value: str) -> list[str]:
     """Retain standalone Steam headings before block markup is flattened."""
+    value = _steam_article_breaks(value)
     patterns = (
         re.compile(r"\[h[1-6]\](?P<heading>.*?)\[/h[1-6]\]", re.IGNORECASE | re.DOTALL),
         re.compile(r"<h[1-6]\b[^>]*>(?P<heading>.*?)</h[1-6]>", re.IGNORECASE | re.DOTALL),
         re.compile(
-            r"\[p\s*\]\s*\[b\](?P<heading>.*?)\[/b\]\s*\[/p\]",
-            re.IGNORECASE | re.DOTALL,
-        ),
-        re.compile(
-            r"(?:^|[\r\n]|\[/p\])\s*\[b\](?P<heading>.*?)\[/b\]"
-            r"\s*(?=$|[\r\n]|\[/?p\s*\])",
-            re.IGNORECASE | re.DOTALL,
+            r"(?:^|[\r\n]|\[/?p[ \t]*\])[ \t]*\[b\]"
+            r"(?P<heading>(?:(?!\[/?(?:b|p)[ \t]*\])[^\r\n])+)\[/b\]"
+            r"(?=[ \t]*(?:$|[\r\n]|\[/?p[ \t]*\]))",
+            re.IGNORECASE,
         ),
         re.compile(
             r"<p\b[^>]*>\s*<(?:b|strong)\b[^>]*>(?P<heading>.*?)</(?:b|strong)>\s*</p>",
             re.IGNORECASE | re.DOTALL,
         ),
     )
-    heading_matches: list[tuple[int, str]] = []
+    heading_positions: dict[str, int] = {}
     grouped_headings = {
         str(group.get("heading") or "").strip().casefold()
         for group in _extract_patch_change_group_sources(value)
@@ -245,9 +243,8 @@ def _extract_patch_heading_sources(value: str) -> list[str]:
             heading = _plain_text(match.group("heading"), max_length=120)
             if not heading or heading.casefold() in grouped_headings or heading.casefold() in listed_items:
                 continue
-            if heading not in {text for _position, text in heading_matches}:
-                heading_matches.append((match.start(), heading))
-    return [heading for _position, heading in sorted(heading_matches)]
+            heading_positions.setdefault(heading, match.start())
+    return sorted(heading_positions, key=heading_positions.__getitem__)
 
 
 def _extract_patch_list_sources(value: str) -> list[dict[str, Any]]:
@@ -287,7 +284,8 @@ _STEAM_BBCODE_BLOCK_RE = re.compile(
 )
 _STEAM_BBCODE_IMAGE_RE = re.compile(
     r"\[img(?:\s+src\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\]\s]+))?\s*\]"
-    r".*?\[/img\]",
+    r".*?\[/img\]"
+    r"(?P<lead>[ \t]*\[b\](?P<title>[^\[\]\r\n]{1,120})\[/b\](?=[ \t]+[^\s\[]))?",
     re.IGNORECASE | re.DOTALL,
 )
 _STEAM_BBCODE_URL_RE = re.compile(
@@ -306,11 +304,25 @@ _STEAM_BBCODE_LIST_ITEM_CLOSE_RE = re.compile(r"\[[ \t]*/[ \t]*\*[ \t]*\]", re.I
 _STEAM_DECORATIVE_SEPARATOR_LINE_RE = re.compile(r"-{2,}")
 
 
-def _normalize_steam_bbcode(value: str) -> str:
+def _steam_article_breaks(value: str) -> str:
+    """Use the same block boundaries for heading metadata and visible change text."""
     # Inline artwork is decorative content; catalog-backed hero/item/objective
     # images are projected separately, so do not let raw image tokens become
     # visible change rows or translation input.
-    value = _STEAM_BBCODE_IMAGE_RE.sub("\n", value)
+    def replace_image(match: re.Match[str]) -> str:
+        lead = match.group("lead") or ""
+        title = match.group("title") or ""
+        # Steam sometimes runs the body straight after an all-caps banner.
+        # Leave ordinary inline emphasis and leading acronyms in their paragraph.
+        if title.isupper() and len(title.split()) > 1:
+            return f"\n{lead}\n"
+        return f"\n{lead}"
+
+    return _STEAM_BBCODE_IMAGE_RE.sub(replace_image, value)
+
+
+def _normalize_steam_bbcode(value: str) -> str:
+    value = _steam_article_breaks(value)
     # Match HTML anchor behavior: retain visible anchor text and discard the
     # BBCode URL wrapper rather than exposing link markup to patch changes.
     value = _STEAM_BBCODE_URL_RE.sub(lambda match: match.group("text"), value)

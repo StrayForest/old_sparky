@@ -271,7 +271,7 @@ def _validate_cached_patch_source(patch_id: str, source: dict[str, Any], pttl: i
 async def reparse_cached_patch_details(
     patch_ids: list[str],
 ) -> dict[str, Any]:
-    """Reparse an explicit bounded patch set from current/v19 Redis source only."""
+    """Reparse a bounded patch set from the current or previous Redis source."""
 
     if (
         not isinstance(patch_ids, list)
@@ -297,12 +297,12 @@ async def reparse_cached_patch_details(
             current_key = base.PATCH_DETAIL_KEY_PREFIX + patch_id
             source = _decode_mapping(await cache.get(current_key))
             pttl = int(await cache.pttl(current_key)) if source is not None else 0
-            namespace = "v20"
+            namespace = "v21"
             if source is None:
                 previous_key = base.PATCH_DETAIL_MIGRATION_SOURCE_PREFIX + patch_id
                 source = _decode_mapping(await cache.get(previous_key))
                 pttl = int(await cache.pttl(previous_key)) if source is not None else 0
-                namespace = "v19"
+                namespace = "v20"
             if source is None:
                 raise ValueError(f"Audited patch source is missing: {patch_id}.")
             _validate_cached_patch_source(patch_id, source, pttl)

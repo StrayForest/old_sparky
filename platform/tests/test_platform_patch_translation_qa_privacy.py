@@ -156,7 +156,7 @@ class PlatformPatchTranslationQAPrivacyTests(unittest.TestCase):
         self.assertIn("home_content.HOME_CONTENT_KEY", warmup)
         self.assertIn('registration.get("enqueued") != 0', warmup)
         self.assertIn("charge_translation_cache_miss", warmup)
-        self.assertIn('source_provenance.get("source_namespace") not in {"v19", "v20"}', warmup)
+        self.assertIn('source_provenance.get("source_namespace") not in {"v20", "v21"}', warmup)
         self.assertIn('source_provenance.get("source_hash") != translation_source_hash(source)', warmup)
         self.assertNotIn('RIFT_SUBJECT_PATCH_ID', warmup)
         self.assertNotIn('"1840944183775204"', warmup)

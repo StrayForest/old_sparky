@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -63,6 +64,7 @@ REPORT_JOURNEYS = tuple(
 ) + ("candidate:user-workflow@desktop-chromium",)
 MAX_PATCH_INDEX_BYTES = 1 * 1024 * 1024
 MAX_PATCH_DETAIL_BYTES = 2 * 1024 * 1024
+MAX_PATCH_SERVICE_BYTES = 1 * 1024 * 1024
 MAX_PUBLIC_FIXTURE_BYTES = 8 * 1024 * 1024
 MAX_PROBE_IMAGE_BYTES = 2 * 1024 * 1024
 PUBLIC_REQUEST_TIMEOUT_SECONDS = 15
@@ -756,7 +758,37 @@ def _read_public_fixture_payloads(manifest: dict[str, object], fixture_dir: Path
     return index, details
 
 
-async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) -> int:
+def _candidate_patch_detail_prefix() -> str:
+    # The same harness serves the target and baseline. Read the authenticated
+    # archive's literal without importing either release's application code.
+    root = Path(_required_env("PLATFORM_CANDIDATE_ROOT"))
+    source = root / "apps/platform_api/app/services/home_content.py"
+    if root != Path.cwd() or source.resolve() != source or not source.is_file():
+        raise FixtureError("candidate patch service path is invalid")
+    try:
+        with source.open("rb") as stream:
+            data = stream.read(MAX_PATCH_SERVICE_BYTES + 1)
+        if len(data) > MAX_PATCH_SERVICE_BYTES:
+            raise FixtureError("candidate patch service exceeds its size bound")
+        module = ast.parse(data)
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise FixtureError("candidate patch service is unreadable") from exc
+    bindings = [
+        node for node in ast.walk(module)
+        if isinstance(node, ast.Name) and node.id == "PATCH_DETAIL_KEY_PREFIX"
+        and isinstance(node.ctx, ast.Store)
+    ]
+    for statement in module.body:
+        if (
+            isinstance(statement, ast.Assign) and len(bindings) == 1
+            and statement.targets == bindings and isinstance(statement.value, ast.Constant)
+            and statement.value.value in ("platform:home-content:patch:v20:", "platform:home-content:patch:v21:")
+        ):
+            return statement.value.value
+    raise FixtureError("candidate patch detail namespace is missing, ambiguous or unsupported")
+
+
+async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path, patch_prefix: str) -> int:
     from redis.asyncio import Redis
 
     index, details = _read_public_fixture_payloads(manifest, fixture_dir)
@@ -785,7 +817,7 @@ async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) 
         PATCH_ASSET_PENDING_RETRY_KEY: "pending",
     }
     for detail in details:
-        writes[f"platform:home-content:patch:v20:{detail['id']}"] = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+        writes[f"{patch_prefix}{detail['id']}"] = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
     try:
         if await client.dbsize() != 0:
             raise FixtureError("candidate Redis acquired keys before fixture seeding")
@@ -798,7 +830,7 @@ async def _seed_candidate_redis(manifest: dict[str, object], fixture_dir: Path) 
         await client.aclose()
 
 
-async def _cleanup_candidate_redis(manifest: dict[str, object], fixture_dir: Path) -> int:
+async def _cleanup_candidate_redis(manifest: dict[str, object], fixture_dir: Path, patch_prefix: str) -> int:
     from redis.asyncio import Redis
 
     index, details = _read_public_fixture_payloads(manifest, fixture_dir)
@@ -809,7 +841,7 @@ async def _cleanup_candidate_redis(manifest: dict[str, object], fixture_dir: Pat
         PATCH_ASSET_PENDING_RETRY_KEY,
         "platform:home-content:v4",
         "platform:home-content:stale:v4",
-        *(f"platform:home-content:patch:v20:{detail['id']}" for detail in details),
+        *(f"{patch_prefix}{detail['id']}" for detail in details),
     ]
     client = Redis.from_url(_candidate_redis_url(), decode_responses=True)
     try:
@@ -1169,6 +1201,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                 reason_code="public_manifest_binding",
             )
     with _prepare_failure_stage("prepare_request_validation"):
+        patch_prefix = _candidate_patch_detail_prefix()
         user_ids = _candidate_user_ids(marker)
         email_prefix = f"candidate-{marker}-"
         receipt = {
@@ -1245,7 +1278,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                 await session.commit()
 
         with _prepare_failure_stage("prepare_redis_seed"):
-            redis_key_count = await _seed_candidate_redis(public_manifest, public_fixture_dir)
+            redis_key_count = await _seed_candidate_redis(public_manifest, public_fixture_dir, patch_prefix)
         with _prepare_failure_stage("prepare_session_receipt"):
             payload = _candidate_session_file_payload(
                 marker=marker,
@@ -1278,6 +1311,7 @@ async def cleanup(marker: str, receipt_path: Path) -> None:
     receipt = _read_private_json(receipt_path)
     if receipt.get("schema_version") != RECEIPT_SCHEMA or receipt.get("marker") != marker or receipt.get("source_sha") != _required_env("PLATFORM_CANDIDATE_SOURCE_SHA"):
         raise FixtureError("fixture receipt identity does not match cleanup request")
+    patch_prefix = _candidate_patch_detail_prefix()
     user_ids = _candidate_user_ids(marker)
     session_cleanup_condition = _candidate_session_cleanup_condition(marker)
     engine = create_async_engine(_candidate_database_url(), connect_args={"server_settings": {"search_path": "platform"}})
@@ -1336,7 +1370,7 @@ async def cleanup(marker: str, receipt_path: Path) -> None:
                     | (AuditLog.subject_id.in_([*user_ids, *tournament_ids]))
                 ))).scalar_one()),
             }
-        absence["redis_keys"] = await _cleanup_candidate_redis(public_manifest, public_fixture_dir)
+        absence["redis_keys"] = await _cleanup_candidate_redis(public_manifest, public_fixture_dir, patch_prefix)
         if any(absence.values()):
             raise FixtureError("candidate fixture absence proof is nonzero")
         status = "passed" if session_binding_valid else "failed"

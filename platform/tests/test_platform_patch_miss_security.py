@@ -154,7 +154,7 @@ class PlatformPatchMissSecurityTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(result, detail)
         refresh.assert_not_awaited()
 
-    async def test_bounded_cached_reparse_reads_exact_v19_id_and_registers_without_enqueue(self) -> None:
+    async def test_bounded_cached_reparse_reads_exact_v20_id_and_registers_without_enqueue(self) -> None:
         patch_id = "1850460852986472"
         fixture = Path(__file__).parent / (
             "fixtures/patch-acceptance/restorative-locket-1850460852986472.txt"
@@ -180,7 +180,7 @@ class PlatformPatchMissSecurityTests(PlatformIsolatedAsyncioTestCase):
             result = await patch_detail_security.reparse_cached_patch_details([patch_id])
 
         self.assertEqual(result["details"][patch_id]["id"], patch_id)
-        self.assertEqual(result["provenance"][patch_id]["source_namespace"], "v19")
+        self.assertEqual(result["provenance"][patch_id]["source_namespace"], "v20")
         self.assertEqual(result["provenance"][patch_id]["source_pttl_seconds"], 3600)
         self.assertEqual(result["translation_registration"], registration)
         self.assertIn(patch_detail_security.base.PATCH_DETAIL_KEY_PREFIX + patch_id, cache.values)

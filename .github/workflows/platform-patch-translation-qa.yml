@@ -706,7 +706,7 @@ jobs:
                       not isinstance(source, dict)
                       or source.get("id") != patch_id
                       or not isinstance(source_provenance, dict)
-                      or source_provenance.get("source_namespace") not in {"v19", "v20"}
+                      or source_provenance.get("source_namespace") not in {"v20", "v21"}
                       or not isinstance(source_provenance.get("source_pttl_seconds"), int)
                       or source_provenance["source_pttl_seconds"] <= 0
                       or not all(

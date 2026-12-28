@@ -2,7 +2,7 @@
 
 - Status: Active / DB-first implementation deployed
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-23
+- Last reviewed: 2026-12-28
 
 This document owns the contract for automatic Russian translation of Deadlock patch-note changes.
 
@@ -195,6 +195,13 @@ using sentence and segment context.
 
 Patch changes are parsed from Valve/Steam content in English.
 
+Steam articles can put a bold title and its body inside one paragraph.
+At a paragraph or line start, including after decorative artwork, a bold
+line is a heading. Immediately after artwork, a multiword all-caps bold title
+also starts a separate block when the body follows on the same line. The parser records the
+heading index before translation and keeps each following paragraph as a
+separate change. Inline emphasis stays in the surrounding prose.
+
 [`ISteamNews/GetNewsForApp`](https://partner.steamgames.com/doc/webapi/ISteamNews)
 requests `maxlength=0`; Steam documents this as
 returning full content, while a nonzero limit may return a generated blurb that
@@ -359,8 +366,13 @@ Validation failures are not retried in a loop.
 
 When patch parsing or source normalization changes extracted sections, update
 the detail-cache contract so new reads cannot reuse stale structure. The
-current patch-detail projection namespace is `v20`; its preceding `v19` cache
-is treated only as a bounded source for the explicit
+current patch-detail projection namespace is `v21`. A public detail miss can
+reparse the requested ID from `v20` while the bounded Steam refresh runs.
+Cached projections preserve existing heading indexes but cannot recover
+discarded markup. Each successful scheduled Steam refresh replaces the latest
+four projections from source and registers translations by segment hash.
+The translation identity stays the same when the segment list is unchanged.
+The two namespaces also support the
 [manual exact-ID repair procedure](patch-translation-repair-runbook.md#manual-exact-id-repair).
 That repair accepts one to six unique, caller-selected decimal patch IDs bound
 to the current source/release SHA. The current audited repair uses exactly its six approved IDs;

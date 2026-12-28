@@ -13,6 +13,7 @@ from apps.platform_api.app.services.patch_detail import (
 from apps.platform_api.app.services.patch_translation_runtime import (
     extract_translation_segments,
     merge_translation,
+    translation_source_hash,
 )
 
 
@@ -566,6 +567,59 @@ Bonus health reduced
                 {"start": 5, "end": 7, "ordered": False},
                 {"start": 7, "end": 9, "ordered": True},
             ],
+        )
+
+    def test_steam_article_titles_within_paragraphs_survive_reparse_and_translation(self) -> None:
+        # Steam announcement 1852363463753014, with shortened body copy.
+        source = (
+            '[p][img src="cover"][/img][/p][p][b]THE BROKER ARRIVES[/b]\n'
+            "At long last, the Broker is here.\n\nDuring Standard play.[/p]"
+            "[p][/p][p]More changes.[/p][p][/p]"
+            '[p]   [img src="banner"][/img][b]DEADLOCK HOLIDAY MUSIC NOW AVAILABLE FOR STREAMING[/b] '
+            'Listen here: [url="https://deadlock.lnk.to/holiday"]https://deadlock.lnk.to/holiday[/url]'
+            "  Happy holidays![/p]"
+        )
+        raw = {
+            "id": "1852363463753014",
+            "title": "Steam announcement",
+            "published_at": "2026-12-01T00:00:00Z",
+            "url": "https://store.steampowered.com/news/app/1422450",
+            "content": home_content._plain_text(source, max_length=30000),
+            "change_heading_sources": home_content._extract_patch_heading_sources(source),
+        }
+        detail = structure_patch_detail(raw, self.catalog)
+        (section,) = PatchDetailResponse.model_validate(detail).sections
+        self.assertEqual(section.change_headings, [0, 4])
+        self.assertEqual(section.changes, [
+            "THE BROKER ARRIVES",
+            "At long last, the Broker is here.",
+            "During Standard play.",
+            "More changes.",
+            "DEADLOCK HOLIDAY MUSIC NOW AVAILABLE FOR STREAMING",
+            "Listen here: https://deadlock.lnk.to/holiday Happy holidays!",
+        ])
+        reparsed = structure_patch_detail(detail, self.catalog)
+        self.assertEqual(translation_source_hash(reparsed), translation_source_hash(detail))
+        translated = merge_translation(reparsed, {
+            segment["id"]: f"Перевод {index}"
+            for index, segment in enumerate(extract_translation_segments(detail))
+        })
+        (section,) = PatchDetailResponse.model_validate(translated).sections
+        self.assertEqual(section.change_headings, [0, 4])
+        self.assertEqual(section.changes, [f"Перевод {index}" for index in range(6)])
+
+    def test_steam_inline_emphasis_stays_in_prose(self) -> None:
+        source = (
+            '[p][b][url="https://example.com"]News[/url][/b][/p]'
+            "[p][b]Read this[/b] first, then [b]PLAY NOW[/b] today.[/p]"
+            "[p][b]BASE HP[/b] increased by 10.[/p][p][b]NEW ITEM[/b] now available.[/p]"
+            "[p][b]DPS[/b] changes.[/p][p]Use [b]CAPITAL LETTERS[/b][/p]"
+        )
+        self.assertEqual(home_content._extract_patch_heading_sources(source), ["News"])
+        self.assertEqual(
+            home_content._plain_text(source, max_length=30000),
+            "News\nRead this first, then PLAY NOW today.\nBASE HP increased by 10.\n"
+            "NEW ITEM now available.\nDPS changes.\nUse CAPITAL LETTERS",
         )
 
     def test_cached_heading_and_list_ranges_survive_catalog_reparse(self) -> None:

@@ -1,7 +1,7 @@
 # Patch translation cache repair
 
 This procedure reparses only caller-selected patch details from their exact
-current `v20` source cache entry or the supported `v19` source cache entry. It
+current `v21` source cache entry or the supported `v20` source cache entry. It
 registers translation rows without enqueueing Celery work, then runs the
 existing bounded translator from this workflow. It does not fetch Steam,
 enumerate the archive, flush Redis, or delete PostgreSQL translation rows.
@@ -77,10 +77,10 @@ preflight, stop and use its terminal result before trying again.
 
 The operator supplies one to six unique decimal Steam announcement IDs. The
 list is an explicit input, not a maintained allowlist. Each source must exist
-under its exact current `v20` detail key or supported previous `v19` source
+under its exact current `v21` detail key or supported previous `v20` source
 key, have a positive remaining TTL, match the embedded ID, and pass source URL,
 date, title, content and size validation. The helper reparses and schema-checks
-only those IDs, writes only their `v20` detail keys, then registers their exact
+only those IDs, writes only their `v21` detail keys, then registers their exact
 source-hash/version rows with `enqueue=False`. The workflow rejects any
 unexpected registration enqueue count and invokes the translator directly
 within the supplied patch-level cache-miss budget. `translation_calls` charges

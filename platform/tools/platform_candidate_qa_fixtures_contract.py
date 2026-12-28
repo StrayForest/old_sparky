@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import chdir
 import os
 import json
 import tempfile
@@ -529,7 +530,48 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
 
 
 class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
+    def test_patch_namespace_requires_one_supported_literal_in_served_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / "apps/platform_api/app/services/home_content.py"
+            source.parent.mkdir(parents=True)
+            current = 'PATCH_DETAIL_KEY_PREFIX = "platform:home-content:patch:v21:"'
+            previous = 'PATCH_DETAIL_KEY_PREFIX = "platform:home-content:patch:v20:"'
+            source.write_text(current, encoding="utf-8")
+            with patch.dict(os.environ, {"PLATFORM_CANDIDATE_ROOT": str(root)}):
+                with self.assertRaises(fixtures.FixtureError):
+                    fixtures._candidate_patch_detail_prefix()
+                with chdir(root):
+                    for declaration in (
+                        "",
+                        'PATCH_DETAIL_KEY_PREFIX = "platform:home-content:patch:v19:"',
+                        'PATCH_DETAIL_KEY_PREFIX = get_prefix()',
+                        f"{current}\n{previous}",
+                        f"{previous}\nif enabled:\n    {current}",
+                    ):
+                        with self.subTest(declaration=declaration):
+                            source.write_text(declaration, encoding="utf-8")
+                            with self.assertRaises(fixtures.FixtureError):
+                                fixtures._candidate_patch_detail_prefix()
+
     async def test_public_details_block_game_assets_refresh_and_preserve_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            baseline = Path(temporary).resolve()
+            source = baseline / "apps/platform_api/app/services/home_content.py"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                'PATCH_DETAIL_KEY_PREFIX = "platform:home-content:patch:v20:"\n'
+                'raise AssertionError("archive source must never execute")\n',
+                encoding="utf-8",
+            )
+            for root, version in ((baseline, "v20"), (fixtures.PLATFORM_ROOT, "v21")):
+                with self.subTest(version=version):
+                    with patch.dict(os.environ, {"PLATFORM_CANDIDATE_ROOT": str(root)}), chdir(root):
+                        prefix = fixtures._candidate_patch_detail_prefix()
+                    self.assertEqual(prefix, f"platform:home-content:patch:{version}:")
+                    await self._check_public_details(prefix)
+
+    async def _check_public_details(self, prefix: str) -> None:
         from apps.platform_api.app.services import home_content, home_content_security
 
         patch_ids = ("101", "102", "103", "104")
@@ -648,7 +690,7 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
             ):
                 fixtures.fetch_public(fixture_dir, manifest_path, "a" * 40, "123456789-1")
                 manifest = fixtures._read_private_json(manifest_path)
-                seeded_count = await fixtures._seed_candidate_redis(manifest, fixture_dir)
+                seeded_count = await fixtures._seed_candidate_redis(manifest, fixture_dir, prefix)
                 seeded_snapshot = dict(fake_redis.writes)
                 seeded_expirations = dict(fake_redis.expirations)
                 # The first SSR request must read the capture without taking a refresh lock.
@@ -667,14 +709,14 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     asset_catalog = await home_content_security.get_deadlock_asset_catalog()
                 post_read_snapshot = dict(fake_redis.writes)
-                cleanup_count = await fixtures._cleanup_candidate_redis(manifest, fixture_dir)
+                cleanup_count = await fixtures._cleanup_candidate_redis(manifest, fixture_dir, prefix)
 
             expected_seed_keys = {
                 "platform:seo:patch-index:v1",
                 "platform:home-content:v4",
                 "platform:home-content:stale:v4",
                 fixtures.PATCH_ASSET_PENDING_RETRY_KEY,
-                *(f"platform:home-content:patch:v20:{patch_id}" for patch_id in patch_ids),
+                *(f"{prefix}{patch_id}" for patch_id in patch_ids),
             }
             self.assertEqual(len(fetch_calls), 7)
             self.assertEqual([url for url, _ in fetch_calls], [
@@ -711,13 +753,13 @@ class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
                 fixtures.PATCH_ASSET_PENDING_RETRY_KEY,
                 "platform:home-content:v4",
                 "platform:home-content:stale:v4",
-                *(f"platform:home-content:patch:v20:{patch_id}" for patch_id in patch_ids),
+                *(f"{prefix}{patch_id}" for patch_id in patch_ids),
             ))
             self.assertEqual(fixtures.PATCH_ASSET_PENDING_RETRY_KEY, home_content.PATCH_ASSET_PENDING_RETRY_KEY)
             self.assertEqual(fixtures.CANDIDATE_REDIS_KEY_TTL_SECONDS, 60 * 60)
             self.assertEqual(set(seeded_snapshot), expected_seed_keys)
             for patch_id, expected in captured_details.items():
-                stored = json.loads(seeded_snapshot[f"platform:home-content:patch:v20:{patch_id}"])
+                stored = json.loads(seeded_snapshot[f"{prefix}{patch_id}"])
                 self.assertEqual(stored, expected)
                 self.assertEqual(stored["sections"], expected["sections"])
                 self.assertEqual([section["type"] for section in stored["sections"]], ["hero", "items"])
