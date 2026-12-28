@@ -1615,13 +1615,15 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         anonymous_journey = candidate_spec.split(
             'test("candidate:anonymous-public-routes"', 1
         )[1].split('test("candidate:public-content-rendering"', 1)[0]
-        self.assertIn(
-            'await expect(page).toHaveURL(/\\/tournaments$/u);\n    await expect(card).toBeVisible();',
-            anonymous_journey,
-        )
         link_departure = anonymous_journey.split(
             'await withCandidatePublicPageNavigation(page, "tournament_link_click", async () => {', 1
         )[1].split("});", 1)[0]
+        self.assertIn(
+            'await expect(page).toHaveURL(/\\/tournaments$/u);\n'
+            '    await expect(tournamentNavigationLink).toContainClass("nav-link-active");\n'
+            '    await expect(card).toBeVisible();',
+            link_departure,
+        )
         self.assertIn("await expect.poll(async () => card.evaluate((node) => {", link_departure)
         self.assertIn("return pictures.every((item) => item.complete && item.naturalWidth > 0);", link_departure)
         self.assertEqual(anonymous_journey.count("withCandidatePublicPageNavigation("), 9)
