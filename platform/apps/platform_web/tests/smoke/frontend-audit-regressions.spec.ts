@@ -33,6 +33,7 @@ import {
   setTournamentReadyCheckChoice,
 } from "../../lib/platform-api";
 import { getInitialPublicCatalog } from "../../lib/server-public-catalog";
+import { getHomeFeed } from "../../lib/server-home-feed";
 import { isNewPatch } from "../../lib/patch-format";
 import {
   CPU_PROFILE_SAMPLING,
@@ -95,20 +96,21 @@ test("featured patch shows NEW only during its first three days", () => {
   expect(isNewPatch(publishedAt, published + threeDays - 1)).toBe(true);
   expect(isNewPatch(publishedAt, published + threeDays)).toBe(false);
 
-  const renderRibbon = (ageDays: number) => renderToStaticMarkup(createElement(NewPatchRibbon, {
-    publishedAt: new Date(Date.now() - ageDays * 86_400_000).toISOString(),
+  const renderRibbon = (now: number) => renderToStaticMarkup(createElement(NewPatchRibbon, {
+    featuredNew: isNewPatch(publishedAt, now),
   }));
-  expect(renderRibbon(2)).toBe('<span class="patch-new-ribbon">NEW</span>');
-  expect(renderRibbon(4)).toBe("");
+  expect(renderRibbon(published + threeDays - 1)).toBe('<span class="patch-new-ribbon">NEW</span>');
+  expect(renderRibbon(published + threeDays)).toBe("");
 });
 
-test("home uses only the anonymous feed and its own revalidation policy", async () => {
+test("home reads the anonymous feed without a second cache", async () => {
   const originalFetch = globalThis.fetch;
   try {
     globalThis.fetch = async (input, init) => {
       expect(String(input)).toMatch(/\/content\/home$/u);
       expect(init?.credentials).toBe("omit");
-      expect(init?.next?.revalidate).toBe(300);
+      expect(init?.cache).toBe("no-store");
+      expect(init?.next).toBeUndefined();
       expect(init?.signal).toBeInstanceOf(AbortSignal);
       expect([...new Headers(init?.headers)]).toEqual([["accept", "application/json"]]);
       return Response.json({ patches: [], videos: [] });
@@ -116,6 +118,60 @@ test("home uses only the anonymous feed and its own revalidation policy", async 
     await expect(getPublicHomeContent()).resolves.toEqual({ patches: [], videos: [] });
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("home shares misses, projects only four cards and ages NEW on synchronous hits", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalNow = Date.now;
+  const published_at = "2026-07-09T12:00:00Z";
+  let now = Date.parse(published_at) + 3 * 86_400_000 - 1;
+  const patches = Array.from({ length: 5 }, (_, id) => ({
+    id: String(id), title: "Minor Update - 07-09-2026", published_at, excerpt: "omitted", url: "omitted"
+  }));
+  const videos = patches.map(({ id }) => ({
+    id, title: "Video", url: "https://www.youtube.com/", thumbnail_url: "https://i3.ytimg.com/", published_at
+  }));
+  let reads = 0;
+  let result = deferred<Response>();
+  try {
+    Date.now = () => now;
+    globalThis.fetch = async () => {
+      reads += 1;
+      return result.promise;
+    };
+    const cold = getHomeFeed();
+    expect(getHomeFeed()).toBe(cold);
+    expect(reads).toBe(1);
+    result.resolve(Response.json({ patches, videos, generated_at: published_at }));
+    const feed = await cold;
+    expect(feed).toEqual({
+      featuredNew: true,
+      patches: patches.slice(0, 4).map(({ id }) => ({ id, title: "Minor Update", date: "09-07-2026" })),
+      videos: videos.slice(0, 4).map(({ id, title, url, thumbnail_url }) => ({
+        id, title, url, thumbnail_url, date: expect.stringContaining("июля")
+      }))
+    });
+    now += 1;
+    expect(getHomeFeed()).toEqual({ ...feed, featuredNew: false });
+    now += 299_998;
+    expect(getHomeFeed()).toEqual({ ...feed, featuredNew: false });
+    expect(reads).toBe(1);
+
+    now += 1;
+    result = deferred<Response>();
+    const expired = getHomeFeed();
+    expect(getHomeFeed()).toBe(expired);
+    expect(reads).toBe(2);
+    result.resolve(new Response(null, { status: 503 }));
+    expect(await expired).toBeNull();
+    result = deferred<Response>();
+    result.resolve(Response.json({ patches: [], videos: [] }));
+    expect(await getHomeFeed()).toEqual({ patches: [], videos: [], featuredNew: false });
+    expect(reads).toBe(3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    Date.now = originalNow;
   }
 });
 
@@ -168,11 +224,12 @@ test("anonymous first page joins cold and expired bursts, never filters or perso
   }
 });
 
-test("the shared first page rejects browser access", () => {
+test("the shared first page and home feed reject browser access", () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
   try {
     expect(() => getInitialPublicCatalog()).toThrow("server-only");
+    expect(() => getHomeFeed()).toThrow("server-only");
   } finally {
     if (originalWindow) {
       Object.defineProperty(globalThis, "window", originalWindow);

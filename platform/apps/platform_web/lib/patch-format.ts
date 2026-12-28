@@ -1,4 +1,10 @@
 const SOURCE_DATE_SUFFIX = /\s*(?:[-–—|]\s*)?\d{1,2}[-./]\d{1,2}[-./]\d{4}\s*$/u;
+const patchDateFormatter = new Intl.DateTimeFormat("ru-RU", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  timeZone: "UTC"
+});
 
 export function isNewPatch(publishedAt: string, now = Date.now()): boolean {
   const age = now - Date.parse(publishedAt);
@@ -14,12 +20,7 @@ export function formatPatchDate(publishedAt: string): string {
   if (Number.isNaN(date.getTime())) {
     return "";
   }
-  const parts = new Intl.DateTimeFormat("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    timeZone: "UTC"
-  }).formatToParts(date);
+  const parts = patchDateFormatter.formatToParts(date);
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.day}-${values.month}-${values.year}`;
 }

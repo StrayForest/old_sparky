@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
-import { HomePageContent } from "@/components/home/home-page-content";
+import { Suspense } from "react";
+import { HomeFeedSections, HomePageContent } from "@/components/home/home-page-content";
+import { getHomeFeed, type HomeFeed } from "@/lib/server-home-feed";
 
 export const metadata: Metadata = {
   title: "Главная",
@@ -7,5 +9,18 @@ export const metadata: Metadata = {
 };
 
 export default function HomePage() {
-  return <HomePageContent />;
+  const feed = getHomeFeed();
+  return (
+    <HomePageContent>
+      {feed instanceof Promise ? (
+        <Suspense fallback={<HomeFeedSections />}>
+          <PendingFeed feed={feed} />
+        </Suspense>
+      ) : <HomeFeedSections content={feed} />}
+    </HomePageContent>
+  );
+}
+
+async function PendingFeed({ feed }: { feed: Promise<HomeFeed | null> }) {
+  return <HomeFeedSections content={await feed} />;
 }

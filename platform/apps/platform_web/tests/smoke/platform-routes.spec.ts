@@ -2298,8 +2298,12 @@ test("home streams patches and videos without a browser feed request", async ({ 
   const document = await page.goto("/");
   expect(document?.ok()).toBe(true);
   const html = await document!.text();
-  expect(html).toContain("patch-featured-copy");
-  expect(html).toContain("Old Sparky Deadlock #1");
+  const markup = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, "");
+  expect(markup).toContain("patch-featured-copy");
+  expect(markup).toContain("Old Sparky Deadlock #1");
+  expect(html).not.toContain("Обновлены игровые системы и баланс героев.");
+  expect(html).not.toContain("store.steampowered.com/news/app/1422450/view/");
+  expect(html).not.toContain("patches_available");
   const { showcase } = await expectLoadedHomeFeed(page);
   await expect(page.locator('next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]')).toHaveCount(1);
   expect(feedRequests).toBe(0);

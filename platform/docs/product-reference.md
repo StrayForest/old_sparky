@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform API and web
-- Last reviewed: 2026-12-26
+- Last reviewed: 2026-12-28
 
 ## Public surface
 
@@ -314,9 +314,11 @@ patch ability references retain their icon and name without catalog ability
 description text. Source patch prose remains intact, and item/hero reference
 metadata keeps its existing display behavior.
 
-The home page displays its main links while the server streams patches and
-videos. The browser makes no separate feed request. A feed error leaves the
-rest of the page usable. Home summaries use a bounded Redis fresh/stale
+The home page shows up to four patches and four videos in the server-rendered
+page. Its main links stay usable while a pending feed streams or if the feed
+fails. The browser makes no separate feed request. The featured patch carries
+the NEW ribbon for its first 72 hours, evaluated when the server renders it.
+Home summaries use a bounded Redis fresh/stale
 cache. Patch details and asset catalogs have versioned keys. YouTube
 discovery returns at most four regular channel videos and validates
 thumbnail hosts.

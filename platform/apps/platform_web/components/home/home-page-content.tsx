@@ -1,18 +1,12 @@
+"use client";
+
 import Link from "next/link";
 import { ChevronRight, Play } from "lucide-react";
-import { createElement, Fragment, Suspense } from "react";
+import { createElement, Fragment, type ReactNode } from "react";
 import { Hero } from "@/components/layout/hero";
 import { CspImage } from "@/components/media/csp-image";
 import { translate as t } from "@/lib/i18n";
-import { getPublicHomeContent } from "@/lib/platform-api";
-import { formatPatchDate, formatPatchTitle, isNewPatch } from "@/lib/patch-format";
-import type { PlatformHomeContent } from "@/lib/platform-types";
-
-const dateFormatter = new Intl.DateTimeFormat("ru-RU", {
-  day: "numeric",
-  month: "long",
-  year: "numeric"
-});
+import type { HomeFeed } from "@/lib/server-home-feed";
 
 const socialLinks = [
   { id: "youtube", label: "YouTube", href: "https://www.youtube.com/@deadlockOldSparky" },
@@ -50,7 +44,7 @@ const patchArtwork = [
   "/assets/preview/patch-archive-rift.webp"
 ] as const;
 
-export function HomePageContent() {
+export function HomePageContent({ children }: { children: ReactNode }) {
   return (
     <>
       <div className="page-noise" aria-hidden="true" />
@@ -92,9 +86,7 @@ export function HomePageContent() {
           ))}
         </section>
 
-        <Suspense fallback={<HomeFeedSections />}>
-          <HomeFeed />
-        </Suspense>
+        {children}
 
         <nav className="home-socials" aria-labelledby="home-socials-title">
           <HomeSectionHeading
@@ -125,18 +117,13 @@ export function HomePageContent() {
   );
 }
 
-async function HomeFeed() {
-  const content = await getPublicHomeContent().catch(() => null);
-  return <HomeFeedSections content={content} />;
-}
-
-export function NewPatchRibbon({ publishedAt }: { publishedAt: string }) {
-  return isNewPatch(publishedAt)
+export function NewPatchRibbon({ featuredNew }: { featuredNew: boolean }) {
+  return featuredNew
     ? createElement("span", { className: "patch-new-ribbon" }, t("home.newPatch"))
     : null;
 }
 
-function HomeFeedSections({ content }: { content?: PlatformHomeContent | null }) {
+export function HomeFeedSections({ content }: { content?: HomeFeed | null }) {
   const loadError = content === null ? t("home.contentLoadFailed") : "";
   return (
     <>
@@ -155,13 +142,13 @@ function HomeFeedSections({ content }: { content?: PlatformHomeContent | null })
         {content && content.patches.length > 0 ? (
           <div className="patch-showcase">
             <article className="patch-featured">
-              <NewPatchRibbon publishedAt={content.patches[0].published_at} />
+              <NewPatchRibbon featuredNew={content.featuredNew} />
               <span aria-hidden="true" className="patch-featured-art">
                 <CspImage fill sizes="(max-width: 820px) 100vw, 60vw" src={patchArtwork[0]} alt="" />
               </span>
               <div className="patch-featured-copy">
-                <h3 className="patch-title">{formatPatchTitle(content.patches[0].title)}</h3>
-                <span className="patch-date">{formatPatchDate(content.patches[0].published_at)}</span>
+                <h3 className="patch-title">{content.patches[0].title}</h3>
+                <span className="patch-date">{content.patches[0].date}</span>
                 <Link className="patch-read-action" href={`/patches/${content.patches[0].id}`}>
                   {t("home.readPatch")}
                   <ChevronRight aria-hidden="true" size={16} />
@@ -169,14 +156,14 @@ function HomeFeedSections({ content }: { content?: PlatformHomeContent | null })
               </div>
             </article>
             <div className="patch-archive">
-              {content.patches.slice(1, 4).map((patch, index) => (
+              {content.patches.slice(1).map((patch, index) => (
                 <Link className="patch-compact-card" href={`/patches/${patch.id}`} key={patch.id}>
                   <span aria-hidden="true" className="patch-compact-art">
                     <CspImage fill sizes="(max-width: 820px) 100vw, 32vw" src={patchArtwork[index + 1]} alt="" />
                   </span>
                   <span className="patch-compact-copy">
-                    <strong className="patch-title">{formatPatchTitle(patch.title)}</strong>
-                    <span className="patch-date">{formatPatchDate(patch.published_at)}</span>
+                    <strong className="patch-title">{patch.title}</strong>
+                    <span className="patch-date">{patch.date}</span>
                   </span>
                 </Link>
               ))}
@@ -196,7 +183,7 @@ function HomeFeedSections({ content }: { content?: PlatformHomeContent | null })
           <div className="home-empty-state" role="status">{t("home.noVideos")}</div>
         ) : null}
         <div className="video-feed">
-          {content?.videos.slice(0, 4).map((video) => (
+          {content?.videos.map((video) => (
             <a className="video-card" href={video.url} key={video.id} rel="noreferrer" target="_blank">
               <span className="video-thumbnail">
                 <CspImage alt="" height={270} src={video.thumbnail_url} width={480} />
@@ -204,7 +191,7 @@ function HomeFeedSections({ content }: { content?: PlatformHomeContent | null })
               </span>
               <span className="video-card-copy">
                 <strong>{video.title}</strong>
-                <span>{dateFormatter.format(new Date(video.published_at))}</span>
+                <span>{video.date}</span>
               </span>
             </a>
           ))}

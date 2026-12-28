@@ -810,8 +810,7 @@ export function platformApiMessage(error: unknown, fallback: string, conflictFal
 export function getPublicHomeContent(): Promise<PlatformHomeContent> {
   return platformApiRequest<PlatformHomeContent>("/content/home", {
     credentials: "omit",
-    cache: "force-cache",
-    next: { revalidate: 300 },
+    cache: "no-store",
     signal: AbortSignal.timeout(5_000)
   });
 }

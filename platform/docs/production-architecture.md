@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-27
+- Last reviewed: 2026-12-28
 
 ## Invariants
 
@@ -154,7 +154,7 @@ Browser
 Browser -> cdn.old-sparky.com -> Cloudflare cache -> public R2 variants
 ```
 
-Next.js streams the home feed through Suspense. The anonymous `/api/v1/content/home` fetch times out after five seconds and revalidates every 300 seconds.
+Each Next.js process caches public home cards with formatted dates for 300 seconds. Hits render synchronously. Cold and expired requests share one anonymous `/api/v1/content/home` read through Suspense with a five-second timeout and no Next.js data cache. Failures leave the cache empty. Only display fields and the ribbon flag computed at render time reach the feed client component.
 Nginx passes through `public, max-age=300, stale-while-revalidate=900` only when the upstream returns that exact policy on a `200` GET or HEAD to the bare URI.
 Nginx defaults to `no-store` and always uses it for requests with `Cookie` or `Authorization`, responses with `Set-Cookie` or `Vary`, and `X-CSRF-Token` in either direction. Proxy caching stays off.
 
