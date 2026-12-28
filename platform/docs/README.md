@@ -100,7 +100,7 @@ deeper references only when the task needs them.
 - Private tournament bearer reads: [private bearer read boundary](adr/private-tournament-bearer-read-boundary.md).
 - Ready Check / bracket boundary: [timing and bracket ADR](adr/ready-check-and-bracket-boundary.md).
 - Admin participant management and global participation bans: [tournament participation ban ADR](adr/tournament-participation-ban.md).
-- Public standalone Draft / Cloudflare edge boundary: [Draft edge ADR](adr/public-draft-edge-boundary.md) and [completion without result links](adr/public-draft-completion-without-result-links.md).
+- Public standalone Draft / Cloudflare edge boundary: [Draft edge ADR](adr/public-draft-edge-boundary.md), [completion without result links](adr/public-draft-completion-without-result-links.md) and [Draft without advertising](adr/public-draft-without-advertising.md).
 - Standalone Draft implementation and Cloudflare deployment: [`platform_draft` README](../apps/platform_draft/README.md) and its [path-specific agent guide](../apps/platform_draft/AGENTS.md).
 - Historical implementation context: [`archive/`](archive/).
 - Exact 2026-10-15 LiveQA provider recovery evidence: [archived operator record](archive/liveqa-provider-recovery-2026-10-15.md).

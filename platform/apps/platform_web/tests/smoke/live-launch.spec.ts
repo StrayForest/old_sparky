@@ -76,14 +76,6 @@ type BrowserEvidence = {
 const browserEvidence = new WeakMap<import("@playwright/test").Page, BrowserEvidence>();
 const reportOnlyFrameAncestorsWarning =
   "The Content Security Policy directive 'frame-ancestors' is ignored when delivered in a report-only policy.";
-const googleOwnedInlineStyleSelector = [
-  "ins.adsbygoogle",
-  "ins.adsbygoogle [id^=\"aswift_\"][id$=\"_host\"]",
-  "iframe[name=\"googlefcPresent\"]",
-  "iframe[name=\"googlefcInactive\"]",
-  "iframe[name=\"googlefcLoaded\"]",
-  "iframe[name=\"__tcfapiLocator\"]",
-].join(", ");
 const expectedWebKitPrefetchCancellationPaths = new Set([
   "/privacy",
   "/terms",
@@ -650,12 +642,6 @@ test.beforeEach(async ({ page, browserName }) => {
         || headers["next-router-segment-prefetch"] === "1"
       )
     );
-    const isExpectedGoogleAdSensePingAbort = (
-      errorText === "net::ERR_ABORTED"
-      && request.method() === "POST"
-      && parsed.hostname === "pagead2.googlesyndication.com"
-      && parsed.pathname === "/pagead/ping"
-    );
     const isExpectedNavigationApiCancellation = (
       errorText === "Load request cancelled"
       && request.method() === "GET"
@@ -675,7 +661,6 @@ test.beforeEach(async ({ page, browserName }) => {
     );
     if (
       isExpectedNextPrefetchAbort
-      || isExpectedGoogleAdSensePingAbort
       || isExpectedNavigationApiCancellation
       || isExpectedWebKitPrefetchCancellation
     ) {
@@ -1240,7 +1225,7 @@ test("local enforced CSP blocks negative inline and external probes", async ({ p
   expect(result).toEqual({
     handlerRan: false,
     inlineScriptRan: false,
-    styledPosition: "absolute",
+    styledPosition: "static",
   });
   expect(forbiddenRequestCount).toBe(0);
   await expect.poll(async () => page.evaluate(() => (
@@ -1250,12 +1235,8 @@ test("local enforced CSP blocks negative inline and external probes", async ({ p
   ))).toEqual(expect.arrayContaining([
     "script-src-elem",
     "script-src-attr",
+    "style-src-attr",
   ]));
-  await expect.poll(async () => page.evaluate(() => (
-    (globalThis as typeof globalThis & {
-      __platformCspViolations?: Array<{ effectiveDirective: string }>;
-    }).__platformCspViolations?.map((value) => value.effectiveDirective) ?? []
-  ))).not.toContain("style-src-attr");
 });
 
 test("live tournaments hub exposes a valid empty or populated list", async ({ page }) => {
@@ -1995,14 +1976,8 @@ async function expectDocumentNonce(
     styleNonces: Array.from(document.querySelectorAll("style"))
       .map((element) => (element as HTMLStyleElement).nonce),
   }));
-  const appOwnedStyleAttributes = await page.locator("[style]").evaluateAll(
-    (elements, vendorSelector) => elements.filter(
-      (element) => !element.matches(vendorSelector),
-    ).length,
-    googleOwnedInlineStyleSelector,
-  );
   expect(state.eventHandlers).toBe(0);
-  expect(appOwnedStyleAttributes).toBe(0);
+  await expect(page.locator("[style]")).toHaveCount(0);
   expect(state.inlineScriptNonces.length).toBeGreaterThan(0);
   expect(state.inlineScriptNonces.every((value) => value === nonce)).toBe(true);
   expect(state.styleNonces.every((value) => value === nonce)).toBe(true);

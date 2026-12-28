@@ -39,9 +39,6 @@ export type LiveUserBrowserGateCheckpoint =
   | "logout";
 export type LiveUserBrowserGateOriginFamily =
   | "app_origin"
-  | "google_ads"
-  | "google_fundingchoices"
-  | "google_csi"
   | "cloudflare_analytics"
   | "other_external";
 
@@ -240,11 +237,6 @@ function safeRoute(url: URL, expectedOrigin: string): string {
 function safeOriginFamily(url: URL, expectedOrigin: string): LiveUserBrowserGateOriginFamily {
   if (url.origin === expectedOrigin) return "app_origin";
   const knownExternalOrigins: Record<string, LiveUserBrowserGateOriginFamily> = {
-    "pagead2.googlesyndication.com": "google_ads",
-    "googleads.g.doubleclick.net": "google_ads",
-    "tpc.googlesyndication.com": "google_ads",
-    "fundingchoicesmessages.google.com": "google_fundingchoices",
-    "csi.gstatic.com": "google_csi",
     "static.cloudflareinsights.com": "cloudflare_analytics",
   };
   return knownExternalOrigins[url.hostname] ?? "other_external";

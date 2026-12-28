@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "repository": "StrayForest/old_sparky",
-  "host_tools_sha": "cc04d802d9b4f8de2414790bf3c222f5c9a1cfd2",
+  "host_tools_sha": "06f091310f276bcd1cea6a430a3bfad72b49ad74",
   "closure": [
     {
       "mode": 493,
@@ -141,7 +141,7 @@
     {
       "mode": 493,
       "path": "platform/tools/platform_deploy_smoke_impl.py",
-      "sha256": "2aba3b28046baff762dcf98ea98289f5c2cc37a5e4904e31cececb7abcb44e86"
+      "sha256": "fa976d5ad6a000fff318e75efc7606649a83d2feb1a3d1d5771976739b8d616f"
     },
     {
       "mode": 493,

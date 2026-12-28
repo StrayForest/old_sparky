@@ -310,8 +310,10 @@ LIVE_USER_BROWSER_GATE_FAILURE_CLASSES = frozenset(
     {"aborted", "cancelled", "connection", "dns", "other", "timeout", "tls"}
 )
 LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES = frozenset({
-    "app_origin", "google_ads", "google_fundingchoices", "google_csi",
-    "cloudflare_analytics", "other_external",
+    "app_origin", "cloudflare_analytics", "other_external",
+})
+RETAINED_BROWSER_GATE_ORIGIN_FAMILIES = LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES | frozenset({
+    "google_ads", "google_fundingchoices", "google_csi",
 })
 LIVE_USER_BROWSER_GATE_CONTEXT_ROLES = frozenset({"organizer", "player", "roster"})
 LIVE_USER_BROWSER_GATE_CHECKPOINTS = frozenset({
@@ -3656,7 +3658,7 @@ def _validate_live_user_api_failure(value: object) -> None:
         raise GuardError("private UserQA API failure evidence is malformed")
 
 
-def _validate_live_user_browser_gate_evidence(record: Mapping[str, object]) -> None:
+def _validate_live_user_browser_gate_evidence(record: Mapping[str, object], *, retained: bool = False) -> None:
     state = record.get("browser_gate_state")
     evidence = record.get("browser_gate")
     if state == "unavailable":
@@ -3690,6 +3692,7 @@ def _validate_live_user_browser_gate_evidence(record: Mapping[str, object]) -> N
     ):
         raise GuardError("private UserQA browser-gate evidence is malformed")
 
+    origin_families = RETAINED_BROWSER_GATE_ORIGIN_FAMILIES if retained else LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES
     sampled_counts = dict.fromkeys(LIVE_USER_BROWSER_GATE_COUNT_FIELDS, 0)
     for event in evidence["events"]:
         kind = event.get("kind") if isinstance(event, dict) else None
@@ -3749,7 +3752,7 @@ def _validate_live_user_browser_gate_evidence(record: Mapping[str, object]) -> N
             raise GuardError("private UserQA browser request failure is malformed")
         if kind == "request_failed" and evidence["schema"] == 3 and (
             not isinstance(event.get("origin_family"), str)
-            or event.get("origin_family") not in LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES
+            or event.get("origin_family") not in origin_families
             or not isinstance(event.get("context_role"), str)
             or event.get("context_role") not in LIVE_USER_BROWSER_GATE_CONTEXT_ROLES
             or not isinstance(event.get("checkpoint"), str)
@@ -4092,7 +4095,7 @@ def _validate_retained_failure_report(name: str, raw: bytes) -> None:
             else:
                 raise GuardError("retained UserQA API evidence is invalid")
             if "browser_gate_state" in failure or "browser_gate" in failure:
-                _validate_live_user_browser_gate_evidence(failure)
+                _validate_live_user_browser_gate_evidence(failure, retained=True)
             continue
         if schema == 2 and not source_location_keys.intersection(failure):
             continue

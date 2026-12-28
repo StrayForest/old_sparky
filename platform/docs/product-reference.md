@@ -18,6 +18,10 @@ The product UI is Russian-only. The support recipient is backend configuration:
 its address must not appear in HTML, metadata, `security.txt`, RSC payloads or
 client bundles. `/.well-known/security.txt` points to the HTTPS support form.
 
+The site and [public Draft](adr/public-draft-without-advertising.md) serve no
+advertisements. Neither surface loads advertising scripts or asks visitors for
+advertising consent. Session cookies and request protections remain in use.
+
 ## Account and access
 
 - Registration creates an ordinary active player flow and never grants admin

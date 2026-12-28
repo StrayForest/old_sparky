@@ -39,20 +39,9 @@ export default async function RootLayout({
   const [requestHeaders, requestCookies] = await Promise.all([headers(), cookies()]);
   const renderRoot = (
     nonce: string | null,
-    initialAuth: Awaited<ReturnType<typeof getServerAuthBootstrap>>,
-    adsenseEnabled: boolean
+    initialAuth: Awaited<ReturnType<typeof getServerAuthBootstrap>>
   ) => (
     <html lang="ru">
-      <head>
-        {adsenseEnabled ? (
-          <script
-            async
-            crossOrigin="anonymous"
-            nonce={nonce ?? undefined}
-            src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7185165276065459"
-          />
-        ) : null}
-      </head>
       <body>
         <CspNonceProvider nonce={nonce}>
           <CspRouteAnnouncer />
@@ -77,8 +66,7 @@ export default async function RootLayout({
     const initialAuth = requestCookies.has(platformSessionCookieName())
       ? await measureSsrStage("auth_bootstrap", () => getServerAuthBootstrap(cookieHeader))
       : { status: "anonymous" as const, user: null };
-    const adsenseEnabled = process.env.PLATFORM_ADSENSE_ENABLED !== "false";
-    const rendered = renderRoot(nonce, initialAuth, adsenseEnabled);
+    const rendered = renderRoot(nonce, initialAuth);
     if (startedAt !== null) {
       await recordSsrStage("root_layout", performance.now() - startedAt);
     }

@@ -74,8 +74,7 @@ export default defineConfig({
       env: {
         HOSTNAME: "127.0.0.1",
         PORT: "3100",
-        PLATFORM_API_BASE_URL: "http://127.0.0.1:3199/api/v1",
-        PLATFORM_ADSENSE_ENABLED: "false"
+        PLATFORM_API_BASE_URL: "http://127.0.0.1:3199/api/v1"
       },
       url: "http://127.0.0.1:3100",
       reuseExistingServer: false,

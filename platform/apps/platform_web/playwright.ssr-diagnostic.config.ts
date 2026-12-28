@@ -86,7 +86,6 @@ export default defineConfig({
         HOSTNAME: "127.0.0.1",
         PORT: "3100",
         PLATFORM_API_BASE_URL: "http://127.0.0.1:3199/api/v1",
-        PLATFORM_ADSENSE_ENABLED: "false",
         PLATFORM_WEB_HERMETIC_RUN_ID: process.env.PLATFORM_WEB_HERMETIC_RUN_ID ?? "",
         PLATFORM_RUNTIME_SERVICE: "web",
         INVOCATION_ID: invocationId,

@@ -463,7 +463,6 @@ test("Draft hero image advances from a failed valid CDN source to a decoded alte
   let primaryRequests = 0;
   let alternateRequests = 0;
 
-  await page.route("https://pagead2.googlesyndication.com/**", (route) => route.abort());
   await page.route("**/draft", (route) => route.fulfill({ status: 200, contentType: "text/html", body: indexHtml }));
   await page.route("http://127.0.0.1:3100/draft/app.js", (route) => route.fulfill({ status: 200, contentType: "text/javascript", body: appScript }));
   await page.route("http://127.0.0.1:3100/draft/draft-core.js", (route) => route.fulfill({ status: 200, contentType: "text/javascript", body: coreScript }));

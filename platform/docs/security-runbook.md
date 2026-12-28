@@ -61,38 +61,22 @@ The Next.js document proxy owns exactly this policy, where `{nonce}` is the
 fresh per-response value:
 
 ```text
-default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'nonce-{nonce}' 'unsafe-inline' 'unsafe-eval' 'strict-dynamic' https: http:; script-src-attr 'none'; style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net https://clan.fastly.steamstatic.com https://deadlock.io https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://csi.gstatic.com; connect-src 'self' https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://fundingchoicesmessages.google.com https://csi.gstatic.com; frame-src https://challenges.cloudflare.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com; font-src 'self'; manifest-src 'self'; media-src 'none'; worker-src 'self'; report-uri /api/v1/security/csp-report; report-to csp-endpoint
+default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; script-src-attr 'none'; style-src 'self' 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net https://clan.fastly.steamstatic.com https://deadlock.io https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com; connect-src 'self'; frame-src https://challenges.cloudflare.com; font-src 'self'; manifest-src 'self'; media-src 'none'; worker-src 'self'; report-uri /api/v1/security/csp-report; report-to csp-endpoint
 ```
 
-The `script-src` value follows the [official AdSense strict-CSP model](https://support.google.com/adsense/answer/16283098):
-the nonce and `strict-dynamic` control modern browsers, while
-`'unsafe-inline'`, `'unsafe-eval'`, `https:` and `http:` are the documented
-compatibility terms. Browsers that support `strict-dynamic` ignore the host and
-inline fallbacks when a nonce is present. `script-src-attr 'none'` remains an
-explicit protection against inline event handlers.
-
-AdSense creates inline style attributes on its ad elements, so
-`style-src-attr 'unsafe-inline'` is the only style-attribute exception.
-Ordinary `<style>` elements and external CSS remain restricted to the
-document nonce or same-origin sources by `style-src`; the application does not
-emit style attributes itself. The proxy removes client-supplied CSP and
+Production scripts use the document nonce and `strict-dynamic`. Only the
+development server adds `'unsafe-eval'`. Inline event handlers and style
+attributes are blocked. Stylesheets use same-origin sources and inline
+`<style>` elements require the document nonce. The proxy removes client-supplied CSP and
 `x-nonce` headers, creates 16 random bytes for every independent document
 response, gives that nonce to Next.js rendering and emits exactly one enforced
 response header plus the fixed
 `Reporting-Endpoints: csp-endpoint="/api/v1/security/csp-report"` value.
 
-The non-script Google sources are intentionally limited to the observed or
-required resource types: AdSense image/beacon traffic uses
-`pagead2.googlesyndication.com`, `googleads.g.doubleclick.net` and
-`csi.gstatic.com`; consent/beacon traffic uses
-`fundingchoicesmessages.google.com`; and ad frames use
-`googleads.g.doubleclick.net` and `tpc.googlesyndication.com`. New hosts must
-be reproduced in browser evidence before changing this policy.
-
-Production always selects `Content-Security-Policy`; the deploy smoke requires
-that enforced mode and parses the home document for exactly one canonical
-AdSense loader. A rollback returns to the previous enforced application
-release and does not enable a diagnostic Report-Only policy.
+Connections are same-origin. Frames are limited to Cloudflare Turnstile.
+Reproduce the need for any new host in browser evidence before changing the policy.
+Production always selects `Content-Security-Policy`. [Deployment smoke](deployment-runbook.md#smoke)
+checks the exact policy for the selected release, including during rollback.
 
 The proxy matcher owns HTML documents only. API, RSC, Next static, local asset
 and discovery responses have no CSP or Reporting-Endpoints header. Nginx keeps

@@ -60,6 +60,31 @@ test("legacy result path is not served as a Draft room shell", async () => {
   assert.equal(requestedPath, "/draft/result");
 });
 
+test("Draft documents restrict scripts, images, frames and room sockets to their owners", async () => {
+  for (const [origin, socketOrigin] of [
+    ["https://old-sparky.com", "wss://old-sparky.com"],
+    ["http://127.0.0.1:8787", "ws://127.0.0.1:8787"],
+  ]) {
+    const response = await worker.fetch(new Request(`${origin}/draft`), {
+      ASSETS: { fetch: () => new Response("<main id=\"app\"></main>") },
+    });
+    const directives = response.headers.get("Content-Security-Policy")?.split("; ");
+    assert.deepEqual(directives, [
+      "default-src 'self'",
+      "base-uri 'none'",
+      "object-src 'none'",
+      "frame-ancestors 'self'",
+      "form-action 'self'",
+      "script-src 'self'",
+      "style-src 'self'",
+      "style-src-attr 'unsafe-inline'",
+      "img-src 'self' https://cdn.old-sparky.com",
+      `connect-src 'self' ${socketOrigin}`,
+      "frame-src 'none'",
+    ]);
+  }
+});
+
 test("does not expose Static Assets cache status as the outer response status", async () => {
   const response = await worker.fetch(new Request("https://old-sparky.com/draft/app.js"), {
     ASSETS: {

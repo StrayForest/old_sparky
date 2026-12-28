@@ -1663,6 +1663,14 @@ def _candidate_playwright_browsers_path(runner_temp: Path, *, role: str) -> str:
     return str(resolved)
 
 
+def _candidate_web_env(child_env: dict[str, str], *, role: str) -> dict[str, str]:
+    web_env = {**child_env, "PLATFORM_CANDIDATE_ROLE": role}
+    # The immutable predecessor enables an external script unless explicitly disabled.
+    if role == "baseline" and child_env["PLATFORM_CANDIDATE_SOURCE_SHA"] == "313b4f702248f8d320fb0f47cb156c45ff048826":
+        web_env["PLATFORM_ADSENSE_ENABLED"] = "false"
+    return web_env
+
+
 def _candidate_browser_env(
     child_env: dict[str, str], report_path: Path, *, runner_temp: Path,
     chromium_sandbox_path: Path, browser_cache_root: str,
@@ -2848,7 +2856,6 @@ def run_acceptance(
         "PLATFORM_SESSION_COOKIE_NAME": "__Host-platform_candidate_session",
         "PLATFORM_TURNSTILE_MODE": "off", "PLATFORM_CSRF_ENABLED": "true",
         "PLATFORM_AUTH_RATE_LIMIT_ENABLED": "false", "PLATFORM_PUBLIC_REGISTRATION_ENABLED": "false",
-        "PLATFORM_ADSENSE_ENABLED": "false",
         "PLATFORM_API_HOST": "127.0.0.1", "PLATFORM_API_PORT": "8010",
         "PLATFORM_API_WORKERS": "1", "PLATFORM_API_FORWARDED_ALLOW_IPS": "127.0.0.1",
         "PLATFORM_WEB_BIND_HOST": "127.0.0.1", "PLATFORM_WEB_PORT": "3000",
@@ -2864,6 +2871,7 @@ def run_acceptance(
         "PLATFORM_CANDIDATE_PUBLIC_FIXTURE_MANIFEST": str(manifest_path),
         "PLATFORM_CANDIDATE_ARCHIVE_SHA256": args.archive_sha256,
     }
+    web_env = _candidate_web_env(child_env, role=args.role)
     fixture_env = dict(child_env)
     fixture_env["PLATFORM_CANDIDATE_POSTGRES_SERVER_ADDR"] = postgres_server_address
     processes: list[subprocess.Popen[bytes]] = []
@@ -2901,7 +2909,7 @@ def run_acceptance(
         chromium_sandbox_installed = True
         current_stage = "browser_environment"
         browser_env = _candidate_browser_env(
-            child_env, report_path, runner_temp=runner_temp,
+            web_env, report_path, runner_temp=runner_temp,
             chromium_sandbox_path=chromium_sandbox_path,
             browser_cache_root=str(browser_cache_root),
         )
@@ -2954,7 +2962,7 @@ def run_acceptance(
                                start_new_session=True)
         processes.append(api)
         web = subprocess.Popen([str(candidate / "tools" / "platform_run_web.sh")], cwd=candidate,
-                               env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env=web_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                start_new_session=True)
         processes.append(web)
         _wait_http("http://127.0.0.1:8010/api/v1/health/ready", timeout=90, env=child_env)

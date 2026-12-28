@@ -10,7 +10,7 @@ import {
 
 const origin = "http://image-inventory.test";
 const privateCanary = "private-canary-token-7f94";
-const externalOrigin = "https://fundingchoicesmessages.google.com";
+const externalOrigin = "https://static.cloudflareinsights.com";
 
 function deferred() {
   let resolve!: () => void;
@@ -100,7 +100,7 @@ test("the shared UserQA observer records closed local browser evidence", async (
       resource_type: "fetch",
       route: "external",
       failure_class: "other",
-      origin_family: "google_fundingchoices",
+      origin_family: "cloudflare_analytics",
       context_role: "player",
       checkpoint: "profile",
     }));
@@ -318,7 +318,7 @@ for (const outcome of ["finished", "failed"] as const) {
   test(`bracket reload waits for a delayed ${outcome} POST after the clock advances`, async ({ browser }) => {
     const context = await browser.newContext();
     const capture = createLiveUserBrowserGateCapture();
-    const endpoint = "https://pagead2.googlesyndication.com/fixture";
+    const endpoint = "https://telemetry.fixture.test/fixture";
     await installLiveUserBrowserGate(context, "local-bracket", origin, capture, new Set(), "player");
     capture.checkpoint = "bracket";
     const started = deferred();
@@ -363,7 +363,7 @@ for (const outcome of ["finished", "failed"] as const) {
       });
       const [, decision] = await Promise.all([post, reload]);
       expect(capture.events).toEqual(outcome === "finished" ? [] : [expect.objectContaining({
-        kind: "request_failed", method: "POST", resource_type: "fetch", origin_family: "google_ads",
+        kind: "request_failed", method: "POST", resource_type: "fetch", origin_family: "other_external",
         context_role: "player", checkpoint: "bracket",
       })]);
       expect(capture.failures).toEqual(outcome === "finished" ? [] : ["local-bracket:request_failed"]);

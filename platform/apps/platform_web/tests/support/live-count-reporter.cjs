@@ -216,8 +216,7 @@ const LIVE_USER_BROWSER_GATE_FAILURE_CLASSES = new Set([
   "aborted", "cancelled", "connection", "dns", "other", "timeout", "tls",
 ]);
 const LIVE_USER_BROWSER_GATE_ORIGIN_FAMILIES = new Set([
-  "app_origin", "google_ads", "google_fundingchoices", "google_csi",
-  "cloudflare_analytics", "other_external",
+  "app_origin", "cloudflare_analytics", "other_external",
 ]);
 const LIVE_USER_BROWSER_GATE_CONTEXT_ROLES = new Set(["organizer", "player", "roster"]);
 const LIVE_USER_BROWSER_GATE_CHECKPOINTS = new Set([

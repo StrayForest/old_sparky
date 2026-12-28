@@ -20,6 +20,10 @@ import path from "node:path";
 
 const origin = requiredEnv("PLATFORM_CANDIDATE_ORIGIN");
 const sourceSha = requiredEnv("PLATFORM_CANDIDATE_SOURCE_SHA");
+// The authenticated runner sets this legacy flag only for the exact baseline.
+const usesLegacyBaselineCsp = sourceSha === "313b4f702248f8d320fb0f47cb156c45ff048826"
+  && process.env.PLATFORM_CANDIDATE_ROLE === "baseline"
+  && process.env.PLATFORM_ADSENSE_ENABLED === "false";
 const archiveSha256 = requiredEnv("PLATFORM_CANDIDATE_ARCHIVE_SHA256");
 const marker = requiredEnv("PLATFORM_CANDIDATE_RUN_ID");
 const sessionPath = requiredEnv("PLATFORM_CANDIDATE_SESSION_FILE");
@@ -4042,25 +4046,29 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   const scriptSources = cspDirectives.get("script-src")?.split(/\s+/u) ?? [];
   const nonceSource = scriptSources.find((source) => /^'nonce-[A-Za-z0-9+/_=-]+'$/u.test(source));
   expect(nonceSource).toMatch(/^'nonce-[A-Za-z0-9+/_=-]+'$/u);
-  const scriptSourcesWithoutUnsafeEval = [
-    nonceSource ?? "", "'unsafe-inline'", "'strict-dynamic'", "https:", "http:",
-  ].join(" ");
-  const scriptSourcesWithUnsafeEval = [
-    nonceSource ?? "", "'unsafe-inline'", "'unsafe-eval'", "'strict-dynamic'", "https:", "http:",
-  ].join(" ");
+  const expectedScriptSources = (nonce: string) => usesLegacyBaselineCsp
+    ? `${nonce} 'unsafe-inline' 'unsafe-eval' 'strict-dynamic' https: http:`
+    : `${nonce} 'strict-dynamic'`;
+  const imageSources = "'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net https://clan.fastly.steamstatic.com https://deadlock.io https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com";
   const expectedCspDirectives = new Map<string, string>([
     ["default-src", "'none'"],
     ["base-uri", "'none'"],
     ["form-action", "'self'"],
     ["frame-ancestors", "'none'"],
     ["object-src", "'none'"],
-    ["script-src", scriptSourcesWithoutUnsafeEval],
+    ["script-src", expectedScriptSources(nonceSource ?? "")],
     ["script-src-attr", "'none'"],
     ["style-src", `'self' ${nonceSource ?? ""}`],
-    ["style-src-attr", "'unsafe-inline'"],
-    ["img-src", "'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net https://clan.fastly.steamstatic.com https://deadlock.io https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://csi.gstatic.com"],
-    ["connect-src", "'self' https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://fundingchoicesmessages.google.com https://csi.gstatic.com"],
-    ["frame-src", "https://challenges.cloudflare.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com"],
+    ["style-src-attr", usesLegacyBaselineCsp ? "'unsafe-inline'" : "'none'"],
+    ["img-src", usesLegacyBaselineCsp
+      ? `${imageSources} https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://csi.gstatic.com`
+      : imageSources],
+    ["connect-src", usesLegacyBaselineCsp
+      ? "'self' https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://fundingchoicesmessages.google.com https://csi.gstatic.com"
+      : "'self'"],
+    ["frame-src", usesLegacyBaselineCsp
+      ? "https://challenges.cloudflare.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com"
+      : "https://challenges.cloudflare.com"],
     ["font-src", "'self'"],
     ["manifest-src", "'self'"],
     ["media-src", "'none'"],
@@ -4083,17 +4091,10 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
     const actualScriptSources = directives.get("script-src")?.split(/\s+/u) ?? [];
     const actualNonceSource = actualScriptSources.find((source) => /^'nonce-[A-Za-z0-9+/_=-]+'$/u.test(source));
     if (!actualNonceSource) return "mismatch";
-    const expectedScriptSourcesWithoutUnsafeEval = [
-      actualNonceSource, "'unsafe-inline'", "'strict-dynamic'", "https:", "http:",
-    ].join(" ");
-    const expectedScriptSourcesWithUnsafeEval = [
-      actualNonceSource, "'unsafe-inline'", "'unsafe-eval'", "'strict-dynamic'", "https:", "http:",
-    ].join(" ");
     for (const [directive, sources] of expectedCspDirectives) {
       const actualSources = directives.get(directive);
       if (directive === "script-src") {
-        if (actualSources !== expectedScriptSourcesWithoutUnsafeEval
-          && actualSources !== expectedScriptSourcesWithUnsafeEval) return "mismatch";
+        if (actualSources !== expectedScriptSources(actualNonceSource)) return "mismatch";
       } else if (directive === "style-src") {
         const expectedDocumentStyleSources = `'self' ${actualNonceSource}`;
         if (actualSources !== expectedDocumentStyleSources) return "mismatch";
@@ -4105,12 +4106,7 @@ test("candidate:public-content-rendering", async ({ page }, testInfo) => {
   };
   expect([...cspDirectives.keys()].sort()).toEqual([...expectedCspDirectives.keys()].sort());
   for (const [directive, sources] of expectedCspDirectives) {
-    const actualSources = cspDirectives.get(directive);
-    if (directive === "script-src") {
-      expect([scriptSourcesWithoutUnsafeEval, scriptSourcesWithUnsafeEval]).toContain(actualSources);
-    } else {
-      expect(actualSources).toBe(sources);
-    }
+    expect(cspDirectives.get(directive), directive).toBe(sources);
   }
   expect(sourceRoot.headers()["content-security-policy-report-only"]).toBeUndefined();
   const imgDirective = csp.split(";").map((value) => value.trim()).find((value) => value.startsWith("img-src ")) ?? "";

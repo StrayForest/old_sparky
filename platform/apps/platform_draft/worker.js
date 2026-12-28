@@ -494,9 +494,22 @@ async function serveStatic(request, env, path) {
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
   headers.set("X-Frame-Options", "SAMEORIGIN");
+  const socketProtocol = assetUrl.protocol === "https:" ? "wss:" : "ws:";
   headers.set(
     "Content-Security-Policy",
-    "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self' https://*.googlesyndication.com https://*.googleadservices.com https://*.google.com https://*.gstatic.com https://*.doubleclick.net 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https: wss:; frame-src https:; font-src 'self' data: https:"
+    [
+      "default-src 'self'",
+      "base-uri 'none'",
+      "object-src 'none'",
+      "frame-ancestors 'self'",
+      "form-action 'self'",
+      "script-src 'self'",
+      "style-src 'self'",
+      "style-src-attr 'unsafe-inline'",
+      "img-src 'self' https://cdn.old-sparky.com",
+      `connect-src 'self' ${socketProtocol}//${assetUrl.host}`,
+      "frame-src 'none'",
+    ].join("; ")
   );
   if (assetPath === "/draft/index.html" || MUTABLE_ASSETS.has(assetPath)) {
     headers.set("Cache-Control", "no-store, max-age=0");

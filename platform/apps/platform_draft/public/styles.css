@@ -123,12 +123,6 @@ button:disabled {
   color: var(--text);
 }
 
-.ad-zone {
-  min-height: 0;
-  margin: 10px auto 16px;
-  overflow: hidden;
-}
-
 .panel {
   background: linear-gradient(180deg, var(--surface-strong), var(--surface));
   border: 1px solid var(--border);
@@ -1284,7 +1278,6 @@ h1 {
   }
 
   .room-view .draft-brand,
-  .room-view .ad-zone,
   .room-view .mobile-compositions,
   .room-view .sequence-editor--live,
   .room-view .action-bar--desktop {

@@ -60,8 +60,7 @@ function nextChildEnv(source = process.env) {
     PORT: "3100",
     NODE_ENV: "production",
     NEXT_TELEMETRY_DISABLED: "1",
-    PLATFORM_API_BASE_URL: "http://127.0.0.1:3199/api/v1",
-    PLATFORM_ADSENSE_ENABLED: "false"
+    PLATFORM_API_BASE_URL: "http://127.0.0.1:3199/api/v1"
   };
   if (source.PLATFORM_WEB_HERMETIC_RUN_ID) {
     env.PLATFORM_WEB_HERMETIC_RUN_ID = source.PLATFORM_WEB_HERMETIC_RUN_ID;

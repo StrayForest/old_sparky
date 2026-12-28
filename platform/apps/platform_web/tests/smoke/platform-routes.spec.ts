@@ -421,23 +421,20 @@ test("document CSP uses one fresh nonce and leaves static responses unscoped", a
   expect(Buffer.from(firstNonce, "base64")).toHaveLength(16);
   expect(Buffer.from(secondNonce, "base64")).toHaveLength(16);
   expect(secondNonce).not.toBe(firstNonce);
-  const scriptSrc = firstPolicy.split("; ").find((directive) => directive.startsWith("script-src "));
-  expect(scriptSrc).toBe(
-    `script-src 'nonce-${firstNonce}' 'unsafe-inline' 'unsafe-eval' 'strict-dynamic' https: http:`
-  );
-  expect(firstPolicy).toContain("script-src-attr 'none'");
-  expect(firstPolicy).toContain("style-src 'self' 'nonce-");
-  expect(firstPolicy).toContain("style-src-attr 'unsafe-inline'");
-  expect(firstPolicy).toContain("worker-src 'self'");
-  expect(firstPolicy).toContain("'strict-dynamic'");
-  expect(firstPolicy).toContain("https://pagead2.googlesyndication.com");
-  expect(firstPolicy).toContain("https://googleads.g.doubleclick.net");
-  expect(firstPolicy).toContain("https://fundingchoicesmessages.google.com");
-  expect(firstPolicy).toContain("https://csi.gstatic.com");
-  expect(firstPolicy).toContain("https://i2.ytimg.com https://i3.ytimg.com");
-  expect(firstPolicy).not.toMatch(/script-src[^;]*(?:https:\/\/|http:\/\/|pagead2|doubleclick|google)/u);
-  expect(firstPolicy).not.toMatch(/style-src 'self' 'nonce-[^']+' 'unsafe-inline'/u);
+  const directives = firstPolicy.split("; ");
+  expect(directives).toEqual(expect.arrayContaining([
+    `script-src 'nonce-${firstNonce}' 'strict-dynamic'`,
+    "script-src-attr 'none'",
+    `style-src 'self' 'nonce-${firstNonce}'`,
+    "style-src-attr 'none'",
+    "worker-src 'self'",
+    "img-src 'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net https://clan.fastly.steamstatic.com https://deadlock.io https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com",
+    "connect-src 'self'",
+    "frame-src https://challenges.cloudflare.com",
+  ]));
   expect(firstPolicy).not.toMatch(/\*|\bdata:/);
+  expect(await first.text()).not.toMatch(/adsbygoogle|ca-pub-|googlesyndication|googleadservices|doubleclick|fundingchoices/iu);
+  expect((await request.get("/ads.txt")).status()).toBe(404);
   expect(first.headers()["reporting-endpoints"]).toBe(
     'csp-endpoint="/api/v1/security/csp-report"'
   );
@@ -993,18 +990,9 @@ test("legal documents cover Steam identity and optional email", async ({ page },
   test.skip(testInfo.project.name !== "desktop", "Legal auth copy is viewport-independent.");
   await page.goto("/privacy");
   await expect(page.getByText(/подтверждённый SteamID64 и факт привязки Steam/u)).toBeVisible();
-  await expect(page.getByText("Последнее обновление: 10 сентября 2026 года")).toBeVisible();
-  await expect(page.getByText(/Google AdSense/u)).toBeVisible();
-  await expect(page.getByText(/Google CMP/u)).toBeVisible();
-  await expect(page.getByRole("link", { name: /как Google использует данные/u })).toHaveAttribute(
-    "href",
-    "https://policies.google.com/technologies/partner-sites?hl=ru",
-  );
-  await expect(page.getByRole("link", { name: "управление рекламными предпочтениями" })).toHaveAttribute(
-    "href",
-    "https://adssettings.google.com/",
-  );
-  await expect(page.getByText(/Мы не используем рекламные cookie/u)).toHaveCount(0);
+  await expect(page.getByText("Последнее обновление: 28 декабря 2026 года")).toBeVisible();
+  await expect(page.getByText(/защищённые cookie сессии/u)).toBeVisible();
+  await expect(page.getByText(/реклам|CMP/iu)).toHaveCount(0);
 
   await page.goto("/terms");
   await expect(page.getByText(/Для аккаунта, созданного через Steam, email не обязателен/u)).toBeVisible();

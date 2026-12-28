@@ -221,7 +221,6 @@ function renderCreate() {
         <div id="create-error"></div>
       </div>
     </section>
-    <div class="ad-zone" aria-label="Реклама"></div>
   `;
 
   app.querySelectorAll("[data-mode]").forEach((button) => {
@@ -546,7 +545,6 @@ function renderRoom() {
         </section>
         ${renderTeamPanel("B")}
       </div>
-      <div class="ad-zone" aria-label="Реклама"></div>
       </div>
     </div>
   `;

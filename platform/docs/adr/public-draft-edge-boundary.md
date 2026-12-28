@@ -35,7 +35,7 @@ The site already uses Cloudflare in front of `old-sparky.com` and delivers publi
 - Draft does not use platform PostgreSQL, Redis, Celery or the VPS for room state and realtime transport. The Worker makes a bounded read-only request to the public FastAPI game-assets endpoint to refresh the hero roster.
 - Hero thumbnails use the existing `cdn.old-sparky.com` R2/CDN boundary under an immutable Draft namespace.
 - Completed drafts remain on their current room or Solo screen; Draft does not expose a `/draft/result` route, encode completed state into URL fragments or store result history. See [Public Draft completion without result links](public-draft-completion-without-result-links.md).
-- Draft advertising uses the existing Old Sparky AdSense publisher and stays outside the hero grid and irreversible-action controls.
+- Superseded by [Draft without advertising](public-draft-without-advertising.md). The original placement used the site's publisher outside the hero grid and irreversible-action controls.
 
 ## Consequences
 

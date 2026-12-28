@@ -6,6 +6,9 @@ Standalone public Deadlock picks/bans tool for `https://old-sparky.com/draft`.
 
 - `/draft*` is served by Cloudflare, not the Old Sparky VPS.
 - Static UI has no Next.js/FastAPI/auth dependency.
+- The browser policy permits same-origin scripts and API requests, the
+  same-host room WebSocket and the immutable hero CDN. Inline style
+  attributes supply dynamic layout values.
 - Solo mode is browser-only.
 - Online mode uses Cloudflare Durable Objects plus WebSocket Hibernation.
 - Online rooms start in a waiting lobby. Each captain claims a seat, may rename
@@ -43,10 +46,6 @@ accepts the configured HTTPS origin and path, requests with manual redirect
 handling, and rejects redirects before reading a response body. If the source
 is unavailable, it uses the bundled roster; newly created rooms pin the roster
 they received, while existing room rosters stay unchanged.
-
-## Advertising
-
-The static page uses the existing AdSense publisher `ca-pub-7185165276065459`, matching the root `ads.txt`. Ad placement is kept outside the hero grid/action controls. If explicit ad-unit slots are later preferred over Auto Ads, configure them without changing room/runtime state.
 
 ## Cloudflare deploy
 

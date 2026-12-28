@@ -31,7 +31,7 @@ def _browser_gate_payload() -> dict[str, object]:
         {
             "kind": "request_failed", "phase": "logout", "resource_type": "fetch",
             "method": "POST", "route": "external", "failure_class": "aborted",
-            "origin_family": "google_fundingchoices", "context_role": "roster",
+            "origin_family": "cloudflare_analytics", "context_role": "roster",
             "checkpoint": "registration",
         },
     ]
@@ -297,6 +297,18 @@ class LiveUserBrowserGateEvidenceTests(unittest.TestCase):
                 self.assertEqual(retained["failures"][0]["browser_gate"], _browser_gate_payload())
                 for private_value in ("private.example", "private_url", "private assertion text"):
                     self.assertNotIn(private_value.encode("ascii"), retained_bytes)
+
+                for family in ("google_ads", "google_fundingchoices", "google_csi"):
+                    with self.subTest(retained_origin=family):
+                        historical = json.loads(retained_bytes)
+                        failure = historical["failures"][0]
+                        failure["browser_gate"]["events"][-1]["origin_family"] = family
+                        with self.assertRaises(platform_live_qa_guard.GuardError):
+                            platform_live_qa_guard._validate_live_user_browser_gate_evidence(failure)
+                        platform_live_qa_guard._validate_retained_failure_report(
+                            retained_path.name,
+                            (json.dumps(historical, separators=(",", ":")) + "\n").encode("ascii"),
+                        )
 
                 legacy = json.loads(retained_bytes)
                 legacy["failures"][0]["browser_gate"]["schema"] = 2

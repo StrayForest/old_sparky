@@ -20,7 +20,6 @@
 - Current Old Sparky modern palette: dark navy surfaces, purple primary and teal secondary. Do not introduce a gold theme.
 - Pick/ban actions require explicit selection then confirmation.
 - Keep the hero pool usable on mobile and avoid horizontal overflow.
-- Advertising must stay outside the interactive hero grid/action controls.
 
 ## Security and limits
 

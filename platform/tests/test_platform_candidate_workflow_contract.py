@@ -839,8 +839,22 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             and isinstance(value, ast.Constant)
             and isinstance(key.value, str)
         }
-        self.assertEqual(candidate_env.get("PLATFORM_ADSENSE_ENABLED"), "false")
+        self.assertNotIn("PLATFORM_ADSENSE_ENABLED", candidate_env)
         self.assertNotIn("PLATFORM_ADSENSE_ENABLED", candidate_acceptance._CANDIDATE_TASK_WORKER_ENV_KEYS)
+        predecessor = "313b4f702248f8d320fb0f47cb156c45ff048826"
+        for role in ("baseline", "target"):
+            for source_sha in (predecessor, "a" * 40):
+                with self.subTest(role=role, source_sha=source_sha):
+                    shared_env = {"PLATFORM_CANDIDATE_SOURCE_SHA": source_sha}
+                    web_env = candidate_acceptance._candidate_web_env(shared_env, role=role)
+                    expected = {**shared_env, "PLATFORM_CANDIDATE_ROLE": role}
+                    if role == "baseline" and source_sha == predecessor:
+                        expected["PLATFORM_ADSENSE_ENABLED"] = "false"
+                    self.assertEqual(web_env, expected)
+                    self.assertNotIn("PLATFORM_ADSENSE_ENABLED", shared_env)
+        self.assertIn("web_env = _candidate_web_env(child_env, role=args.role)", runner_source)
+        self.assertIn("web_env, report_path, runner_temp=runner_temp", runner_source)
+        self.assertIn("env=web_env,", runner_source)
         candidate_spec = (
             REPOSITORY_ROOT
             / "platform/apps/platform_web/tests/candidate-release/candidate-acceptance.spec.ts"
@@ -2327,8 +2341,14 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("style-src-attr", candidate_spec)
         self.assertIn("candidateInlineProbe", candidate_spec)
         self.assertIn("expectedCspDirectives", candidate_spec)
-        self.assertIn("scriptSourcesWithoutUnsafeEval", candidate_spec)
-        self.assertIn("scriptSourcesWithUnsafeEval", candidate_spec)
+        self.assertIn(
+            f'const usesLegacyBaselineCsp = sourceSha === "{predecessor}"\n'
+            '  && process.env.PLATFORM_CANDIDATE_ROLE === "baseline"\n'
+            '  && process.env.PLATFORM_ADSENSE_ENABLED === "false";',
+            candidate_spec,
+        )
+        self.assertIn("const expectedScriptSources = (nonce: string) => usesLegacyBaselineCsp", candidate_spec)
+        self.assertIn("actualSources !== expectedScriptSources(actualNonceSource)", candidate_spec)
         self.assertIn("const patchDocumentResponse = await withCandidatePageDeparture", candidate_spec)
         self.assertIn('patchDocumentHeaders?.["content-security-policy"]', candidate_spec)
         self.assertIn('expect(documentCspPolicy).toBe("expected")', candidate_spec)

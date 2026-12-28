@@ -826,7 +826,11 @@ jobs:
             /tmp/draft.html \
             "$RUNNER_TEMP/draft-release-bundle/dist/draft/index.html"
           grep -q 'id="app"' /tmp/draft.html
-          grep -q 'ca-pub-7185165276065459' /tmp/draft.html
+          grep -q 'type="module" src="/draft/app.js"' /tmp/draft.html
+          if grep -Eiq 'adsbygoogle|ca-pub-|googlesyndication|googleadservices|doubleclick|fundingchoices' /tmp/draft.html /tmp/draft.html.headers; then
+            echo "Draft page or headers contain a Google advertising integration" >&2
+            exit 1
+          fi
           grep -qi '^x-old-sparky-draft: 1' /tmp/draft.html.headers
 
           assert_live_asset \
