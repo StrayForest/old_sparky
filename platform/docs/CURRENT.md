@@ -2,7 +2,7 @@
 
 - Status: Active source of current production state
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-27
+- Last reviewed: 2026-12-28
 
 Read this page for the last verified production state and QA results. Use
 the [freshness check](documentation-governance.md#checking-current-state) when
@@ -12,36 +12,41 @@ you need to verify the recorded observations.
 
 | State | Observed on (UTC) | Source SHA | Exact reference | Result |
 | --- | --- | --- | --- | --- |
-| Observed dev head | 2026-12-27 | `299e03755bcb9fc82dfec6eea76088ffd39a54fe` | `refs/heads/dev` | `observed` |
-| Installed release | 2026-12-27 | `299e03755bcb9fc82dfec6eea76088ffd39a54fe` | `gha-52139880431-1-299e03755bcb` | `opened_release_verified` |
-| Production deploy | 2026-12-27 | `299e03755bcb9fc82dfec6eea76088ffd39a54fe` | `52139880431/1` | `success/success` |
-| Automatic post-deploy LiveQA | 2026-12-27 | `299e03755bcb9fc82dfec6eea76088ffd39a54fe` | `52139880431/1 + 52141390407/1` | `success` |
+| Observed dev head | 2026-12-28 | `933a445325a9aee8c58a83b6f0ecfeb45d3890ee` | `refs/heads/dev` | `observed` |
+| Installed release | 2026-12-28 | `933a445325a9aee8c58a83b6f0ecfeb45d3890ee` | `gha-52374502110-1-933a445325a9` | `opened_release_verified` |
+| Production deploy | 2026-12-28 | `933a445325a9aee8c58a83b6f0ecfeb45d3890ee` | `52374502110/1` | `success/success` |
+| Automatic post-deploy LiveQA | 2026-12-28 | `933a445325a9aee8c58a83b6f0ecfeb45d3890ee` | `52374502110/1 + 52376786404/1` | `success` |
 
-The installed release includes [#435](https://github.com/StrayForest/old_sparky/pull/435),
-[#436](https://github.com/StrayForest/old_sparky/pull/436),
-[#437](https://github.com/StrayForest/old_sparky/pull/437),
-[#438](https://github.com/StrayForest/old_sparky/pull/438)
-and [#439](https://github.com/StrayForest/old_sparky/pull/439).
-The [dev security and build checks](https://github.com/StrayForest/old_sparky/actions/runs/52138116347/attempts/1),
-[automatic deployment trigger](https://github.com/StrayForest/old_sparky/actions/runs/52139598193/attempts/1),
-[restore-verified backup](https://github.com/StrayForest/old_sparky/actions/runs/52139631662/attempts/1)
-and [deployment](https://github.com/StrayForest/old_sparky/actions/runs/52139880431/attempts/1)
+The installed release includes [#446](https://github.com/StrayForest/old_sparky/pull/446),
+[#448](https://github.com/StrayForest/old_sparky/pull/448),
+[#449](https://github.com/StrayForest/old_sparky/pull/449),
+[#450](https://github.com/StrayForest/old_sparky/pull/450)
+and [#451](https://github.com/StrayForest/old_sparky/pull/451). The [dev
+security and build checks](https://github.com/StrayForest/old_sparky/actions/runs/52371743742/attempts/1),
+[automatic deployment trigger](https://github.com/StrayForest/old_sparky/actions/runs/52374020094/attempts/1),
+[restore-verified backup](https://github.com/StrayForest/old_sparky/actions/runs/52374084861/attempts/1)
+and [deployment](https://github.com/StrayForest/old_sparky/actions/runs/52374502110/attempts/1)
 passed. The deploy row records the workflow and `Deploy production` job
-conclusions in that order. The database head remains `20261226_0059`.
+conclusions in that order. All 33 pre-open checks passed. The database schema
+did not change. The database head remains `20261226_0059`.
 
-The active release and its predecessor `gha-52126093117-1-4875e61183f0` pin
-the same [`production-host-tools-v5` generation](adr/production-host-tools-provisioning.md),
+The active release pins [`production-host-tools-v5`](adr/production-host-tools-provisioning.md)
+source **C** `06f091310f276bcd1cea6a430a3bfad72b49ad74` through activation commit **P**
+`c95c6a0b9f4b15786d6a9934753c4f9b0baade8b`. The earlier release
+`gha-52332024955-1-313b4f702248` used generation
 `cc04d802d9b4f8de2414790bf3c222f5c9a1cfd2`. The [FULL readiness check](../performance/README.md#current-11-profile-production-matrix)
-at 18:29:14 UTC verified the 43 runtime files. The open gate matched the
-approved [Nginx configuration](production-architecture.md#loopback-http) on 1.24.0.
+at 20:26:42 UTC verified 43 runtime files.
 
 ## QA and cleanup gates
 
-The [automatic sequencer](https://github.com/StrayForest/old_sparky/actions/runs/52141390407/attempts/1)
-passed on the installed source. [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/52141424686/attempts/1)
+The [automatic sequencer](https://github.com/StrayForest/old_sparky/actions/runs/52376786404/attempts/1)
+passed on the installed source. [Public QA](https://github.com/StrayForest/old_sparky/actions/runs/52376859075/attempts/1)
 recorded 56 passes, 10 skips and no failures, flaky tests or interruptions.
-[UserQA](https://github.com/StrayForest/old_sparky/actions/runs/52142056514/attempts/1)
-passed its full journey. All seven cleanup counters were zero.
+[UserQA](https://github.com/StrayForest/old_sparky/actions/runs/52377712158/attempts/1)
+completed its full journey with 1/1 success and no flakes. All seven cleanup
+counters were zero, and fixed credentials were cleared. The standalone Draft
+workflow [passed](https://github.com/StrayForest/old_sparky/actions/runs/52374020147/attempts/1).
+Neither the site nor Draft served ad scripts. `/ads.txt` returned 404.
 
 ## Production tournament load
 
