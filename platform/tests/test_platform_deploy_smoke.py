@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -347,7 +348,7 @@ class PlatformDeploySmokeTests(unittest.TestCase):
                     [],
                 )
 
-    def test_adsense_strict_csp_model_and_resource_fallbacks_are_exact(self) -> None:
+    def test_production_csp_sources_are_exact(self) -> None:
         policy = MODULE.EXPECTED_CSP_POLICY_TEMPLATE.format(nonce=NONCE)
         directives = dict(
             directive.split(" ", 1)
@@ -356,61 +357,99 @@ class PlatformDeploySmokeTests(unittest.TestCase):
 
         self.assertEqual(
             directives["script-src"],
-            f"'nonce-{NONCE}' 'unsafe-inline' 'unsafe-eval' 'strict-dynamic' https: http:",
+            f"'nonce-{NONCE}' 'strict-dynamic'",
         )
         self.assertEqual(directives["script-src-attr"], "'none'")
         self.assertEqual(directives["style-src"], f"'self' 'nonce-{NONCE}'")
-        self.assertEqual(directives["style-src-attr"], "'unsafe-inline'")
+        self.assertEqual(directives["style-src-attr"], "'none'")
         self.assertEqual(directives["default-src"], "'none'")
         self.assertEqual(directives["base-uri"], "'none'")
         self.assertEqual(directives["object-src"], "'none'")
         self.assertEqual(directives["frame-ancestors"], "'none'")
         self.assertEqual(directives["form-action"], "'self'")
-        self.assertIn("https://pagead2.googlesyndication.com", directives["img-src"])
-        self.assertIn("https://googleads.g.doubleclick.net", directives["img-src"])
-        self.assertIn("https://csi.gstatic.com", directives["img-src"])
-        self.assertIn("https://fundingchoicesmessages.google.com", directives["connect-src"])
-        self.assertIn("https://csi.gstatic.com", directives["connect-src"])
-        self.assertIn("https://tpc.googlesyndication.com", directives["frame-src"])
-        self.assertNotIn("pagead2.googlesyndication.com", directives["script-src"])
-        self.assertNotIn("doubleclick.net", directives["script-src"])
-
-    def test_adsense_style_attributes_are_allowed_without_relaxing_style_elements(self) -> None:
-        html = (
-            f'<style nonce="{NONCE}">.ad{{display:block}}</style>'
-            '<ins class="adsbygoogle" style="display:block"></ins>'
-        )
-
         self.assertEqual(
-            MODULE.document_csp_header_errors(
-                document_headers("enforce"), html, "enforce"
-            ),
-            [],
+            directives["img-src"],
+            "'self' blob: https://cdn.old-sparky.com https://steamstore-a.akamaihd.net "
+            "https://clan.fastly.steamstatic.com https://deadlock.io "
+            "https://assets-bucket.deadlock-api.com https://i2.ytimg.com https://i3.ytimg.com",
         )
+        self.assertEqual(directives["connect-src"], "'self'")
+        self.assertEqual(directives["frame-src"], "https://challenges.cloudflare.com")
+
+    def test_rollback_policy_requires_exact_release_and_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary)
+            self.assertFalse(MODULE.is_rollback_baseline(app))
+            target = app / "releases" / MODULE.ROLLBACK_SLUG
+            target.mkdir(parents=True)
+            (app / "current").symlink_to(target)
+            (app / "shared").mkdir()
+            release = {"release_slug": target.name, "source_git_commit": MODULE.ROLLBACK_SOURCE}
+            tx = {
+                "operation": "rollback",
+                "public_gate_target_source_sha": MODULE.ROLLBACK_SOURCE,
+                "public_gate_target_release": str(target),
+            }
+            metadata = target / "RELEASE.json"
+            operation = app / "shared/.release-operation.json"
+            metadata.write_text(json.dumps(release))
+            operation.write_text(json.dumps(tx))
+            self.assertTrue(MODULE.is_rollback_baseline(app))
+            for key, value in (
+                ("operation", "install"),
+                ("public_gate_target_source_sha", "a" * 40),
+                ("public_gate_target_release", str(app / "other")),
+            ):
+                operation.write_text(json.dumps({**tx, key: value}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    MODULE.is_rollback_baseline(app)
+            operation.write_text(json.dumps(tx))
+            metadata.write_text(json.dumps({**release, "source_git_commit": "a" * 40}))
+            with self.assertRaises(ValueError):
+                MODULE.is_rollback_baseline(app)
+            metadata.write_text(json.dumps(release))
+            recovery = {"operation": "install", "phase": "recovery-restored", "current_before": str(target)}
+            operation.write_text(json.dumps(recovery))
+            self.assertTrue(MODULE.is_rollback_baseline(app))
+            for key, value in (("current_before", str(app / "other")), ("phase", "services-restarted")):
+                operation.write_text(json.dumps({**recovery, key: value}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    MODULE.is_rollback_baseline(app)
+
+    def test_document_rejects_retired_script_and_mixed_rollback_policy(self) -> None:
+        src = "https://example.invalid/adsbygoogle.js"
+        script = f'<script async src="{src}"></script>'
+        headers = document_headers("enforce")
+        for root in (False, True):
+            self.assertIn(
+                "unexpected advertising script",
+                MODULE.document_csp_header_errors(headers, script, "enforce", root_document=root),
+            )
         self.assertIn(
             "style tags without document nonce: 1",
-            MODULE.document_csp_header_errors(
-                document_headers("enforce"),
-                '<style>.ad{display:block}</style>',
-                "enforce",
-            ),
+            MODULE.document_csp_header_errors(headers, "<style>body{display:block}</style>", "enforce"),
         )
 
-    def test_adsense_markup_requires_one_canonical_loader(self) -> None:
-        html = (
-            '<script async src="https://pagead2.googlesyndication.com/pagead/js/'
-            'adsbygoogle.js?client=ca-pub-7185165276065459"></script>'
-        )
+        def rollback_errors(html: str) -> list[str]:
+            return MODULE.document_csp_header_errors(
+                headers, html, "enforce", rollback_baseline=True, root_document=True
+            )
 
-        self.assertEqual(MODULE.adsense_markup_errors(html), [])
-        self.assertIn(
-            "unexpected AdSense loader source",
-            MODULE.adsense_markup_errors(html.replace("https://pagead2", "https://evil")),
-        )
-        self.assertIn(
-            "expected exactly one AdSense loader script, found 2",
-            MODULE.adsense_markup_errors(html + html),
-        )
+        self.assertIn("unexpected CSP policy", rollback_errors(script))
+        template = MODULE.EXPECTED_CSP_POLICY_TEMPLATE.replace("connect-src 'self'", "connect-src 'none'")
+        headers["Content-Security-Policy"] = template.format(nonce=NONCE)
+        with mock.patch.multiple(
+            MODULE._IMPLEMENTATION,
+            ROLLBACK_CSP_SHA256=hashlib.sha256(template.encode()).hexdigest(),
+            ROLLBACK_SCRIPT_SHA256=hashlib.sha256(src.encode()).hexdigest(),
+        ):
+            self.assertEqual(rollback_errors(script), [])
+            for html in ("", script + script, script.replace("example", "other")):
+                self.assertIn("unexpected rollback root script", rollback_errors(html))
+            self.assertIn(
+                "unexpected CSP policy",
+                MODULE.document_csp_header_errors(headers, document_html(), "enforce"),
+            )
 
     def test_document_policy_rejects_wrong_mode_unsafe_source_and_short_nonce(self) -> None:
         headers = document_headers("report-only", "c2hvcnQ=")
