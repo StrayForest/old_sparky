@@ -317,10 +317,18 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                 sql.split("RETURNING ")[1].split(" )", 1)[0].split(", "),
                 list(tournament_routes.TournamentParticipant.__table__.c.keys()),
             )
-            self.assertIn("FROM inserted CROSS JOIN LATERAL", sql)
-            self.assertIn("tournament_id = inserted.tournament_id AND participant_id IS NULL", sql)
-            self.assertIn("ORDER BY slot_number ASC LIMIT 1 FOR UPDATE SKIP LOCKED", sql)
-            self.assertIn("SET participant_id = inserted.id, claimed_at = NULL", sql)
+            choice, claim = sql.split("claimed AS (", 1)
+            self.assertIn(
+                "slot_choice AS MATERIALIZED ( SELECT inserted.id AS participant_id, "
+                "candidate.id AS slot_id FROM inserted CROSS JOIN LATERAL",
+                choice,
+            )
+            self.assertIn("tournament_id = inserted.tournament_id AND participant_id IS NULL", choice)
+            self.assertIn("ORDER BY slot_number ASC LIMIT 1 FOR UPDATE SKIP LOCKED", choice)
+            self.assertIn("UPDATE platform.tournament_participant_slots AS slot", claim)
+            self.assertIn("SET participant_id = slot_choice.participant_id, claimed_at = NULL", claim)
+            self.assertIn("FROM slot_choice WHERE slot.id = slot_choice.slot_id RETURNING", claim)
+            self.assertNotIn("LATERAL", claim)
             self.assertIn("FROM inserted LEFT JOIN claimed", sql)
             current = (lock[0], insert[0])
             if previous is not None:

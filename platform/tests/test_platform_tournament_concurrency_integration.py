@@ -957,6 +957,33 @@ class PlatformTournamentConcurrencyIntegrationTests(PlatformIsolatedAsyncioTestC
         finally:
             await tournament_profile_access.delete_tournament_profile_access_state(slug)
 
+        with self.subTest("first unkeyed organizer join claims exactly one of fourteen slots"):
+            await self._check_first_organizer_join(organizer)
+
+    async def _check_first_organizer_join(self, organizer: dict) -> None:
+        tournament, _ = await self._create_open_private_tournament(
+            organizer, "owner", max_participants=14,
+        )
+        slug = tournament["slug"]
+        try:
+            joined = self._assert_status(await self._join(organizer, slug), 201)
+            self.assertEqual(joined["user_id"], organizer["user_id"])
+            duplicate = self._assert_status(await self._join(organizer, slug), 409)
+            self.assertIn("already registered", duplicate["detail"])
+            self.assertEqual(await self._participant_count(slug), 1)
+            async with session_factory()() as db:
+                self.assertEqual(await db.scalar(
+                    select(Tournament.profile_access_generation).where(Tournament.id == tournament["id"])
+                ), 1)
+                slots = await db.scalars(
+                    select(TournamentParticipantSlot.participant_id)
+                    .where(TournamentParticipantSlot.tournament_id == tournament["id"])
+                    .order_by(TournamentParticipantSlot.slot_number)
+                )
+                self.assertEqual(slots.all(), [joined["id"]] + [None] * 13)
+        finally:
+            await tournament_profile_access.delete_tournament_profile_access_state(slug)
+
     async def test_leave_waits_for_close_and_serializes_after_registration_closes(
         self,
     ) -> None:

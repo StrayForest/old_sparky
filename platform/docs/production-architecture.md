@@ -26,10 +26,10 @@
   the row. Public and owner joins read rank only when ranks are restricted.
 - Registration uses a typed `INSERT ... ON CONFLICT DO NOTHING RETURNING`
   to map the participant and database timestamps. For capacities from 1 to
-  1,024 the same statement claims a slot. A `CROSS JOIN LATERAL` depends on
-  the inserted row's tournament ID and selects the first free slot in slot
-  number order with `FOR UPDATE SKIP LOCKED`. A duplicate returns no row and
-  locks no slot. A left join to the claim result distinguishes an insert
+  1,024 a `MATERIALIZED` CTE pairs the inserted ID with one slot ID. Its
+  `CROSS JOIN LATERAL` selects the lowest free slot for the inserted row's
+  tournament with `FOR UPDATE SKIP LOCKED`. The update uses that primary key
+  across rescans. A duplicate locks no slot. A left join detects an insert
   with no available slot. That failure rolls back the participant, the
   `AFTER INSERT` trigger's profile access generation change and the
   idempotency reservation together, so a retry can reuse the key.

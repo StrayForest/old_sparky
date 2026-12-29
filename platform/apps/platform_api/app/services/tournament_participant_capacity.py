@@ -41,17 +41,21 @@ _PARTICIPANT_BINDS = tuple(
 _INSERT_PARTICIPANT = select(TournamentParticipant).from_statement(
     text(_INSERT_SQL).bindparams(*_PARTICIPANT_BINDS)
 )
+# Materialize the locked choice once so an UPDATE rescan cannot pick another slot.
 _INSERT_WITH_SLOT = select(TournamentParticipant, column("claimed_slot_id")).from_statement(
     text(f"""
-        WITH inserted AS ({_INSERT_SQL}), claimed AS (
-            UPDATE platform.tournament_participant_slots AS slot
-            SET participant_id = inserted.id, claimed_at = NULL, updated_at = :slot_updated_at
+        WITH inserted AS ({_INSERT_SQL}), slot_choice AS MATERIALIZED (
+            SELECT inserted.id AS participant_id, candidate.id AS slot_id
             FROM inserted CROSS JOIN LATERAL (
                 SELECT id FROM platform.tournament_participant_slots
                 WHERE tournament_id = inserted.tournament_id AND participant_id IS NULL
                 ORDER BY slot_number ASC LIMIT 1 FOR UPDATE SKIP LOCKED
             ) AS candidate
-            WHERE slot.id = candidate.id
+        ), claimed AS (
+            UPDATE platform.tournament_participant_slots AS slot
+            SET participant_id = slot_choice.participant_id, claimed_at = NULL, updated_at = :slot_updated_at
+            FROM slot_choice
+            WHERE slot.id = slot_choice.slot_id
             RETURNING slot.id AS claimed_slot_id, slot.participant_id
         )
         SELECT inserted.*, claimed.claimed_slot_id
