@@ -215,7 +215,7 @@
   letter-spacing: -.012em;
   white-space: nowrap;
 }
-.tk-timer:focus-visible { outline: 2px solid var(--ticket-accent); outline-offset: 3px; border-radius: 3px; }
+.tk-timer:focus-visible { outline: 2px solid var(--ticket-accent); outline-offset: 3px; }
 .tk-timer:hover span { text-decoration: underline; text-underline-offset: 3px; }
 .tk-timer b { margin-left: auto; font-size: 14px; line-height: 19px; letter-spacing: .005em; }
 .tk-timer:first-child { color: var(--ticket-time); }

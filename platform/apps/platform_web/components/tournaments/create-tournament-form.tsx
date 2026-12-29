@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
-  Calendar, Check, Clock, Copy, Eye, Gamepad2, Globe, Infinity as InfinityIcon,
+  Calendar, Check, Clock, Copy, Gamepad2, Globe, Infinity as InfinityIcon,
   Layers, Lock, Minus, Plus, RefreshCcw, SlidersHorizontal, Upload, Users
 } from "lucide-react";
 import type { FormEvent } from "react";
@@ -568,10 +568,9 @@ export function CreateTournamentForm({
           ))}
         </div>
         <fieldset className="creation-stage" disabled={!!createdTournamentSlug || status === "saving"}>
-          {sections.map(({ id, Icon, label }) => (
+          {sections.map(({ id }) => (
             <section key={id} id={`panel-${id}`} role="tabpanel" aria-labelledby={`tab-${id}`} hidden={section !== id}>
               {section === id && <>
-                <h2><Icon aria-hidden="true" />{label}</h2>
                 {section === "main" && <>
                   <div className="creation-pair">
                     <label>
@@ -724,8 +723,8 @@ export function CreateTournamentForm({
         </fieldset>
       </form>
       <aside aria-label={t("create.preview")}>
-        <div>
-          <h2><Eye aria-hidden="true" />{t("organizer.previewCard")}</h2>
+        <div className="creation-preview">
+          <h2 className="creation-caption">{t("organizer.previewCard")}</h2>
           <CreateTournamentTicket title={values.title.trim()} owner={values.organizerName}
             avatarUrl={organizerAvatarUrl} avatarMedia={organizerAvatarMedia} coverUrl={coverPreviewUrl}
             serverNowMs={serverNowMs} startsAt={toMoscowIso(values.startsDate, values.startsAt)}

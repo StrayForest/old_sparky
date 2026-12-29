@@ -937,6 +937,7 @@ test("mobile authenticated header keeps compact icon actions beside the brand", 
   ))).toBe(true);
   for (const action of [operations, profileLink, createLink]) {
     await expect(action).toBeVisible();
+    await expect(action).toHaveCSS("border-radius", "0px");
     const box = await action.boundingBox();
     expect(box).not.toBeNull();
     expect(Math.abs(box!.width - box!.height)).toBeLessThanOrEqual(1);
@@ -1734,6 +1735,8 @@ test("admin console loads operational data and keeps audited actions explicit", 
   await page.goto("/platform-ops");
   await expect(page.getByTestId("admin-console")).toBeVisible();
   await expect(page.getByTestId("admin-dashboard")).toBeVisible();
+  await expect(page.locator(".ops-nav-item").first()).toHaveCSS("border-radius", "0px");
+  await expect(page.locator(".ops-kpi").first()).toHaveCSS("border-radius", "0px");
   await expect(page.getByRole("heading", { name: "Состояние продукта" })).toBeVisible();
   await expect(page.getByText("Активные пользователи", { exact: true })).toBeVisible();
   await expect(page.getByText("Распределение по рангам", { exact: true })).toBeVisible();
@@ -2040,7 +2043,10 @@ test("status badges display labels from status data", async ({ page }) => {
   await expect(open).toHaveCSS("box-shadow", /rgba\(74, 222, 128, 0\.16\)/);
   await expect(closed).toHaveCSS("box-shadow", /rgba\(226, 232, 240, 0\.11\)/);
   await expect(open).toHaveCSS("position", "absolute");
+  await expect(page.getByTestId("tournament-card").first()).toHaveCSS("border-radius", "0px");
   for (const badge of [open, closed]) {
+    await expect(badge).toHaveCSS("border-radius", "0px");
+    expect(await badge.evaluate((element) => getComputedStyle(element, "::before").borderRadius)).toBe("50%");
     const placement = await badge.evaluate((element) => {
       const badgeBox = element.getBoundingClientRect();
       const bannerBox = element.parentElement!.getBoundingClientRect();
@@ -2657,6 +2663,8 @@ test("home hierarchy collapses without overflow on configured viewports", async 
   await expectRawRobotsResponse(navigation, 200, null);
   await expectRobotsTag(page, null);
   const { showcase, featuredPatch } = await expectLoadedHomeFeed(page);
+  await expect(featuredPatch).toHaveCSS("border-radius", "0px");
+  await expect(page.locator(".home-flow-card").first()).toHaveCSS("border-radius", "0px");
   await expectNoHorizontalOverflow(page);
 
   const viewportWidth = page.viewportSize()?.width ?? 1920;
@@ -3068,6 +3076,10 @@ test("create tournament form uses organizer defaults and tournament limits", asy
 
   const serverNowIso = await page.locator(".create-workspace").getAttribute("data-server-now");
   expect(serverNowIso).toBeTruthy();
+  const selectedCover = page.locator('.creation-thumbs button[aria-pressed="true"]');
+  await expect(selectedCover).toHaveCSS("border-radius", "0px");
+  await expect(selectedCover.locator("svg")).toHaveCSS("border-radius", "0px");
+  await expect(page.locator(".creation-inline")).toHaveCSS("border-radius", "0px");
   const expectedDate = new Date(Date.parse(serverNowIso!) + 27 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
@@ -3107,6 +3119,8 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   await scheduleDateInputs.first().click();
   const calendar = page.getByRole("dialog", { name: "Выбор даты" });
   await expect(calendar).toBeVisible();
+  await expect(calendar).toHaveCSS("border-radius", "0px");
+  await expect(calendar.locator("button.selected")).toHaveCSS("border-radius", "0px");
   const enabledPastDates = await calendar.locator("button[aria-label]").evaluateAll((buttons, minDate) => (
     buttons.filter((button) => {
       const label = button.getAttribute("aria-label") ?? "";
@@ -3333,6 +3347,45 @@ test("creation ticket stays aligned at narrow and wide boundaries", async ({ pag
   const submit = preview.getByRole("button", { name: "Создать турнир" });
   await expect(tabs).toHaveCount(5);
   await expect(page.getByRole("tabpanel")).toHaveCount(1);
+  await expect(preview).toHaveAccessibleName("Предпросмотр и создание турнира");
+  await expect(ticket.getByRole("article")).toHaveAccessibleName("Предпросмотр карточки");
+  const caption = preview.getByRole("heading", { name: "Предпросмотр карточки", exact: true });
+  await expect(caption).toBeVisible();
+  await expect(caption.locator("svg")).toHaveCount(0);
+  const viewport = page.viewportSize()!;
+  const widths = testInfo.project.name === "desktop" ? [1767, 1535, 1534, 1079, 760, 759, viewport.width] : [viewport.width];
+  for (const width of widths) {
+    if (width !== page.viewportSize()!.width) await page.setViewportSize({ width, height: viewport.height });
+    const layout = await page.locator(".create-workspace").evaluate((root) => {
+      const field = root.querySelector(".creation-pair label")!;
+      const label = (element: Element) => {
+        const style = getComputedStyle(element);
+        const text = document.createRange();
+        text.selectNodeContents(element.firstChild!);
+        return {
+          top: text.getBoundingClientRect().top,
+          typography: [style.fontFamily, style.fontSize, style.fontWeight, style.lineHeight, style.letterSpacing, style.color]
+        };
+      };
+      return {
+        name: label(field.querySelector("span")!),
+        preview: label(root.querySelector("aside h2")!),
+        inputTop: field.querySelector("input")!.getBoundingClientRect().top,
+        ticketTop: root.querySelector(".tk-preview")!.getBoundingClientRect().top
+      };
+    });
+    expect(layout.preview.typography).toEqual(layout.name.typography);
+    if (width >= 760) {
+      expect(layout.preview.top).toBe(layout.name.top);
+      expect(layout.ticketTop).toBe(layout.inputTop);
+    }
+  }
+  for (const label of ["Доступ и участники", "Расписание", "Допустимые ранги", "Формат матчей", "Основное"]) {
+    await page.getByRole("tab", { name: label, exact: true }).click();
+    const panel = page.getByRole("tabpanel", { name: label });
+    await expect(panel).toBeVisible();
+    await expect(panel.getByRole("heading")).toHaveCount(0);
+  }
   await expect(page.locator(".organizer-checklist")).toHaveCount(0);
   await expect(submit).toHaveAttribute("form", "create-tournament-form");
   await expect(ticket.locator(".tk-gem")).toHaveCount(11);
@@ -3833,6 +3886,7 @@ test("auth forms mount Turnstile only when the API requires it", async ({ page }
   await expect(submitButton).toBeEnabled();
   await submitButton.click();
   await expect(page.locator(".auth-turnstile-frame")).toHaveAttribute("data-turnstile-action", "login");
+  await expect(page.locator(".auth-turnstile-frame")).toHaveCSS("border-radius", "0px");
   await expect(page.locator(".auth-turnstile-frame")).toHaveAttribute("data-turnstile-appearance", "interaction-only");
   await expect(page.getByText("Проверка на Бибопа...", { exact: true })).toBeVisible();
   await expect(submitButton).toBeDisabled();
@@ -5691,7 +5745,12 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
     (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth >= 256
   )))).toBe(true);
   await expect(page.locator(".profile-rank-picker > .label")).toHaveCount(0);
-  expect(await page.getByTestId("profile-pill-eternus").evaluate((element) => getComputedStyle(element, "::after").content)).toBe('"✓"');
+  const activeRank = page.getByTestId("profile-pill-eternus");
+  await expect(activeRank).toHaveCSS("border-radius", "0px");
+  expect(await activeRank.evaluate((element) => {
+    const check = getComputedStyle(element, "::after");
+    return [check.content, check.borderRadius];
+  })).toEqual(['"✓"', "0px"]);
   if ((page.viewportSize()?.width ?? 0) > 820) {
     const rankBoxes = await Promise.all([0, 1, 2, 3, 4, 5, 6].map((index) => rankCards.nth(index).boundingBox()));
     expect(rankBoxes.slice(0, 6).every((box) => Math.abs((box?.y ?? 0) - (rankBoxes[0]?.y ?? 0)) <= 1)).toBe(true);

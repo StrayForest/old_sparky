@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform web
-- Last reviewed: 2026-12-27
+- Last reviewed: 2026-12-29
 
 ## Ownership
 
@@ -22,6 +22,10 @@ compatibility layer while structural CSS still consumes it.
   secondary state and restrained semantic status colors.
 - Borders separate controls or independent surfaces; decorative frames and
   nested boxes are avoided.
+- Use square corners for surfaces, controls, badges and selection marks at
+  every viewport, including focus and active states. Keep all three
+  `--ui-radius-*` tokens at zero. Preserve avatar crops, icon artwork, dots,
+  loading rings and ticket cutouts.
 - Non-clickable cards have no hover transform, cursor or state that suggests an
   action.
 - Focus remains keyboard-visible; headings are semantic and decorative icons,
@@ -40,9 +44,12 @@ compatibility layer while structural CSS still consumes it.
 The [creation form](../apps/platform_web/components/tournaments/create-tournament-form.tsx)
 owns its responsive grid and the
 [ticket](../apps/platform_web/components/tournaments/create-tournament-ticket.tsx)
-owns its container queries. Keep the editor unboxed, with a left tab list
-and a persistent preview and submit action on desktop. Tabs move above
-the editor below 1080 px and the preview follows it below 760 px.
+owns its container queries. Keep the editor unboxed and the preview and
+submit action persistent on desktop. Show section names only in the tabs,
+which label their panels. Style the preview heading like the tournament
+name label, without an icon. When the columns sit side by side, align the
+labels and the top edges of the ticket and name input. Tabs move above the
+editor below 1080 px and the preview follows it below 760 px.
 
 A single clock drives both countdown buttons. Pause and resume apply to
 both. Crop the prepared profile image inside a circular frame and keep
@@ -84,16 +91,13 @@ position before and after the article loads.
 
 ## Verification
 
+Run the [web gates](test-suite-governance.md#web-hermetic-ownership) from
+`platform/` in a [task scratch copy](agent-token-efficiency.md#close-task-owned-generated-artifacts)
+with the project dependencies installed.
+
 ```bash
-cd /root/old_sparky/platform
-tools/platform_run_quiet.sh "web typecheck" -- \
-  tools/platform_web_npm.sh --prefix apps/platform_web run typecheck
-tools/platform_run_quiet.sh "web lint" -- \
-  tools/platform_web_npm.sh --prefix apps/platform_web run lint
-tools/platform_run_quiet.sh "web build" -- \
-  tools/platform_web_npm.sh --prefix apps/platform_web run build
-tools/platform_run_quiet.sh "web hermetic" -- \
-  tools/platform_verify.py web-hermetic
+tools/platform_run_quiet.sh "web quality" -- .venv_platform/bin/python tools/platform_verify.py web-quality
+tools/platform_run_quiet.sh "web hermetic" -- .venv_platform/bin/python tools/platform_verify.py web-hermetic
 ```
 
 The [responsive and desktop-only project ownership](../apps/platform_web/playwright.config.ts)

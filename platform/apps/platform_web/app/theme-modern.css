@@ -26,9 +26,9 @@
   --ui-text: #f7f8fc;
   --ui-text-soft: #c3cad9;
   --ui-text-muted: #8590a6;
-  --ui-radius-sm: 8px;
-  --ui-radius-md: 12px;
-  --ui-radius-lg: 16px;
+  --ui-radius-sm: 0;
+  --ui-radius-md: 0;
+  --ui-radius-lg: 0;
   --ui-shadow: 0 18px 48px rgba(0, 0, 0, .34);
   --ui-shadow-soft: 0 10px 28px rgba(0, 0, 0, .24);
 
@@ -319,7 +319,6 @@ body {
   height: 2px;
   background: linear-gradient(90deg, var(--ui-primary), var(--ui-primary-bright));
   box-shadow: 0 0 16px rgba(139, 92, 246, .65);
-  border-radius: 999px 999px 0 0;
 }
 
 .header-actions {
@@ -375,7 +374,6 @@ body {
   height: 2px;
   background: linear-gradient(90deg, var(--ui-primary), var(--ui-primary-bright));
   box-shadow: 0 0 16px rgba(139, 92, 246, .65);
-  border-radius: 999px 999px 0 0;
   content: "";
 }
 
@@ -772,7 +770,6 @@ body {
 .schedule-calendar-head button {
   color: var(--ui-primary-bright);
   border-color: var(--ui-border-strong);
-  border-radius: 6px;
 }
 
 .schedule-calendar-grid button:hover:not(:disabled),
@@ -782,7 +779,6 @@ body {
   color: #fff;
   background: var(--ui-primary);
   border-color: var(--ui-primary-bright);
-  border-radius: 6px;
 }
 
 .tournaments-grid {
@@ -992,7 +988,6 @@ a.tournament-card:focus-visible {
   overflow: hidden;
   background: rgba(148, 163, 184, .12);
   border-color: rgba(148, 163, 184, .12);
-  border-radius: 999px;
 }
 
 .badge.status {
@@ -1002,7 +997,6 @@ a.tournament-card:focus-visible {
   align-items: center;
   gap: 7px;
   padding: 0 10px;
-  border-radius: 999px;
   color: var(--ui-text-soft);
   background: rgba(11, 17, 31, .82);
   border: 1px solid rgba(148, 163, 184, .2);
@@ -1202,7 +1196,6 @@ a.tournament-card:focus-visible {
   display: block;
   align-self: stretch;
   background: var(--ui-primary-bright);
-  border-radius: 999px;
   box-shadow: none;
   filter: none;
 }
@@ -2104,7 +2097,6 @@ a.tournament-card:focus-visible {
   color: #fff5c2;
   background: #5b3b8f;
   border: 1px solid rgba(255, 255, 255, .42);
-  border-radius: 50%;
   box-shadow: 0 2px 7px rgba(0, 0, 0, .45);
   pointer-events: none;
 }
@@ -2541,7 +2533,6 @@ a.tournament-card:focus-visible {
   color: #ddd4ff;
   background: var(--ui-primary-soft);
   border: 1px solid rgba(167, 139, 250, .3);
-  border-radius: 999px;
   font-size: 12px;
   font-weight: 700;
 }
@@ -2653,7 +2644,6 @@ a.tournament-card:focus-visible {
   place-items: center;
   color: #fff;
   background: var(--ui-primary);
-  border-radius: 50%;
   box-shadow: 0 0 12px rgba(139, 92, 246, .38);
   font-size: 12px;
   font-weight: 900;
@@ -2716,7 +2706,6 @@ a.tournament-card:focus-visible {
   height: 8px;
   background: rgba(148, 163, 184, .16);
   border: 0;
-  border-radius: 999px;
 }
 
 .tabs {
@@ -2829,7 +2818,6 @@ a.tournament-card:focus-visible {
   color: #fff;
   background: var(--ui-primary);
   border: 1px solid rgba(255, 255, 255, .74);
-  border-radius: 50%;
   font-size: 11px;
   font-weight: 900;
   line-height: 1;
@@ -3147,7 +3135,6 @@ a.tournament-card:focus-visible {
   color-scheme: dark;
   background: rgba(7, 12, 23, .94);
   border: 1px solid var(--ui-border-strong);
-  border-radius: 6px;
   font: inherit;
 }
 
@@ -3163,7 +3150,6 @@ a.tournament-card:focus-visible {
   color: #fff;
   background: linear-gradient(135deg, var(--ui-primary-deep), var(--ui-primary));
   border: 1px solid rgba(167, 139, 250, .42);
-  border-radius: 6px;
   font-size: 10px;
   font-weight: 800;
 }
@@ -3212,12 +3198,10 @@ a.tournament-card:focus-visible {
 
 .match-score-controls input {
   height: 32px;
-  border-radius: 6px;
 }
 
 .match-score-controls button {
   min-height: 32px;
-  border-radius: 6px;
 }
 
 .team-slot-content {
@@ -3927,7 +3911,6 @@ a.tournament-card:focus-visible {
     height: 38px;
     flex: 0 0 38px;
     padding: 0;
-    border-radius: 50%;
   }
 
   .captain-banner {

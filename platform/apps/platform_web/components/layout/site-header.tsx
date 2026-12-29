@@ -12,9 +12,9 @@ import { PreparedMedia } from "@/components/media/prepared-media";
 import { navItems } from "@/lib/routes";
 
 const MOBILE_ACCOUNT_BUTTON =
-  "max-[820px]:flex-none! max-[820px]:h-[38px]! max-[820px]:w-[38px]! max-[820px]:min-w-[38px]! max-[820px]:rounded-full! max-[820px]:p-0!";
+  "max-[820px]:flex-none! max-[820px]:h-[38px]! max-[820px]:w-[38px]! max-[820px]:min-w-[38px]! max-[820px]:p-0!";
 const MOBILE_CREATE_BUTTON =
-  "max-[820px]:h-[38px]! max-[820px]:w-[38px]! max-[820px]:min-w-[38px]! max-[820px]:flex-[0_0_38px]! max-[820px]:rounded-full! max-[820px]:p-0!";
+  "max-[820px]:h-[38px]! max-[820px]:w-[38px]! max-[820px]:min-w-[38px]! max-[820px]:flex-[0_0_38px]! max-[820px]:p-0!";
 const MOBILE_BRAND =
   "max-[820px]:w-auto! max-[820px]:gap-3! max-[820px]:[&_.brand-mark]:h-11! max-[820px]:[&_.brand-mark]:w-11! max-[820px]:[&_.brand-title]:text-[15px]! max-[820px]:[&_.brand-title]:tracking-[.08em]! max-[820px]:[&_.brand-sub]:text-[8px]!";
 const MOBILE_NAV =

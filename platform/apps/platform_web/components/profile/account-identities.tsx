@@ -551,7 +551,7 @@ function IdentityStyles() {
         color: var(--ui-text-soft, var(--text-soft));
         background: var(--bg-input);
         border: 1px solid var(--border-main);
-        border-radius: var(--ui-radius-md, 12px);
+        border-radius: var(--ui-radius-md, 0);
       }
 
       .account-steam-link-button {
@@ -605,7 +605,6 @@ function IdentityStyles() {
         color: var(--ui-danger, var(--red));
         background: transparent;
         border: 0;
-        border-radius: 9px;
         cursor: pointer;
         transition: color .16s ease, background .16s ease;
       }
