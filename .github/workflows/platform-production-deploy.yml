@@ -5197,6 +5197,7 @@ jobs:
               stream.write(raw)
           with github_output.open("a", encoding="utf-8") as stream:
               stream.write(f"archive_origins_json={json.dumps(payload, sort_keys=True, separators=(',', ':'))}\n")
+              stream.write(f"origins_sha256={hashlib.sha256(raw).hexdigest()}\n")
           PY
 
       - name: Upload authenticated E/P archive handoff
@@ -5210,6 +5211,31 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+      # Already-running consumers bind these successful step names through
+      # the exact attempt's Jobs API. The aggregate also checks direct outputs.
+      - name: Sealed handoff ${{ steps.publish_acceptance_inputs.outputs.artifact-id }} ${{ steps.publish_acceptance_inputs.outputs.artifact-digest }}
+        env:
+          BUNDLE_ID: ${{ steps.publish_acceptance_inputs.outputs.artifact-id }}
+          BUNDLE_DIGEST: ${{ steps.publish_acceptance_inputs.outputs.artifact-digest }}
+        run: |
+          [[ "$BUNDLE_ID" =~ ^[1-9][0-9]{0,31}$ && "$BUNDLE_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
+
+      - name: Sealed candidate ${{ env.CANDIDATE_ARTIFACT_ID }} ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
+        env:
+          OUTER_DIGEST: ${{ steps.candidate_artifact.outputs.outer_artifact_digest }}
+        run: |
+          [[ "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,31}$ && "$OUTER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+      - name: Sealed origins ${{ steps.seal_acceptance_inputs.outputs.origins_sha256 }}
+        env:
+          ORIGINS_SHA256: ${{ steps.seal_acceptance_inputs.outputs.origins_sha256 }}
+        run: |
+          [[ "$ORIGINS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+
+      - name: Sealed security ${{ needs.validate-security-provenance.outputs.security_digest }}
+        run: |
+          [[ "$SECURITY_PROVENANCE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
 
       - name: Remove temporary candidate sealer material
         if: ${{ always() }}
@@ -5306,55 +5332,31 @@ jobs:
   target-candidate-acceptance:
     name: Exact target artifact acceptance
     needs:
-      - seal-candidate-acceptance-inputs
       - validate-dispatch
       - validate-classifier
-      - build-release
-      - build-deploy-release
-      - validate-security-provenance
+      - host-capability-preflight
       - validate-recovery-baseline
       - validate-active-baseline
       - validate-baseline-runtime-proof
-      - host-capability-preflight
     if: >-
       always() && !cancelled() &&
-      needs.seal-candidate-acceptance-inputs.result == 'success' &&
       needs.validate-dispatch.result == 'success' &&
       needs.validate-classifier.result == 'success' &&
       needs.host-capability-preflight.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
-      (
-        (
-          inputs.mode == 'deploy' &&
-          needs.build-deploy-release.result == 'success' &&
-          needs.validate-security-provenance.result == 'success'
-        ) ||
-        (
-          inputs.mode == 'recovery-deploy' &&
-          needs.build-release.result == 'success' &&
-          needs.validate-recovery-baseline.result == 'success' &&
-          needs.validate-recovery-baseline.outputs.cumulative_no_op == 'true' &&
-          needs.validate-recovery-baseline.outputs.runtime_required == 'true' &&
-          needs.validate-security-provenance.result == 'success'
-        ) ||
-        (
-          inputs.mode == 'baseline-reconcile' &&
-          inputs.no_backup_noop_only != true &&
-          needs.build-release.result == 'success' &&
-          needs.validate-active-baseline.result == 'success' &&
-          needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
-          needs.validate-security-provenance.result == 'success' &&
-          (
-            needs.validate-active-baseline.outputs.runtime_required == 'false' ||
-            (
-              needs.validate-active-baseline.outputs.runtime_required == 'true' &&
-              needs.validate-baseline-runtime-proof.result == 'success'
-            )
-          )
-        )
-      )
+      (inputs.mode == 'deploy' ||
+       (inputs.mode == 'recovery-deploy' &&
+        needs.validate-recovery-baseline.result == 'success' &&
+        needs.validate-recovery-baseline.outputs.cumulative_no_op == 'true' &&
+        needs.validate-recovery-baseline.outputs.runtime_required == 'true') ||
+       (inputs.mode == 'baseline-reconcile' && inputs.no_backup_noop_only != true &&
+        needs.validate-active-baseline.result == 'success' &&
+        needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
+        (needs.validate-active-baseline.outputs.runtime_required == 'false' ||
+         (needs.validate-active-baseline.outputs.runtime_required == 'true' &&
+          needs.validate-baseline-runtime-proof.result == 'success'))))
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 215
     permissions:
       actions: read
       contents: read
@@ -5388,19 +5390,17 @@ jobs:
       release_archive_path: ${{ steps.sealed_handoff.outputs.candidate_archive_path }}
       release_archive_sha256: ${{ steps.sealed_handoff.outputs.candidate_archive_sha256 }}
       release_slug: ${{ steps.sealed_handoff.outputs.candidate_release_slug }}
-      handoff_artifact_id: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
-      handoff_artifact_digest: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
+      handoff_artifact_id: ${{ steps.authority.outputs.handoff_artifact_id }}
+      handoff_artifact_digest: ${{ steps.authority.outputs.handoff_artifact_digest }}
+      security_digest: ${{ steps.authority.outputs.security_digest }}
       archive_origins_json: ${{ steps.sealed_handoff.outputs.origins_json }}
       artifact_id: ${{ steps.candidate_gate.outputs.artifact_id }}
       artifact_digest: ${{ steps.candidate_gate.outputs.artifact_digest }}
     env:
       TARGET_SHA: ${{ github.sha }}
       WORKFLOW_MODE: ${{ inputs.mode }}
-      CANDIDATE_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}
-      CANDIDATE_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest }}
       CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
       CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
-      SECURITY_PROVENANCE_DIGEST: ${{ needs.validate-security-provenance.outputs.security_digest }}
       BASELINE_RUNTIME_PROOF_DIGEST: ${{ needs.validate-baseline-runtime-proof.outputs.proof_receipt_digest }}
       BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}
       CANDIDATE_DATABASE_URL: postgresql+asyncpg://platform_candidate:candidate-ci-only-password@127.0.0.1:5432/platformdb_test
@@ -5413,6 +5413,18 @@ jobs:
           path: target-source
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Require exact reviewed acceptance source before setup
+        env:
+          EXPECTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          test "$GITHUB_SHA" = "$TARGET_SHA"
+          test "$EXPECTED_WORKFLOW_SHA" = "$TARGET_SHA"
+          test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
+          test -z "$(git -C target-source status --porcelain=v1 --untracked-files=all)"
 
       - name: Set up exact candidate runtimes
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -5455,14 +5467,30 @@ jobs:
           python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
           printf 'CANDIDATE_PREP role=target phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
+      - name: Wait for the successful exact sealer and its authenticated outputs
+        id: authority
+        timeout-minutes: 141
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
+          git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_candidate_acceptance_handoff.py" wait \
+            --mode "$WORKFLOW_MODE" \
+            --github-output "$GITHUB_OUTPUT" --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --target-sha "$TARGET_SHA"
+
       - name: Authenticate sealed inputs independently for target acceptance
         id: sealed_handoff
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
-          INPUT_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
-          EXPECTED_ARCHIVE_ORIGINS_JSON: ${{ needs.seal-candidate-acceptance-inputs.outputs.archive_origins_json }}
+          INPUT_ARTIFACT_ID: ${{ steps.authority.outputs.handoff_artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ steps.authority.outputs.handoff_artifact_digest }}
+          CANDIDATE_ARTIFACT_ID: ${{ steps.authority.outputs.candidate_artifact_id }}
+          CANDIDATE_ARTIFACT_DIGEST: ${{ steps.authority.outputs.candidate_artifact_digest }}
+          EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}
         run: |
           set -euo pipefail
           umask 077
@@ -5484,19 +5512,20 @@ jobs:
             --target-sha "$TARGET_SHA" \
             --candidate-artifact-id "$CANDIDATE_ARTIFACT_ID" \
             --candidate-artifact-digest "$CANDIDATE_ARTIFACT_DIGEST" \
-            --expected-origins "$EXPECTED_ARCHIVE_ORIGINS_JSON"
+            --expected-origins-sha256 "$EXPECTED_ARCHIVE_ORIGINS_SHA256"
 
       - name: Run full journeys against the immutable candidate artifact
         id: candidate_gate
         shell: bash
         env:
-          PLATFORM_CANDIDATE_ARTIFACT_ID: ${{ env.CANDIDATE_ARTIFACT_ID }}
+          SECURITY_PROVENANCE_DIGEST: ${{ steps.authority.outputs.security_digest }}
+          PLATFORM_CANDIDATE_ARTIFACT_ID: ${{ steps.sealed_handoff.outputs.candidate_outer_artifact_id }}
           PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.sealed_handoff.outputs.candidate_outer_artifact_digest }}
           PLATFORM_CANDIDATE_SOURCE_SHA: ${{ env.TARGET_SHA }}
           PLATFORM_CANDIDATE_RELEASE_SLUG: ${{ steps.sealed_handoff.outputs.candidate_release_slug }}
           PLATFORM_CANDIDATE_CLASSIFIER_RUN_ID: ${{ env.CLASSIFIER_RUN_ID }}
           PLATFORM_CANDIDATE_CLASSIFIER_RUN_ATTEMPT: ${{ env.CLASSIFIER_RUN_ATTEMPT }}
-          PLATFORM_CANDIDATE_SECURITY_PROVENANCE_DIGEST: ${{ env.SECURITY_PROVENANCE_DIGEST }}
+          PLATFORM_CANDIDATE_SECURITY_PROVENANCE_DIGEST: ${{ steps.authority.outputs.security_digest }}
           PLATFORM_CANDIDATE_BASELINE_RUNTIME_PROOF_DIGEST: ${{ env.BASELINE_RUNTIME_PROOF_DIGEST }}
           PLATFORM_CANDIDATE_ARCHIVE_PATH: ${{ steps.sealed_handoff.outputs.candidate_archive_path }}
           PLATFORM_CANDIDATE_ARCHIVE_SHA256: ${{ steps.sealed_handoff.outputs.candidate_archive_sha256 }}
@@ -5573,22 +5602,31 @@ jobs:
   baseline-candidate-acceptance:
     name: Exact baseline journeys and migration compatibility
     needs:
-      - seal-candidate-acceptance-inputs
-      - validate-security-provenance
-      - validate-baseline-runtime-proof
+      - validate-dispatch
+      - validate-classifier
+      - host-capability-preflight
+      - validate-recovery-baseline
       - validate-active-baseline
+      - validate-baseline-runtime-proof
     if: >-
-      always() && !cancelled() && needs.seal-candidate-acceptance-inputs.result == 'success' &&
+      always() && !cancelled() &&
+      needs.validate-dispatch.result == 'success' &&
+      needs.validate-classifier.result == 'success' &&
+      needs.host-capability-preflight.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
-      (inputs.mode == 'deploy' || inputs.mode == 'recovery-deploy' ||
+      (inputs.mode == 'deploy' ||
+       (inputs.mode == 'recovery-deploy' &&
+        needs.validate-recovery-baseline.result == 'success' &&
+        needs.validate-recovery-baseline.outputs.cumulative_no_op == 'true' &&
+        needs.validate-recovery-baseline.outputs.runtime_required == 'true') ||
        (inputs.mode == 'baseline-reconcile' && inputs.no_backup_noop_only != true &&
+        needs.validate-active-baseline.result == 'success' &&
         needs.validate-active-baseline.outputs.cumulative_no_op == 'false' &&
-        needs.validate-security-provenance.result == 'success' &&
         (needs.validate-active-baseline.outputs.runtime_required == 'false' ||
          (needs.validate-active-baseline.outputs.runtime_required == 'true' &&
           needs.validate-baseline-runtime-proof.result == 'success'))))
     runs-on: ubuntu-24.04
-    timeout-minutes: 210
+    timeout-minutes: 350
     permissions:
       actions: read
       contents: read
@@ -5629,18 +5667,15 @@ jobs:
       receipt_artifact_id: ${{ steps.publish_baseline_receipt.outputs.artifact-id }}
       receipt_artifact_digest: ${{ steps.publish_baseline_receipt.outputs.artifact-digest }}
       compatibility_receipt_sha256: ${{ steps.compatibility.outputs.receipt_sha256 }}
+      handoff_artifact_id: ${{ steps.authority.outputs.handoff_artifact_id }}
+      handoff_artifact_digest: ${{ steps.authority.outputs.handoff_artifact_digest }}
+      security_digest: ${{ steps.authority.outputs.security_digest }}
       archive_origins_json: ${{ steps.handoff.outputs.origins_json }}
     env:
       TARGET_SHA: ${{ github.sha }}
       WORKFLOW_MODE: ${{ inputs.mode }}
-      INPUT_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
-      INPUT_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
-      EXPECTED_ARCHIVE_ORIGINS_JSON: ${{ needs.seal-candidate-acceptance-inputs.outputs.archive_origins_json }}
-      CANDIDATE_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}
-      CANDIDATE_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest }}
       CLASSIFIER_RUN_ID: ${{ inputs.classifier_run_id || github.run_id }}
       CLASSIFIER_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt || github.run_attempt }}
-      SECURITY_PROVENANCE_DIGEST: ${{ needs.validate-security-provenance.outputs.security_digest }}
       BASELINE_RUNTIME_PROOF_DIGEST: ${{ needs.validate-baseline-runtime-proof.outputs.proof_receipt_digest }}
       BASELINE_RUNTIME_REQUIRED: ${{ needs.validate-active-baseline.outputs.runtime_required }}
     steps:
@@ -5651,6 +5686,18 @@ jobs:
           path: target-source
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Require exact reviewed acceptance source before setup
+        env:
+          EXPECTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
+          test "$GITHUB_REF" = "refs/heads/dev"
+          test "$GITHUB_SHA" = "$TARGET_SHA"
+          test "$EXPECTED_WORKFLOW_SHA" = "$TARGET_SHA"
+          test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
+          test -z "$(git -C target-source status --porcelain=v1 --untracked-files=all)"
 
       - name: Set up exact candidate runtimes
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -5693,11 +5740,30 @@ jobs:
           python3 "$GITHUB_WORKSPACE/target-source/platform/tools/platform_playwright_apt_scope.py" -- --install-ubuntu-packages libnss3-tools
           printf 'CANDIDATE_PREP role=baseline phase=nss_tools event=finish utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
+      - name: Wait for the successful exact sealer and its authenticated outputs
+        id: authority
+        timeout-minutes: 141
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
+          git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_candidate_acceptance_handoff.py" wait \
+            --mode "$WORKFLOW_MODE" \
+            --github-output "$GITHUB_OUTPUT" --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --target-sha "$TARGET_SHA"
+
       - name: Authenticate sealed inputs independently for baseline acceptance
         id: handoff
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_ARTIFACT_ID: ${{ steps.authority.outputs.handoff_artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ steps.authority.outputs.handoff_artifact_digest }}
+          CANDIDATE_ARTIFACT_ID: ${{ steps.authority.outputs.candidate_artifact_id }}
+          CANDIDATE_ARTIFACT_DIGEST: ${{ steps.authority.outputs.candidate_artifact_digest }}
+          EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}
         run: |
           set -euo pipefail
           umask 077
@@ -5719,7 +5785,7 @@ jobs:
             --target-sha "$TARGET_SHA" \
             --candidate-artifact-id "$CANDIDATE_ARTIFACT_ID" \
             --candidate-artifact-digest "$CANDIDATE_ARTIFACT_DIGEST" \
-            --expected-origins "$EXPECTED_ARCHIVE_ORIGINS_JSON"
+            --expected-origins-sha256 "$EXPECTED_ARCHIVE_ORIGINS_SHA256"
 
       - name: Revalidate original GitHub release artifact identities
         shell: bash
@@ -5826,6 +5892,7 @@ jobs:
         id: baseline_gate
         shell: bash
         env:
+          SECURITY_PROVENANCE_DIGEST: ${{ steps.authority.outputs.security_digest }}
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
           CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive_path }}
@@ -5997,6 +6064,8 @@ jobs:
   candidate-acceptance:
     name: Candidate acceptance required gate
     needs:
+      - seal-candidate-acceptance-inputs
+      - validate-security-provenance
       - target-candidate-acceptance
       - baseline-candidate-acceptance
       - validate-active-baseline
@@ -6005,6 +6074,8 @@ jobs:
     permissions: {}
     if: >-
       always() && !cancelled() &&
+      needs.seal-candidate-acceptance-inputs.result == 'success' &&
+      needs.validate-security-provenance.result == 'success' &&
       ((inputs.mode == 'deploy' && needs.target-candidate-acceptance.result == 'success' &&
         needs.baseline-candidate-acceptance.result == 'success') ||
        (inputs.mode == 'recovery-deploy' && needs.target-candidate-acceptance.result == 'success' &&
@@ -6029,10 +6100,36 @@ jobs:
         env:
           TARGET_RESULT: ${{ needs.target-candidate-acceptance.result }}
           BASELINE_RESULT: ${{ needs.baseline-candidate-acceptance.result }}
+          BUNDLE_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}
+          ORIGINS: ${{ needs.seal-candidate-acceptance-inputs.outputs.archive_origins_json }}
+          CANDIDATE_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}
+          CANDIDATE_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest }}
+          SECURITY_DIGEST: ${{ needs.validate-security-provenance.outputs.security_digest }}
+          TARGET_BUNDLE_ID: ${{ needs.target-candidate-acceptance.outputs.handoff_artifact_id }}
+          TARGET_BUNDLE_DIGEST: ${{ needs.target-candidate-acceptance.outputs.handoff_artifact_digest }}
+          TARGET_ORIGINS: ${{ needs.target-candidate-acceptance.outputs.archive_origins_json }}
+          TARGET_ID: ${{ needs.target-candidate-acceptance.outputs.artifact_id }}
+          TARGET_DIGEST: ${{ needs.target-candidate-acceptance.outputs.artifact_digest }}
+          TARGET_SECURITY: ${{ needs.target-candidate-acceptance.outputs.security_digest }}
+          BASELINE_BUNDLE_ID: ${{ needs.baseline-candidate-acceptance.outputs.handoff_artifact_id }}
+          BASELINE_BUNDLE_DIGEST: ${{ needs.baseline-candidate-acceptance.outputs.handoff_artifact_digest }}
+          BASELINE_ORIGINS: ${{ needs.baseline-candidate-acceptance.outputs.archive_origins_json }}
+          BASELINE_SECURITY: ${{ needs.baseline-candidate-acceptance.outputs.security_digest }}
         run: |
           set -euo pipefail
           test "$TARGET_RESULT" = success
           test "$BASELINE_RESULT" = success
+          test "$TARGET_ID" = "${CANDIDATE_ID:?}"
+          test "$TARGET_DIGEST" = "${CANDIDATE_DIGEST:?}"
+          test "$TARGET_BUNDLE_ID" = "${BUNDLE_ID:?}"
+          test "$BASELINE_BUNDLE_ID" = "$BUNDLE_ID"
+          test "$TARGET_BUNDLE_DIGEST" = "${BUNDLE_DIGEST:?}"
+          test "$BASELINE_BUNDLE_DIGEST" = "$BUNDLE_DIGEST"
+          test "$TARGET_ORIGINS" = "${ORIGINS:?}"
+          test "$BASELINE_ORIGINS" = "$ORIGINS"
+          test "$TARGET_SECURITY" = "${SECURITY_DIGEST:?}"
+          test "$BASELINE_SECURITY" = "$SECURITY_DIGEST"
           printf '%s\n' 'Exact target and baseline candidate acceptance passed.'
 
   # This environment-approved job consumes only the exact handoff and the

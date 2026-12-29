@@ -3284,7 +3284,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("platformdb_candidate", target + baseline)
         self.assertIn("--role baseline", baseline)
         self.assertIn("--role baseline", self.source)
-        self.assertIn("seal-candidate-acceptance-inputs", baseline)
+        self.assertIn('platform_candidate_acceptance_handoff.py" wait', baseline)
         self.assertNotIn("needs.target-candidate-acceptance.result", baseline)
 
     def test_playwright_apt_scope_is_closed_signed_and_sandbox_traversable(self) -> None:
@@ -5322,7 +5322,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
     def test_baseline_schema_compatibility_runs_e_then_p_then_e_on_one_database(self) -> None:
         baseline = _job_block(self.source, "baseline-candidate-acceptance")
-        self.assertIn("timeout-minutes: 210", baseline)
+        self.assertIn("timeout-minutes: 350", baseline)  # 210 minutes plus bounded sealer wait
         self.assertIn("PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}", baseline)
         self.assertIn(
             "PLATFORM_CANDIDATE_REDIS_BASELINE_SERVICE_ID: ${{ job.services.redis_baseline.id }}",
@@ -5458,11 +5458,11 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             seal,
         )
         self.assertIn(
-            "needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id",
+            "steps.authority.outputs.candidate_artifact_id",
             target,
         )
         self.assertIn(
-            "needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_digest",
+            "steps.authority.outputs.candidate_artifact_digest",
             target,
         )
         self.assertNotIn("Verify and safely materialize the exact release artifact", target)
@@ -5921,10 +5921,15 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         )
         for label, overrides, expected in sealer_mode_cases:
             with self.subTest(sealer_mode=label):
+                values = {**common_values, **overrides}
                 self.assertEqual(
                     expected,
-                    _evaluate_workflow_if(sealer_if, {**common_values, **overrides}),
+                    _evaluate_workflow_if(sealer_if, values),
                 )
+                # The build and provenance result are intentionally unknown at setup time.
+                setup = expected or label in ("deploy without exact artifact", "failed security provenance")
+                self.assertEqual(setup, _evaluate_workflow_if(target_if, values))
+                self.assertEqual(setup, _evaluate_workflow_if(baseline_if, values))
 
         for provenance_result in ("failure", "skipped"):
             security_failure_values = {
@@ -5933,13 +5938,14 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 "needs.validate-active-baseline.outputs.runtime_required": "false",
                 "needs.validate-baseline-runtime-proof.result": "skipped",
                 "needs.validate-security-provenance.result": provenance_result,
-                "needs.target-candidate-acceptance.result": "skipped",
-                "needs.baseline-candidate-acceptance.result": "skipped",
+                "needs.target-candidate-acceptance.result": "success",
+                "needs.baseline-candidate-acceptance.result": "success",
                 "needs.candidate-acceptance.result": "skipped",
             }
             with self.subTest(security_provenance_result=provenance_result):
-                self.assertFalse(_evaluate_workflow_if(target_if, security_failure_values))
-                self.assertFalse(_evaluate_workflow_if(baseline_if, security_failure_values))
+                self.assertTrue(_evaluate_workflow_if(target_if, security_failure_values))
+                self.assertTrue(_evaluate_workflow_if(baseline_if, security_failure_values))
+                self.assertFalse(_evaluate_workflow_if(sealer_if, security_failure_values))
                 self.assertFalse(_evaluate_workflow_if(aggregate_if, security_failure_values))
                 self.assertFalse(_evaluate_workflow_if(production_if, security_failure_values))
 
@@ -5950,13 +5956,13 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 "needs.validate-active-baseline.outputs.cumulative_no_op": "false",
                 "needs.validate-active-baseline.outputs.runtime_required": "false",
                 "needs.validate-baseline-runtime-proof.result": "skipped",
-                "needs.target-candidate-acceptance.result": "skipped",
-                "needs.baseline-candidate-acceptance.result": "skipped",
+                "needs.target-candidate-acceptance.result": "success",
+                "needs.baseline-candidate-acceptance.result": "success",
                 "needs.candidate-acceptance.result": "skipped",
             }
             with self.subTest(sealer_result=sealer_result):
-                self.assertFalse(_evaluate_workflow_if(target_if, sealer_failure_values))
-                self.assertFalse(_evaluate_workflow_if(baseline_if, sealer_failure_values))
+                self.assertTrue(_evaluate_workflow_if(target_if, sealer_failure_values))
+                self.assertTrue(_evaluate_workflow_if(baseline_if, sealer_failure_values))
                 self.assertFalse(_evaluate_workflow_if(aggregate_if, sealer_failure_values))
                 self.assertFalse(_evaluate_workflow_if(production_if, sealer_failure_values))
 

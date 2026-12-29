@@ -7888,26 +7888,23 @@ raise SystemExit(module.main(["host-capabilities"]))
             job["name"]: {**job, "conclusion": "success" if job["name"] in successes else "skipped"}
             for job in jobs
         }
-        for gate, prefix, first, second in (
-            ("backend", "Backend privileged ephemeral contour", "recovery-boundaries", "remaining"),
-            ("web-hermetic", "Web hermetic smoke", "desktop-mobile", "wide-tablet"),
-        ):
+        for gate, shards, placeholder in candidate.MATRIX_JOBS:
             if gate not in gates:
-                placeholder = prefix + " (${{ matrix.shard }})"
-                row = rows.pop(f"{prefix} ({first})")
-                rows.pop(f"{prefix} ({second})")
+                row = rows[min(shards)]
+                for name in shards:
+                    rows.pop(name)
                 rows[placeholder] = {**row, "name": placeholder, "steps": []}
         return list(rows.values())
 
-    def _assert_pr_matrix_jobs(self, path, context, jobs, summary):
+    def _assert_pr_matrix_jobs(self, path, context, jobs, summary, workflow):
         docs = self._project_pr_jobs(jobs, ci_classifier.DOCS_ONLY_GATE_IDS)
         web = self._project_pr_jobs(jobs, ci_classifier.WEB_PR_GATE_IDS)
-        self.assertEqual((len(docs), len(web), len(jobs)), (22, 23, 24))
+        self.assertEqual((len(docs), len(web), len(jobs)), (22, 23, 26))
 
         def verify(rows, gates=ci_classifier.DOCS_ONLY_GATE_IDS):
             path.write_text(json.dumps({"total_count": len(rows), "jobs": rows}), encoding="utf-8")
             if gates == candidate.FULL_GATE_IDS:
-                candidate.verify_jobs(path, context, summary)
+                candidate.verify_jobs(path, context, summary, workflow_path=workflow)
             else:
                 candidate._validate_disposition_jobs(path, context, expected_gates=gates)
 
@@ -7921,7 +7918,7 @@ raise SystemExit(module.main(["host-capabilities"]))
             row = next(item for item in docs if item["name"] == placeholder)
             others = [item for item in docs if item["name"] != placeholder]
             shards = [{**item, "conclusion": "skipped"} for item in jobs if item["name"].startswith(prefix)]
-            self.assertEqual(len(shards), 2)
+            self.assertEqual(len(shards), 4 if prefix.startswith("Backend") else 2)
             for change in (
                 {"conclusion": "success"}, {"steps": [{}]}, {"steps": None}, {"run_id": 9002},
                 {"run_attempt": 3}, {"head_sha": context.tested_merge_sha}, {"id": others[0]["id"]},
@@ -7946,6 +7943,68 @@ raise SystemExit(module.main(["host-capabilities"]))
                     [{**item, "conclusion": "skipped"} if item["name"] == required else item for item in web],
                     ci_classifier.WEB_PR_GATE_IDS,
                 )
+
+    def _assert_full_matrix_source_binding(self, path, workflow, context, jobs, summary):
+        def metadata(raw):
+            return {
+                "type": "file",
+                "path": candidate.SECURITY_WORKFLOW_PATH,
+                "url": (
+                    f"https://api.github.com/repos/{candidate.REPOSITORY}/contents/"
+                    f"{candidate.SECURITY_WORKFLOW_PATH}?ref={context.tested_merge_sha}"
+                ),
+                "encoding": "base64",
+                "sha": hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest(),
+                "size": len(raw),
+                "content": base64.encodebytes(raw).decode("ascii"),
+            }
+
+        def verify(rows, source):
+            workflow.write_text(json.dumps(source), encoding="utf-8")
+            path.write_text(json.dumps({"total_count": len(rows), "jobs": rows}), encoding="utf-8")
+            candidate.verify_jobs(path, context, summary, workflow_path=workflow)
+
+        raw = (REPO_ROOT / candidate.SECURITY_WORKFLOW_PATH).read_bytes()
+        old = metadata(raw)
+        new = metadata(raw.replace(
+            b"shard: [recovery-boundaries, remaining]",
+            b"shard: [recovery-first, recovery-second, rollback-restore, remaining]",
+        ))
+        previous = [job for job in jobs if job["name"] not in candidate.BACKEND_SHARDS]
+        previous.extend(
+            {**jobs[0], "name": name, "id": index, "conclusion": "success"}
+            for index, name in enumerate(sorted(candidate.TWO_SHARD_BACKEND), 101)
+        )
+        self.assertEqual(len(previous), 24)
+        verify(previous, old)
+        verify(jobs, new)
+        workflow.unlink()
+        with self.assertRaises(candidate.CandidateError):
+            candidate.verify_jobs(path, context, summary, workflow_path=workflow)
+        for rows, source in ((previous, new), (jobs, old), (jobs[:-1], new), (previous[:-1], old)):
+            with self.assertRaises(candidate.CandidateError):
+                verify(rows, source)
+        for index, job in enumerate(jobs):
+            if job["name"] not in candidate.BACKEND_SHARDS:
+                continue
+            for change in (
+                {"conclusion": "skipped"}, {"name": previous[-2]["name"]},
+                {"name": "unknown"}, {"id": next(row["id"] for row in jobs if row != job)},
+            ):
+                modified = [*jobs]
+                modified[index] = {**job, **change}
+                with self.subTest(shard=job["name"], change=change), self.assertRaises(candidate.CandidateError):
+                    verify(modified, new)
+        for source in (old, new):
+            for change in (
+                {"url": source["url"].replace(context.tested_merge_sha, context.original_source_head_sha)},
+                {"encoding": "raw"}, {"type": "symlink"}, {"path": "other.yml"},
+                {"size": True}, {"sha": "0" * 40}, {"content": "%%%"},
+                metadata(b"invalid workflow"),
+            ):
+                with self.assertRaises(candidate.CandidateError):
+                    verify(previous if source is old else jobs, {**source, **change})
+        workflow.write_text(json.dumps(new), encoding="utf-8")
 
     def test_candidate_jobs_and_final_summary_are_closed_and_successful(self) -> None:
         context = candidate.RunContext(
@@ -8013,9 +8072,11 @@ raise SystemExit(module.main(["host-capabilities"]))
         self.assertTrue(candidate.PR_ALWAYS_SKIPPED_JOB_NAMES.issubset(candidate.EXPECTED_JOB_NAMES))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "jobs.json"
-            self._assert_pr_matrix_jobs(path, context, jobs, summary)
+            workflow = Path(temporary) / "security-workflow.json"
+            self._assert_full_matrix_source_binding(path, workflow, context, jobs, summary)
+            self._assert_pr_matrix_jobs(path, context, jobs, summary, workflow)
             path.write_text(json.dumps({"total_count": len(jobs), "jobs": jobs}), encoding="utf-8")
-            candidate.verify_jobs(path, context, summary)
+            candidate.verify_jobs(path, context, summary, workflow_path=workflow)
             for name in sorted(candidate.PR_ALWAYS_SKIPPED_JOB_NAMES):
                 changed_jobs = [
                     {**job, "conclusion": "success"} if job["name"] == name else job
@@ -8024,7 +8085,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                 path.write_text(json.dumps({"total_count": len(changed_jobs), "jobs": changed_jobs}), encoding="utf-8")
                 with self.subTest(unexpected_pr_job=name):
                     with self.assertRaises(candidate.CandidateError):
-                        candidate.verify_jobs(path, context, summary)
+                        candidate.verify_jobs(path, context, summary, workflow_path=workflow)
             for label, changed in (
                 ("extra-job", {**jobs[0], "name": "attacker-job"}),
                 ("failed-required", {**jobs[0], "conclusion": "failure"}),
@@ -8034,7 +8095,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                 path.write_text(json.dumps({"total_count": len(bad_jobs), "jobs": bad_jobs}), encoding="utf-8")
                 with self.subTest(label=label):
                     with self.assertRaises(candidate.CandidateError):
-                        candidate.verify_jobs(path, context, summary)
+                        candidate.verify_jobs(path, context, summary, workflow_path=workflow)
             for label, field, value in (
                 ("deployable", "deployable", True),
                 ("wrong-class", "class", "docs-only"),
@@ -8062,7 +8123,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                 path.write_text(json.dumps({"total_count": len(bad_jobs), "jobs": bad_jobs}), encoding="utf-8")
                 with self.subTest(job_identity=label):
                     with self.assertRaises(candidate.CandidateError):
-                        candidate.verify_jobs(path, context, summary)
+                        candidate.verify_jobs(path, context, summary, workflow_path=workflow)
 
             split_summary = {
                 **summary,
@@ -8123,7 +8184,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                 json.dumps({"total_count": len(real_runtime_jobs), "jobs": real_runtime_jobs}),
                 encoding="utf-8",
             )
-            candidate.verify_jobs(path, context, real_runtime_summary)
+            candidate.verify_jobs(path, context, real_runtime_summary, workflow_path=workflow)
             for label, changed_summary, changed_jobs, summary_is_valid in (
                 (
                     "runtime-required-but-skipped",
@@ -8154,7 +8215,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                         encoding="utf-8",
                     )
                     with self.assertRaises(candidate.CandidateError):
-                        candidate.verify_jobs(path, context, changed_summary)
+                        candidate.verify_jobs(path, context, changed_summary, workflow_path=workflow)
             for label, changed in (
                 ("arbitrary-tested-sha", {**summary, "tested_sha": "9" * 40}),
                 ("source-as-tested-sha", {**summary, "tested_sha": context.original_source_head_sha}),
@@ -8456,6 +8517,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                 candidate.verify_security_run(
                     context_path, jobs_path, summary_metadata, summary_archive,
                     route_metadata, route_archive,
+                    workflow_path=workflow,
                     expected_summary_artifact_id="123", expected_route_artifact_id="124",
                     output=root / "security-evidence.json", github_output=output,
                 )
@@ -8478,6 +8540,7 @@ raise SystemExit(module.main(["host-capabilities"]))
                     candidate.verify_security_run(
                         context_path, jobs_path, summary_metadata, summary_archive,
                         route_metadata, route_archive,
+                        workflow_path=workflow,
                         expected_summary_artifact_id="123", expected_route_artifact_id="124",
                         output=root / "security-evidence.json", github_output=output,
                     )
@@ -8878,6 +8941,9 @@ raise SystemExit(module.main(["host-capabilities"]))
         self.assertIn("github.event.workflow_run.pull_requests[0].number", workflow)
         exact_jobs_endpoint = "/attempts/$SECURITY_RUN_ATTEMPT/jobs?per_page=100&page=1"
         self.assertIn(exact_jobs_endpoint, workflow)
+        self.assertIn("TESTED_MERGE_SHA: ${{ steps.context.outputs.tested_merge_sha }}", workflow)
+        self.assertIn("/contents/.github/workflows/platform-security.yml?ref=$TESTED_MERGE_SHA", workflow)
+        self.assertIn('--security-workflow "$RUNNER_TEMP/platform-host-tools-security-workflow.json"', workflow)
         self.assertNotIn("actions/runs/$SECURITY_RUN_ID/jobs?filter=latest", workflow)
         self.assertNotIn("actions/runs/$SECURITY_RUN_ID/pull_requests", workflow)
         self.assertIn("actions: read", workflow)

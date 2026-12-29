@@ -11,8 +11,10 @@ from collections.abc import Callable
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 
 
@@ -23,6 +25,23 @@ MAX_BUNDLE_INPUT_BYTES = 2 * MAX_RELEASE_ARCHIVE_BYTES + MAX_ORIGIN_DESCRIPTOR_B
 MAX_ARTIFACT_BYTES = MAX_BUNDLE_INPUT_BYTES + MAX_BUNDLE_ZIP_OVERHEAD_BYTES
 MAX_METADATA_BYTES = 256 * 1024
 MAX_RELEASE_JSON_BYTES = 65_536
+SEALER_JOB = "Verify and seal exact target and baseline archives"
+SECURITY_JOB = "Validate exact security provenance"
+DEPLOY_BUILD_JOB = "Build deploy-only immutable release artifact in CI"
+OTHER_BUILD_JOB = "Build immutable release artifact in CI"
+SEALER_WAIT_SECONDS = 140 * 60  # Build (45), provenance (15), seal (75), scheduling (5).
+SEALER_STEPS = {
+    "Sealed handoff": re.compile(
+        r"(?P<handoff_artifact_id>[1-9][0-9]{0,31}) "
+        r"(?P<handoff_artifact_digest>(?:sha256:)?[0-9a-f]{64})"
+    ),
+    "Sealed candidate": re.compile(
+        r"(?P<candidate_artifact_id>[1-9][0-9]{0,31}) "
+        r"(?P<candidate_artifact_digest>sha256:[0-9a-f]{64})"
+    ),
+    "Sealed origins": re.compile(r"(?P<origins_sha256>[0-9a-f]{64})"),
+    "Sealed security": re.compile(r"(?P<security_digest>[0-9a-f]{64})"),
+}
 ORIGIN_FIELDS = {
     "source_sha",
     "release_slug",
@@ -82,6 +101,119 @@ def _required_input(
 
 def _is_raw_or_prefixed_sha256(value: str) -> bool:
     return _is_sha(value.removeprefix("sha256:"))
+
+
+def _sealer_outputs(
+    payload: object, *, run_id: str, attempt: str, target_sha: str, mode: str
+) -> dict[str, str] | None:
+    """Return only successful, output-bound steps from this attempt's unique sealer."""
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    if (
+        not isinstance(jobs, list)
+        or type(payload.get("total_count")) is not int
+        or payload["total_count"] != len(jobs)
+        or not 1 <= len(jobs) <= 100
+    ):
+        raise HandoffError("attempt job inventory is incomplete")
+    seen: set[int] = set()
+    build = DEPLOY_BUILD_JOB if mode == "deploy" else OTHER_BUILD_JOB
+    required = (build, SECURITY_JOB, SEALER_JOB)
+    evidence = {}
+    for job in jobs:
+        if (
+            not isinstance(job, dict)
+            or type(job.get("id")) is not int
+            or job["id"] <= 0
+            or job["id"] in seen
+            or not isinstance(job.get("name"), str)
+        ):
+            raise HandoffError("attempt job identity is invalid")
+        seen.add(job["id"])
+        name = job["name"]
+        if not name.startswith(required):
+            continue
+        if name not in required or name in evidence:
+            raise HandoffError("required job is ambiguous")
+        if (
+            type(job.get("run_id")) is not int or job["run_id"] != int(run_id)
+            or type(job.get("run_attempt")) is not int or job["run_attempt"] != int(attempt)
+            or job.get("head_sha") != target_sha
+        ):
+            raise HandoffError("required job belongs to a different workflow attempt")
+        evidence[name] = job
+        if (
+            job.get("status") in ("queued", "waiting", "pending", "in_progress", "requested")
+            and job.get("conclusion") is None
+        ):
+            continue
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            raise HandoffError("build, provenance or sealing did not succeed")
+    if any(name not in evidence or evidence[name]["status"] != "completed" for name in required):
+        return None
+    steps = evidence[SEALER_JOB].get("steps")
+    if not isinstance(steps, list) or not all(
+        isinstance(step, dict) and isinstance(step.get("name"), str) for step in steps
+    ):
+        raise HandoffError("sealer steps are unavailable")
+    outputs: dict[str, str] = {}
+    for prefix, pattern in SEALER_STEPS.items():
+        matches = [step for step in steps if step["name"].startswith(prefix)]
+        if (
+            len(matches) != 1
+            or matches[0].get("status") != "completed"
+            or matches[0].get("conclusion") != "success"
+            or not matches[0]["name"].startswith(prefix + " ")
+        ):
+            raise HandoffError("sealer output step is missing, failed or ambiguous")
+        match = pattern.fullmatch(matches[0]["name"][len(prefix) + 1:])
+        if match is None:
+            raise HandoffError("sealer output is malformed")
+        outputs.update(match.groupdict())
+    return outputs
+
+
+def wait(args: argparse.Namespace) -> None:
+    if not (_positive_decimal(args.run_id) and _positive_decimal(args.attempt)
+            and _is_sha(args.target_sha, 40)):
+        raise HandoffError("invalid workflow attempt identity")
+    endpoint = (
+        f"repos/StrayForest/old_sparky/actions/runs/{args.run_id}/attempts/"
+        f"{args.attempt}/jobs?per_page=100"
+    )
+    started = time.monotonic()
+    deadline = started + SEALER_WAIT_SECONDS
+    transient_errors = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = subprocess.run(
+                ["gh", "api", "--method", "GET", endpoint],
+                capture_output=True, check=True, timeout=min(20, remaining),
+            )
+            payload = json.loads(response.stdout, object_pairs_hook=_unique_object)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and not re.search(
+                rb"\(HTTP 50[234]\)\s*$", exc.stderr or b""
+            ):
+                raise HandoffError("attempt job request failed") from None
+            transient_errors += 1
+            if transient_errors > 2:
+                raise HandoffError("attempt job request retry limit exceeded") from None
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+            continue
+        except (OSError, ValueError):
+            raise HandoffError("attempt job inventory unavailable") from None
+        outputs = _sealer_outputs(
+            payload, run_id=args.run_id, attempt=args.attempt,
+            target_sha=args.target_sha, mode=args.mode,
+        )
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if outputs is not None:
+            _write_outputs(Path(args.github_output), outputs)
+            return
+        time.sleep(min(10 if now - started < 300 else 30, deadline - now))
+    raise HandoffError("timed out waiting for the exact sealer")
 
 
 def _validate_bundle_size_budget(
@@ -220,10 +352,11 @@ def _validate_release_manifest(archive_path: Path, origin: dict[str, str]) -> No
         raise HandoffError("release archive manifest identity differs from its origin")
 
 
-def _validate_origins(raw: bytes, expected_origins: str, target_sha: str) -> dict[str, dict[str, str]]:
+def _validate_origins(raw: bytes, expected_sha256: str, target_sha: str) -> dict[str, dict[str, str]]:
+    if not _is_sha(expected_sha256) or hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise HandoffError("sealed archive origins differ from the trusted sealer output")
     try:
         value = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_object)
-        expected = json.loads(expected_origins, object_pairs_hook=_unique_object)
     except (UnicodeError, json.JSONDecodeError, HandoffError):
         raise HandoffError("sealed archive origins are malformed") from None
     try:
@@ -232,7 +365,6 @@ def _validate_origins(raw: bytes, expected_origins: str, target_sha: str) -> dic
         raise HandoffError("sealed archive origins are not canonical JSON") from None
     if (
         raw != canonical
-        or value != expected
         or not isinstance(value, dict)
         or set(value) != ORIGIN_KEYS
         or type(value.get("schema_version")) is not int
@@ -249,7 +381,7 @@ def _validate_origins(raw: bytes, expected_origins: str, target_sha: str) -> dic
 def _extract_bundle(
     zip_path: Path,
     destination: Path,
-    expected_origins: str,
+    expected_origins_sha256: str,
     target_sha: str,
 ) -> tuple[dict[str, dict[str, str]], Path]:
     try:
@@ -273,7 +405,7 @@ def _extract_bundle(
             if origins_info is None or origins_info.file_size > MAX_ORIGIN_DESCRIPTOR_BYTES:
                 raise HandoffError("sealed artifact origin descriptor is missing or oversized")
             origins_raw = bundle.read(origins_info)
-            origins = _validate_origins(origins_raw, expected_origins, target_sha)
+            origins = _validate_origins(origins_raw, expected_origins_sha256, target_sha)
             expected_members = {
                 "origins.json",
                 f"{origins['baseline']['release_slug']}.tar.gz",
@@ -379,7 +511,7 @@ def verify(args: argparse.Namespace) -> None:
         zip_path=Path(args.zip),
     )
     origins, destination = _extract_bundle(
-        Path(args.zip), Path(args.destination), args.expected_origins, target_sha
+        Path(args.zip), Path(args.destination), args.expected_origins_sha256, target_sha
     )
     candidate = origins["candidate"]
     if (
@@ -390,7 +522,6 @@ def verify(args: argparse.Namespace) -> None:
         or candidate["release_slug"] != f"gha-{run_id}-{attempt}-{target_sha[:12]}"
     ):
         raise HandoffError("candidate origin differs from the exact production build output")
-    output = Path(args.github_output)
     output_values = {
         "origins_json": json.dumps(
             {"schema_version": 1, **origins}, sort_keys=True, separators=(",", ":")
@@ -410,6 +541,10 @@ def verify(args: argparse.Namespace) -> None:
                 f"{prefix}_source_sha": origin["source_sha"],
             }
         )
+    _write_outputs(Path(args.github_output), output_values)
+
+
+def _write_outputs(output: Path, output_values: dict[str, str]) -> None:
     try:
         with output.open("a", encoding="utf-8") as stream:
             for key, value in output_values.items():
@@ -421,20 +556,21 @@ def verify(args: argparse.Namespace) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+    wait_parser = subparsers.add_parser("wait")
+    wait_parser.add_argument("--mode", required=True, choices=("deploy", "baseline-reconcile", "recovery-deploy"))
     verify_parser = subparsers.add_parser("verify")
+    for command in (wait_parser, verify_parser):
+        for name in ("github-output", "run-id", "attempt", "target-sha"):
+            command.add_argument(f"--{name}", required=True)
     for name in (
         "artifact-id",
         "artifact-digest",
         "metadata",
         "zip",
         "destination",
-        "github-output",
-        "run-id",
-        "attempt",
-        "target-sha",
         "candidate-artifact-id",
         "candidate-artifact-digest",
-        "expected-origins",
+        "expected-origins-sha256",
     ):
         verify_parser.add_argument(f"--{name}", required=True)
     return parser
@@ -443,7 +579,10 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        verify(args)
+        if args.command == "wait":
+            wait(args)
+        else:
+            verify(args)
     except HandoffError as exc:
         print(f"Candidate acceptance handoff rejected: {exc}.", file=sys.stderr)
         return 2

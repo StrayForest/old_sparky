@@ -623,16 +623,19 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         )
         for consumer in (target, baseline):
             for binding in (
-                "- seal-candidate-acceptance-inputs",
-                "INPUT_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_id }}",
-                "INPUT_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs.handoff_artifact_digest }}",
-                "CANDIDATE_ARTIFACT_ID: ${{ needs.seal-candidate-acceptance-inputs.outputs.candidate_artifact_id }}",
-                "CANDIDATE_ARTIFACT_DIGEST: ${{ needs.seal-candidate-acceptance-inputs.outputs."
-                "candidate_artifact_digest }}",
-                "EXPECTED_ARCHIVE_ORIGINS_JSON: ${{ needs.seal-candidate-acceptance-inputs.outputs."
-                "archive_origins_json }}",
+                'platform_candidate_acceptance_handoff.py" wait',
+                'platform_candidate_acceptance_handoff.py" verify',
+                "INPUT_ARTIFACT_ID: ${{ steps.authority.outputs.handoff_artifact_id }}",
+                "INPUT_ARTIFACT_DIGEST: ${{ steps.authority.outputs.handoff_artifact_digest }}",
+                "CANDIDATE_ARTIFACT_ID: ${{ steps.authority.outputs.candidate_artifact_id }}",
+                "CANDIDATE_ARTIFACT_DIGEST: ${{ steps.authority.outputs.candidate_artifact_digest }}",
+                "EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}",
             ):
                 self.assertIn(binding, consumer)
+        aggregate = workflow_job(workflow, "candidate-acceptance")
+        for field in ("handoff_artifact_id", "handoff_artifact_digest", "archive_origins_json",
+                      "candidate_artifact_id", "candidate_artifact_digest"):
+            self.assertIn(f"needs.seal-candidate-acceptance-inputs.outputs.{field}", aggregate)
 
     def test_expired_E_fallback_second_consumer_cli_requires_exact_handoff(self) -> None:
         candidate_sha = "ef0fdce0decc0bbcda14525dc77384a5ae177b32"

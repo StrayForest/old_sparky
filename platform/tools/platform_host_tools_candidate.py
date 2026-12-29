@@ -12,6 +12,7 @@ by :mod:`platform_host_tools_bundle`.
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -222,9 +223,18 @@ FULL_GATE_IDS: tuple[str, ...] = (
     "verification-contract",
 )
 
+# During the matrix rollout only the reviewed two-runner workflow at M may
+# supply the previous job inventory. Never infer the inventory from job rows.
+TWO_SHARD_WORKFLOW_SHA256 = "ca65600ee17644d761d7709367720c1def0b3a8cb06969b390f8c2e42e734e46"
+TWO_SHARD_BACKEND = frozenset({
+    "Backend privileged ephemeral contour (recovery-boundaries)",
+    "Backend privileged ephemeral contour (remaining)",
+})
 # GitHub reports a disabled matrix as one literal job with no steps.
 BACKEND_SHARDS = frozenset({
-    "Backend privileged ephemeral contour (recovery-boundaries)",
+    "Backend privileged ephemeral contour (recovery-first)",
+    "Backend privileged ephemeral contour (recovery-second)",
+    "Backend privileged ephemeral contour (rollback-restore)",
     "Backend privileged ephemeral contour (remaining)",
 })
 WEB_SMOKE_SHARDS = frozenset({
@@ -1566,10 +1576,46 @@ def _validate_pr_run_proof(
         raise CandidateError("security final summary reused-source PR proof is invalid")
 
 
+def _tested_backend_shards(path: Path, context: RunContext) -> frozenset[str]:
+    """Bind the full job inventory to GitHub's data-only workflow blob at M."""
+    data = _object(_read_json(path, description="tested workflow"), "tested workflow")
+    url = (
+        f"https://api.github.com/repos/{REPOSITORY}/contents/{SECURITY_WORKFLOW_PATH}"
+        f"?ref={context.tested_merge_sha}"
+    )
+    if (
+        data.get("type") != "file"
+        or data.get("path") != SECURITY_WORKFLOW_PATH
+        or data.get("url") != url
+        or data.get("encoding") != "base64"
+        or type(data.get("size")) is not int
+        or not 0 < data["size"] <= MAX_JSON_BYTES
+    ):
+        raise CandidateError("tested workflow metadata is invalid")
+    encoded = _text(data.get("content"), "tested workflow content")
+    try:
+        raw = base64.b64decode(encoded.replace("\n", ""), validate=True)
+        text = raw.decode("utf-8")
+    except ValueError as exc:
+        raise CandidateError("tested workflow encoding is invalid") from exc
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw, usedforsecurity=False)
+    if (
+        len(raw) != data["size"]
+        or data.get("sha") != blob.hexdigest()
+        or not text.startswith(f"name: {SECURITY_WORKFLOW_NAME}\n")
+        or "\njobs:\n" not in text
+    ):
+        raise CandidateError("tested workflow blob identity is invalid")
+    if hashlib.sha256(raw).hexdigest() == TWO_SHARD_WORKFLOW_SHA256:
+        return TWO_SHARD_BACKEND
+    return BACKEND_SHARDS
+
+
 def _read_security_jobs(
     jobs_path: Path, context: RunContext, *, expected_gates: Sequence[str] = FULL_GATE_IDS,
+    backend_shards: frozenset[str] = BACKEND_SHARDS,
 ) -> dict[str, Mapping[str, object]]:
-    expected_names = set(EXPECTED_JOB_NAMES)
+    expected_names = set((EXPECTED_JOB_NAMES - BACKEND_SHARDS) | backend_shards)
     placeholders = set()
     for gate, shards, placeholder in MATRIX_JOBS:
         if gate not in expected_gates:
@@ -1763,9 +1809,12 @@ def classify_security_disposition(
     return disposition
 
 
-def verify_jobs(jobs_path: Path, context: RunContext, summary: Mapping[str, object]) -> None:
-    by_name = _read_security_jobs(jobs_path, context)
-    for name in REQUIRED_SUCCESS_JOB_NAMES:
+def verify_jobs(
+    jobs_path: Path, context: RunContext, summary: Mapping[str, object], *, workflow_path: Path,
+) -> None:
+    shards = _tested_backend_shards(workflow_path, context)
+    by_name = _read_security_jobs(jobs_path, context, backend_shards=shards)
+    for name in (REQUIRED_SUCCESS_JOB_NAMES - BACKEND_SHARDS) | shards:
         if by_name[name].get("conclusion") != "success":
             raise CandidateError("required security job did not succeed")
     for name in CONDITIONAL_JOB_NAMES:
@@ -1791,6 +1840,7 @@ def verify_security_run(
     route_metadata_path: Path,
     route_archive_path: Path,
     *,
+    workflow_path: Path,
     expected_summary_artifact_id: str,
     expected_route_artifact_id: str,
     output: Path,
@@ -1804,7 +1854,7 @@ def verify_security_run(
         expected_artifact_id=expected_summary_artifact_id,
     )
     summary = _object(summary_result["summary"], "security summary")
-    verify_jobs(jobs_path, context, summary)
+    verify_jobs(jobs_path, context, summary, workflow_path=workflow_path)
     route_result = verify_route_artifact(
         context_path,
         route_metadata_path,
@@ -2318,6 +2368,7 @@ def _parser() -> argparse.ArgumentParser:
     security = sub.add_parser("verify-security")
     security.add_argument("--context", required=True, type=Path)
     security.add_argument("--jobs", required=True, type=Path)
+    security.add_argument("--security-workflow", required=True, type=Path)
     security.add_argument("--summary-metadata", required=True, type=Path)
     security.add_argument("--summary-archive", required=True, type=Path)
     security.add_argument("--summary-artifact-id", required=True)
@@ -2430,6 +2481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.summary_archive,
                 args.route_metadata,
                 args.route_archive,
+                workflow_path=args.security_workflow,
                 expected_summary_artifact_id=args.summary_artifact_id,
                 expected_route_artifact_id=args.route_artifact_id,
                 output=args.output,
