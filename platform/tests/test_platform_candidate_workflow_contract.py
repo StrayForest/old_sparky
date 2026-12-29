@@ -3774,6 +3774,10 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "BASELINE_PREDECESSOR_PROOF_JSON: ${{ needs.host-capability-preflight.outputs.predecessor_proof_json }}",
             sealer,
         )
+        self.assertIn(
+            "P12_PREDECESSOR_RECOVERY_BINDING_JSON: ${{ needs.host-capability-preflight.outputs.p12_recovery_binding_json }}",
+            sealer,
+        )
         materializer_shell = (
             REPOSITORY_ROOT / "platform/tools/platform_candidate_baseline_materializer.sh"
         ).read_text(encoding="utf-8")
@@ -4099,10 +4103,44 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn('"50444038280", "1", "f39fc992c2b7279b4debf162111f9e2db16dad27"', f39_materialization_branch)
         self.assertIn('"gha-50444038280-1-f39fc992c2b7"', f39_materialization_branch)
         self.assertNotIn("expired-E-fallback", f39_materialization_branch)
-        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true || "$baseline_rc7" == true ]]', materializer_shell)
+        self.assertIn('if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true || "$baseline_rc7" == true || "$baseline_ra8b" == true ]]', materializer_shell)
         self.assertIn("platform-incident-active-baseline-f39", host_capability)
         self.assertIn("platform-incident-active-baseline-f39", sealer)
 
+        ra8b_host = _named_step_block(host_capability, "Verify exact active a8b baseline on the live host")
+        ra8b_create = _named_step_block(host_capability, "Create exact a8b predecessor baseline proof")
+        ra8b_publish = _named_step_block(host_capability, "Publish exact a8b predecessor baseline proof")
+        ra8b_verify = _named_step_block(sealer, "Authenticate exact a8b predecessor baseline proof")
+        for step in (ra8b_host, ra8b_verify):
+            self.assertIn("inputs.mode == 'deploy'", step)
+            self.assertIn("github.actor == 'github-actions[bot]'", step)
+            self.assertIn("a8b599d7ce5c342b7433d5d9e35b3835e6631f9f", step)
+            self.assertIn("gha-52417854640-1-a8b599d7ce5c", step)
+        self.assertIn("verify-active-release-from-receipts", ra8b_host)
+        self.assertIn("--expected-run-id 52417854640 --expected-run-attempt 1", ra8b_host)
+        self.assertIn("06f091310f276bcd1cea6a430a3bfad72b49ad74", ra8b_host)
+        self.assertNotIn("GH_TOKEN", ra8b_host)
+        for step in (ra8b_create, ra8b_verify):
+            self.assertNotIn("PROD_SSH_KEY", step)
+            self.assertIn("--incident-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f", step)
+            self.assertIn("--consumer-security-run-id", step)
+            self.assertIn("--consumer-autodeploy-run-id", step)
+        self.assertIn("create-ra8b-proof", ra8b_create)
+        self.assertIn("steps.verify_ra8b_active_baseline_on_host.outcome == 'success'", ra8b_create)
+        self.assertIn("steps.create_ra8b_baseline_proof.outcome == 'success'", ra8b_publish)
+        self.assertIn("verify-ra8b-proof-artifact", ra8b_verify)
+        self.assertIn("steps.verify_ra8b_baseline_proof.outputs.authenticated", baseline_artifact)
+        self.assertIn("steps.verify_ra8b_baseline_proof.outputs.proof_sha256", baseline_artifact)
+        self.assertIn("load_ra8b_predecessor", materializer_source)
+        self.assertIn("ra8b_first_parent_invalid", materializer_source)
+        self.assertIn("a8b predecessor baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn("a8b predecessor baseline archive differs from its authenticated proof", materializer_shell)
+        self.assertIn("retention-days: 1", ra8b_publish)
+        self.assertIn("18100544651", materializer_shell)
+        self.assertIn("RA8B_HOST_DIGESTS", materializer_shell)
+        self.assertIn("needs.host-capability-preflight.outputs.ra8b_baseline_proof_artifact_digest", ra8b_verify)
+        self.assertIn("needs.host-capability-preflight.outputs.ra8b_baseline_proof_artifact_id", ra8b_verify)
+        self.assertNotIn("RA8B_BASELINE_PROOF", production)
         rc7_host = _named_step_block(host_capability, "Verify exact active c7 baseline on the live host")
         rc7_create = _named_step_block(host_capability, "Create exact c7 predecessor baseline proof")
         rc7_publish = _named_step_block(host_capability, "Publish exact c7 predecessor baseline proof")
@@ -4180,6 +4218,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "Authenticate exact incident baseline input proof",
             "Authenticate exact f39 baseline input proof",
             "Authenticate exact 1e61 predecessor baseline proof",
+            "Authenticate exact a8b predecessor baseline proof",
             "Authenticate exact c7 predecessor baseline proof",
             "Authenticate exact 4ed predecessor baseline proof",
             "Authenticate and materialize the original active baseline artifact",
@@ -4329,6 +4368,9 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         sealer_cleanup = _named_step_block(
             sealer, "Remove temporary candidate sealer material"
         )
+        self.assertNotIn("RA8B_BASELINE_PROOF", active_baseline_validator)
+        self.assertIn("platform-incident-active-baseline-ra8b", host_cleanup)
+        self.assertIn("platform-incident-active-baseline-ra8b", sealer_cleanup)
         self.assertIn("platform-incident-active-baseline-e61", host_cleanup)
         self.assertIn("platform-incident-active-baseline-e61", sealer_cleanup)
         self.assertIn(

@@ -1,6 +1,67 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+type Countdown = (now: number) => boolean;
+
+const watched = new Map<Element, Countdown>();
+const nearby = new Set<Element>();
+let observer: IntersectionObserver | undefined;
+let interval: number | undefined;
+
+function syncClock() {
+  if (!document.hidden && nearby.size) {
+    interval ??= window.setInterval(tick, 1000);
+  } else if (interval !== undefined) {
+    window.clearInterval(interval);
+    interval = undefined;
+  }
+}
+
+function tick() {
+  if (!document.hidden) {
+    const now = Date.now();
+    for (const element of nearby) {
+      if (!watched.get(element)?.(now)) {
+        nearby.delete(element);
+        observer?.unobserve(element);
+      }
+    }
+  }
+  syncClock();
+}
+
+function watchCountdown(element: Element, update: Countdown) {
+  if (!update(Date.now())) return;
+  if (!watched.size) {
+    document.addEventListener("visibilitychange", tick);
+    observer = new IntersectionObserver((entries) => {
+      const now = Date.now();
+      for (const entry of entries) {
+        const refresh = watched.get(entry.target);
+        if (!entry.isIntersecting || !refresh) {
+          nearby.delete(entry.target);
+        } else if (refresh(now)) {
+          nearby.add(entry.target);
+        }
+      }
+      syncClock();
+    }, { rootMargin: "240px 0px" });
+  }
+  watched.set(element, update);
+  observer?.observe(element);
+  return () => {
+    observer?.unobserve(element);
+    nearby.delete(element);
+    watched.delete(element);
+    if (!watched.size) {
+      observer?.disconnect();
+      observer = undefined;
+      document.removeEventListener("visibilitychange", tick);
+    }
+    syncClock();
+  };
+}
 
 type TournamentCountdownLabelProps = {
   targetIso?: string | null;
@@ -16,28 +77,26 @@ export function TournamentCountdownLabel({
   elapsedLabel
 }: TournamentCountdownLabelProps) {
   const targetMs = parseTargetMs(targetIso);
+  const label = useRef<HTMLSpanElement>(null);
   const [nowMs, setNowMs] = useState<number | null>(null);
 
   useEffect(() => {
-    if (targetMs === null) {
-      return;
-    }
-
-    const update = () => setNowMs(Date.now());
-    update();
-    const intervalId = window.setInterval(update, 1000);
-    return () => window.clearInterval(intervalId);
+    if (targetMs === null || !label.current) return;
+    return watchCountdown(label.current, (now) => {
+      setNowMs(now);
+      return now < targetMs;
+    });
   }, [targetMs]);
 
   if (targetMs === null) {
     return <span>{fallbackLabel}</span>;
   }
 
-  if (nowMs === null) {
-    return <span suppressHydrationWarning>{prefix} --:--:--</span>;
-  }
-
-  return <span suppressHydrationWarning>{formatCountdownLabel(targetMs, nowMs, prefix, elapsedLabel)}</span>;
+  return (
+    <span ref={label} suppressHydrationWarning>
+      {nowMs === null ? `${prefix} --:--:--` : formatCountdownLabel(targetMs, nowMs, prefix, elapsedLabel)}
+    </span>
+  );
 }
 
 function parseTargetMs(value: string | null | undefined): number | null {

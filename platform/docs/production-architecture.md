@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-28
+- Last reviewed: 2026-12-29
 
 ## Invariants
 
@@ -159,7 +159,7 @@ Nginx passes through `public, max-age=300, stale-while-revalidate=900` only when
 Nginx defaults to `no-store` and always uses it for requests with `Cookie` or `Authorization`, responses with `Set-Cookie` or `Vary`, and `X-CSRF-Token` in either direction. Proxy caching stays off.
 
 For the anonymous, unfiltered first nine tournament cards, each Next.js process shares one in-flight request with a five-second timeout. The fetch omits credentials and bypasses the Next.js data cache.
-The process holds a successful page for 15 seconds. After expiry callers wait for a fresh read. Failures leave the slot empty.
+The process holds a successful page for 15 seconds. After expiry callers wait for a fresh read. Failures leave the slot empty. The browser reuses the initial page and paginates only while its query matches the selected filters and sort. Future registration and start times within 240 px of the viewport share one clock. It stops in hidden tabs and refreshes from wall time when the tab or a label returns to view.
 
 The API validates ranks and decodes the cursor for the selected sort before looking up normalized public filters, sort, limit and cursor in Redis. On a miss one worker reserves the `platform:tournament:list:v1` key for two seconds.
 It releases the database connection before caching the response for five seconds. Only the worker holding the current reservation can publish or remove its marker.

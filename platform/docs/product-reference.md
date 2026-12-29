@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform API and web
-- Last reviewed: 2026-12-28
+- Last reviewed: 2026-12-29
 
 ## Public surface
 
@@ -13,6 +13,10 @@
 - `/privacy` and `/terms`: current public legal documents;
 - `/platform-ops`: Cloudflare Access/MFA-protected and application-protected
   admin UI; application RBAC remains authoritative.
+
+The tournament catalog loads nine cards at a time. Changing the sort or
+filters starts a fresh list. Registration and start countdowns catch up when
+the player scrolls back to a card or returns to the tab.
 
 The product UI is Russian-only. The support recipient is backend configuration:
 its address must not appear in HTML, metadata, `security.txt`, RSC payloads or

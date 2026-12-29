@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TournamentCard } from "@/components/tournaments/tournament-card";
 import { TournamentFilters, type TournamentFiltersValue } from "@/components/tournaments/tournament-filters";
 import { useI18n } from "@/components/i18n-provider";
@@ -19,6 +19,7 @@ const defaultFilters: TournamentFiltersValue = {
   dateSort: "none"
 };
 const tournamentsPerPage = 9;
+const CatalogCard = memo(TournamentCard);
 
 type TournamentListClientProps = {
   initialPage: TournamentPage;
@@ -69,7 +70,7 @@ class TournamentPageQueryCache {
     }
 
     let request = this.inFlight.get(key);
-    if (!request) {
+    if (!request || request.cancelled) {
       const controller = new AbortController();
       const promise = loader(controller.signal);
       const newRequest: InFlightTournamentPage = {
@@ -82,16 +83,14 @@ class TournamentPageQueryCache {
       request = newRequest;
       this.inFlight.set(key, newRequest);
       void promise.then(
-        () => this.finish(key, newRequest),
-        () => this.finish(key, newRequest),
-      );
-      if (cacheResult) {
-        void promise.then((page) => {
-          if (!newRequest.cancelled) {
+        (page) => {
+          this.finish(key, newRequest);
+          if (cacheResult && !newRequest.cancelled) {
             this.setCached(key, page);
           }
-        });
-      }
+        },
+        () => this.finish(key, newRequest),
+      );
     }
 
     const activeRequest = request;
@@ -235,7 +234,7 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
       pageCache,
     )
       .then((nextPage) => {
-        if (activeQueryKey.current !== requestedQueryKey) {
+        if (controller.signal.aborted || activeQueryKey.current !== requestedQueryKey) {
           return;
         }
         setPage(nextPage);
@@ -252,7 +251,7 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
         setPageLoadFailed(true);
       })
       .finally(() => {
-        if (activeQueryKey.current === requestedQueryKey) {
+        if (!controller.signal.aborted && activeQueryKey.current === requestedQueryKey) {
           setIsLoading(false);
         }
       });
@@ -265,7 +264,7 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
   }, []);
 
   const loadMore = useCallback(async () => {
-    if (!page.hasMore || isLoading || isLoadingMore || loadMoreControllerRef.current) {
+    if (activeQueryKey.current !== requestedQueryKey || loadMoreControllerRef.current) {
       return;
     }
 
@@ -281,7 +280,7 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
         controller.signal,
         pageCache,
       );
-      if (activeQueryKey.current !== keyAtRequest) {
+      if (controller.signal.aborted || activeQueryKey.current !== keyAtRequest) {
         return;
       }
       setPage((current) => ({
@@ -300,29 +299,35 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
     } finally {
       if (loadMoreControllerRef.current === controller) {
         loadMoreControllerRef.current = null;
-      }
-      if (activeQueryKey.current === keyAtRequest) {
-        setIsLoadingMore(false);
+        if (!controller.signal.aborted && activeQueryKey.current === keyAtRequest) {
+          setIsLoadingMore(false);
+        }
       }
     }
-  }, [filters.scope, isLoading, isLoadingMore, page.hasMore, page.nextCursor, pageCache, requestQuery, requestedQueryKey, t]);
+  }, [filters.scope, page.nextCursor, pageCache, requestQuery, requestedQueryKey, t]);
 
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !page.hasMore || pageLoadFailed) {
+    // The old page's cursor is invalid even before the loading effect runs.
+    if (!sentinel || requestedQueryKey !== resolvedQueryKey || isLoading
+        || !page.hasMore || pageLoadFailed) {
       return;
     }
+    let active = true;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
+        if (active && entries.some((entry) => entry.isIntersecting)) {
           void loadMore();
         }
       },
       { rootMargin: "240px 0px" }
     );
     observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [loadMore, page.hasMore, pageLoadFailed]);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [isLoading, loadMore, page.hasMore, pageLoadFailed, requestedQueryKey, resolvedQueryKey]);
 
   const emptyMessage = filters.scope === "registered"
     ? t("tournaments.registeredEmpty")
@@ -343,7 +348,7 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
         data-testid="tournaments-grid"
       >
         {!isLoading && !pageLoadFailed ? visibleItems.map((tournament) => (
-          <TournamentCard tournament={tournament} key={tournament.id} />
+          <CatalogCard tournament={tournament} key={tournament.id} />
         )) : null}
         {isLoading ? (
           <div className="empty-state tournament-list-state tournament-list-loading" role="status">

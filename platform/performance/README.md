@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-27
+- Last reviewed: 2026-12-29
 
 [`docs/CURRENT.md`](../docs/CURRENT.md) owns the live production disposition
 and open performance gates. This reference owns profile contracts and detailed
@@ -13,6 +13,29 @@ contracts (schema 2). `tools/platform_load.py` validates, fingerprints and
 dispatches them; `tools/platform_external_load.py` remains the external HTTP
 implementation detail. `tools/platform_load_acceptance.py` owns the shared
 SLO, capacity, spike and stress decisions.
+
+## Tournament catalog browser diagnostic (2026-12-29)
+
+The [catalog clock and pagination](../docs/production-architecture.md#request-and-data-flow)
+were measured in a local production build with headless Chromium 149 at
+1440 × 900. A loopback fixture returned nine cards per page from 10,000
+synthetic tournaments with future registration and start times. Each window
+began 750 ms after scrolling settled. The table shows median renderer
+main-thread task time over two three-second windows at each depth, using
+the DevTools `Performance.getMetrics` delta for `TaskDuration`.
+
+| Loaded cards | Per-label timers at `a8b599d7ce5c` (ms) | Shared clock (ms) |
+| ---: | ---: | ---: |
+| 9 | 70 | 71 |
+| 90 | 1,223 | 135 |
+| 180 | 2,658 | 132 |
+
+At 180 cards the number of active one-second timers fell from 360 to one.
+Layout time fell from 979 to 50 ms per window. Loaded cards still occupy
+the DOM, so appending more pages continues to incur rendering and layout
+work. The first candidate run overlapped a local check. These small samples
+describe browser work on a shared host and establish no production latency
+target.
 
 ## SSR C32 comparison checkpoint (2026-10-29)
 

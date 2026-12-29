@@ -137,3 +137,93 @@ test("public tournament filter pages are cached when the user returns to a query
 
   expect(openRequests).toBe(1);
 });
+
+test("sorting cannot page with the previous cursor when the loading grid collapses", async ({ page }) => {
+  const requests: string[] = [];
+  // Force the intersection between selecting a new sort and receiving its first page.
+  await page.addInitScript(() => {
+    window.IntersectionObserver = class extends IntersectionObserver {
+      constructor(private readonly callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super(callback, options);
+      }
+      override observe(target: Element) {
+        if (target.matches(".tournaments-load-sentinel") && document.querySelector(".date-sort-button.active")) {
+          this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this);
+        } else {
+          super.observe(target);
+        }
+      }
+    };
+  });
+  await page.route("**/api/v1/tournaments?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("date_sort")) {
+      requests.push(params.get("cursor") ?? "first");
+      await route.fulfill({
+        headers: pagedHeaders(),
+        json: [tournament("nearest", "Nearest Cup", "registration_open")]
+      });
+      return;
+    }
+    await route.fulfill({
+      headers: { ...pagedHeaders(), "X-Has-More": "true", "X-Next-Cursor": "previous-order" },
+      json: Array.from({ length: 9 }, (_, i) => tournament(`cup-${i}`, `Open Cup ${i}`, "registration_open"))
+    });
+  });
+  await page.goto("/tournaments");
+  await page.getByTestId("status-filter").selectOption("registration_open");
+  await expect(page.getByTestId("tournament-card")).toHaveCount(9);
+  await page.getByTestId("date-sort-filter").click();
+  await expect(page.getByRole("heading", { name: "Nearest Cup" })).toBeVisible();
+  expect(requests).toEqual(["first"]);
+});
+
+test("a rejected public page reports one error and leaves the next filter usable", async ({ page }) => {
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  await page.route("**/api/v1/tournaments?**", async (route) => {
+    const status = new URL(route.request().url()).searchParams.get("status");
+    await route.fulfill(status === "completed"
+      ? { status: 422, json: { detail: "Invalid tournament cursor." } }
+      : { headers: pagedHeaders(), json: [tournament("open", "Recovered Cup", "registration_open")] });
+  });
+  await page.goto("/tournaments");
+  await page.getByTestId("status-filter").selectOption("completed");
+  await expect(page.getByTestId("tournaments-grid").getByRole("alert")).toBeVisible();
+  await page.getByTestId("status-filter").selectOption("registration_open");
+  await expect(page.getByRole("heading", { name: "Recovered Cup" })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("offscreen countdowns catch up when scrolled into view and expire on time", async ({ page }) => {
+  const start = Date.parse("2030-01-01T10:00:00Z");
+  await page.clock.install({ time: new Date(start) });
+  await page.route("**/api/v1/tournaments?**", async (route) => {
+    const offset = Number(new URL(route.request().url()).searchParams.get("cursor"));
+    await route.fulfill({
+      headers: offset ? pagedHeaders() : { ...pagedHeaders(), "X-Has-More": "true", "X-Next-Cursor": "9" },
+      json: Array.from({ length: 9 }, (_, i) => ({
+        ...tournament(`cup-${offset + i}`, `Clock Cup ${offset + i}`, "registration_open"),
+        registration_closes_at: new Date(start + 60_000).toISOString(),
+        starts_at: new Date(start + 120_000).toISOString()
+      }))
+    });
+  });
+  await page.goto("/tournaments");
+  await page.getByTestId("status-filter").selectOption("registration_open");
+  const cards = page.getByTestId("tournament-card");
+  await expect(cards).toHaveCount(9);
+  const first = cards.first().locator(".timer.registration");
+  await expect(first).toHaveText(/Рег\. открыта 00:00:\d{2}/);
+  await page.getByTestId("tournaments-load-sentinel").scrollIntoViewIfNeeded();
+  await expect(cards).toHaveCount(18);
+  await cards.last().scrollIntoViewIfNeeded();
+  await expect(cards.last()).toBeInViewport();
+  await page.clock.fastForward(65_000);
+  await expect(cards.last().locator(".timer.registration")).toHaveText("Рег. закрыта");
+  await expect(first).toContainText("Рег. открыта");
+  await first.scrollIntoViewIfNeeded();
+  await expect(first).toHaveText("Рег. закрыта");
+  await page.clock.fastForward(60_000);
+  await expect(cards.first().locator(".timer.start")).toHaveText("Турнир начался");
+});

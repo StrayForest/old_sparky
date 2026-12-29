@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, insert, select, update
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
@@ -19,6 +21,7 @@ from apps.platform_api.app.services.deadlock_automation import (
 from apps.platform_api.app.services.profile_read_models import delete_profile_read_model
 from apps.platform_api.app.services.tournament_catalog_read_models import (
     refresh_tournament_list_read_model,
+    refresh_tournament_list_read_models_for_organizer,
 )
 from python_packages.platform_infra.config import get_settings
 from python_packages.platform_infra.db import dispose_engine, session_factory
@@ -86,7 +89,7 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             if tournament_ids:
                 await db_session.execute(
                     update(Tournament)
-                    .where(Tournament.id.in_(tournament_ids))
+                    .where(Tournament.id.in_(tournament_ids), Tournament.banner_asset_id.is_not(None))
                     .values(banner_asset_id=None)
                 )
                 await db_session.execute(
@@ -1148,6 +1151,71 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertIn(supported_slug, mine_slugs)
         self.assertNotIn(legacy_slug, mine_slugs)
 
+        await self._check_large_public_catalog(organizer["user_id"])
+
+    async def _check_large_public_catalog(self, organizer_id: str) -> None:
+        # Together with the original solo card, expose 10,000 public cards.
+        # Leave capacity unset so seeding cards does not seed participant slots.
+        anchor = datetime.now(UTC)
+        async with session_factory()() as db_session:
+            for start in range(0, 9_999, 500):
+                await db_session.execute(
+                    insert(Tournament),
+                    [
+                        {
+                            "organizer_user_id": organizer_id,
+                            "slug": f"{self.prefix}-{i}",
+                            "name": f"{self.prefix}-{i}",
+                            "visibility": "public",
+                            "format_slug": "solo",
+                            "status": "registration_closed" if i % 2 else "registration_open",
+                            "created_at": anchor + timedelta(microseconds=10_000 - i),
+                            # Ties span page boundaries in the nearest-date order.
+                            "starts_at": anchor + timedelta(days=1, minutes=i % 5),
+                        }
+                        for i in range(start, min(start + 500, 9_999))
+                    ],
+                )
+            await db_session.commit()
+        projected = await refresh_tournament_list_read_models_for_organizer(organizer_id)
+        self.assertEqual(projected, 10_001)  # Includes the hidden legacy card.
+
+        guest = await self._new_client()
+        path = "/api/v1/tournaments"
+        # Test mode bypasses the public Redis cache. Keep first and repeat
+        # ASGI round trips in order, outside fixture/validation time.
+        samples: dict[str, list[float]] = {}
+        for order, query, stride in (
+            ("created", {}, 1),
+            ("nearest", {"date_sort": "nearest"}, 5),
+        ):
+            for _ in range(5):
+                params = {"limit": "9", **query}
+                for page in range(2):
+                    started = perf_counter()
+                    response = await guest.get(path, params=params)
+                    elapsed = (perf_counter() - started) * 1000
+                    samples.setdefault(f"{order}_{page + 1}", []).append(round(elapsed, 3))
+                    cards = self._assert_status(response, 200)
+                    self.assertEqual(response.headers["X-Limit"], "9")
+                    self.assertEqual(response.headers["X-Has-More"], "true")
+                    self.assertNotIn("X-Total-Count", response.headers)
+                    self.assertEqual(
+                        [card["slug"] for card in cards],
+                        [f"{self.prefix}-{stride * i}" for i in range(page * 9, page * 9 + 9)],
+                    )
+                    params["cursor"] = response.headers["X-Next-Cursor"]
+            if order == "created":
+                stale = await guest.get(path, params={**params, "date_sort": "nearest"})
+                self.assertEqual(stale.status_code, 422)
+
+        filtered = await guest.get(path, params={"limit": "9", "status": "registration_open"})
+        self.assertEqual(
+            [card["slug"] for card in self._assert_status(filtered, 200)],
+            [f"{self.prefix}-{i}" for i in range(0, 18, 2)],
+        )
+        print("tournament_catalog_10000_asgi_ms", json.dumps(samples, sort_keys=True), flush=True)
+
     async def test_redeem_invite_finds_private_tournament_without_persisting_access(self) -> None:
         organizer = await self._register_user("organizer")
         player = await self._register_user("player")
@@ -1419,20 +1487,22 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
         organizer = await self._register_user("organizer")
         await self._grant_public_creation(organizer["user_id"])
 
-        created = self._assert_status(
-            await organizer["client"].post(
-                "/api/v1/tournaments",
-                json={
-                    "name": f"{self.prefix}-a",
-                    "visibility": "public",
-                    "format_slug": "solo",
-                    "max_participants": 999_999_999,
-                },
-                headers=same_origin_request_headers(organizer["client"]),
-            ),
-            201,
+        headers = same_origin_request_headers(organizer["client"])
+        started = perf_counter()
+        response = await organizer["client"].post(
+            "/api/v1/tournaments",
+            json={
+                "name": f"{self.prefix}-a",
+                "visibility": "public",
+                "format_slug": "solo",
+                "max_participants": 999_999_999,
+            },
+            headers=headers,
         )
+        elapsed_ms = (perf_counter() - started) * 1000
+        created = self._assert_status(response, 201)
         self.assertEqual(created["max_participants"], 999_999_999)
+        print("tournament_create_999999999_asgi_ms", round(elapsed_ms, 3), flush=True)
 
         rejected = await organizer["client"].post(
             "/api/v1/tournaments",
