@@ -3262,6 +3262,15 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   );
   await expect(coverPreview).toHaveCSS("object-fit", "cover");
   await page.getByLabel("Загрузить обложку турнира").setInputFiles({
+    name: "preview.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lq2ZAAAAAElFTkSuQmCC", "base64")
+  });
+  await expect(coverPreview).toHaveCount(1);
+  await expect(coverPreview).toHaveAttribute("src", /^blob:/u);
+  await expect(coverPreview).toHaveCSS("object-fit", "cover");
+  await expect(page.locator(".creation-upload img")).toHaveAttribute("src", (await coverPreview.getAttribute("src"))!);
+  await page.getByLabel("Загрузить обложку турнира").setInputFiles({
     name: "oversized-cover.png",
     mimeType: "image/png",
     buffer: Buffer.alloc(5 * 1024 * 1024 + 1)

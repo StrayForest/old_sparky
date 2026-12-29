@@ -4553,12 +4553,17 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     workflowCheckpoint = "cover_upload";
     const coverPage = await organizer.newPage();
     await withCandidatePageDeparture(coverPage, "navigation", () => coverPage.goto("/tournaments/new"), "cover_upload");
+    const coverPreview = coverPage.locator(".cover-box .cover-preview-image");
+    // A template change proves the form handles input before selecting a file.
+    await coverPage.getByRole("button", { name: "Шаблон 2", exact: true }).click();
+    await expect(coverPreview).toHaveAttribute("src", /tournament-cover-template-2-v1\.webp/u);
     await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
       name: `${marker}-cover.png`,
       mimeType: "image/png",
       buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lq2ZAAAAAElFTkSuQmCC", "base64"),
     });
-    await expect(coverPage.locator(".cover-box .cover-preview-image, .creation-upload img")).toHaveAttribute("src", /^blob:/u);
+    await expect(coverPreview).toHaveAttribute("src", /^blob:/u);
+    await expect(coverPreview).toHaveCSS("object-fit", "cover");
     await withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close(), "cover_upload");
 
     workflowCheckpoint = "profile_edit";

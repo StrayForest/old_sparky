@@ -148,6 +148,10 @@ test("live player completes the accelerated tournament journey through visible c
 
     const coverPage = await organizerContext.newPage();
     await coverPage.goto(`${origin}/tournaments/new`);
+    const coverPreview = coverPage.locator(".cover-box .cover-preview-image");
+    // A template change proves the form handles input before selecting a file.
+    await coverPage.getByRole("button", { name: "Шаблон 2", exact: true }).click();
+    await expect(coverPreview).toHaveAttribute("src", /tournament-cover-template-2-v1\.webp/u);
     await coverPage.getByLabel("Загрузить обложку турнира").setInputFiles({
       name: `${marker}-cover.png`,
       mimeType: "image/png",
@@ -156,7 +160,6 @@ test("live player completes the accelerated tournament journey through visible c
         "base64",
       ),
     });
-    const coverPreview = coverPage.locator(".creation-upload img");
     await expect(coverPreview).toHaveAttribute("src", /^blob:/u);
     await expect(coverPreview).toHaveCSS("object-fit", "cover");
     await coverPage.close();
