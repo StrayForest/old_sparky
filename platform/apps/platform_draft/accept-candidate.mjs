@@ -5,6 +5,8 @@ import { access, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "no
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 
+import { requireCandidateHeroes } from "./candidate-heroes.mjs";
+
 const [bundleArgument, wranglerArgument, runnerTempArgument] = process.argv.slice(2);
 
 if (process.env.GITHUB_ACTIONS !== "true") {
@@ -197,15 +199,7 @@ try {
   const rosterResponse = await fetch(`${baseUrl}/draft/api/heroes`, { signal: AbortSignal.timeout(5000) });
   requireCondition(rosterResponse.status === 200, "Draft candidate hero API failed in local runtime");
   const rosterPayload = await rosterResponse.json();
-  requireCondition(Array.isArray(rosterPayload.heroes) && rosterPayload.heroes.length >= 30, "Draft candidate hero roster is incomplete");
-  const assetNames = new Set(entries.map((entry) => entry.name));
-  for (const hero of rosterPayload.heroes) {
-    if (hero.id === "baba") continue;
-    requireCondition(
-      typeof hero.image === "string" && hero.image.startsWith(`${expectedHeroBase}/`) && assetNames.has(`${hero.id}.webp`),
-      "Draft candidate fallback roster points outside its verified asset prefix"
-    );
-  }
+  requireCandidateHeroes(rosterPayload.heroes, entries, expectedHeroBase);
 
   const createResponse = await fetch(`${baseUrl}/draft/api/rooms`, {
     method: "POST",

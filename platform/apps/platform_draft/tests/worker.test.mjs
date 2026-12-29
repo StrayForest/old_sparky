@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readdir } from "node:fs/promises";
 import test from "node:test";
 
+import { requireCandidateHeroes } from "../candidate-heroes.mjs";
 import worker, { DraftRoom } from "../worker.js";
 import { buildRules } from "../public/draft-core.js";
 import { HERO_CDN_BASE } from "../public/heroes.js";
@@ -166,6 +167,40 @@ test("offline roster preserves room IDs and binds every portrait to its generate
     assert.equal(id, roomIds.get(name) ?? slug);
     assert.equal(image, `${HERO_CDN_BASE}/${slug}.webp`);
   }
+});
+
+test("candidate acceptance binds the complete fallback roster to its unique versioned portraits", async () => {
+  const response = await worker.fetch(new Request("https://old-sparky.com/draft/api/heroes"), makeEnvironment().env);
+  const { heroes } = await response.json();
+  const base = `https://cdn.old-sparky.com/draft/heroes/${"a".repeat(64)}`;
+  const roster = heroes.map((hero) => ({ ...hero, image: hero.image.replace(HERO_CDN_BASE, base) }));
+  const entries = heroes.map(({ name }) => ({
+    name: name.toLowerCase().replaceAll("&", "and").replaceAll(" ", "-") + ".webp"
+  }));
+  requireCandidateHeroes(roster, entries, base);
+
+  const baba = roster.findIndex(({ id }) => id === "baba");
+  const violet = roster.findIndex(({ id }) => id === "artist");
+  const invalid = (candidate, manifest = entries) =>
+    assert.throws(() => requireCandidateHeroes(candidate, manifest, base), /Draft candidate/u);
+
+  invalid(roster.slice(1));
+  invalid([...roster, roster[0]]);
+  invalid(roster.toReversed());
+  invalid(roster.with(baba, roster[violet]));
+  invalid(roster.with(baba, { ...roster[baba], name: "Other" }));
+  invalid(roster.with(violet, { ...roster[violet], id: "violet" }));
+  invalid(roster.with(baba, { ...roster[baba], image: "/api/v1/content/game-assets/heroes/Baba.png" }));
+  invalid(roster.with(violet, { ...roster[violet], image: `${base}/artist.webp` }));
+  invalid(roster.with(baba, { ...roster[baba], image: `${base}/baba.webp?variant=1` }));
+  invalid(roster.with(baba, { ...roster[baba], image: `${HERO_CDN_BASE}/baba.webp` }));
+  const swapped = structuredClone(roster);
+  [swapped[baba].image, swapped[violet].image] = [swapped[violet].image, swapped[baba].image];
+  invalid(swapped);
+  invalid(roster, entries.slice(1));
+  invalid(roster, [...entries, { name: "extra.webp" }]);
+  invalid(roster, entries.with(baba, entries[violet]));
+  invalid(roster, entries.with(violet, { name: "artist.webp" }));
 });
 
 test("game-assets roster is cached, falls back to the last source, and is pinned to new rooms", async () => {

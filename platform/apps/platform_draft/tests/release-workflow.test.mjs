@@ -28,6 +28,7 @@ test("the exact Draft bundle passes local room acceptance before artifact handof
   assert.match(runtimeAcceptanceSource, /GITHUB_ACTIONS !== "true"/u);
   assert.match(runtimeAcceptanceSource, /"dev",\s*"--local"/u);
   assert.match(runtimeAcceptanceSource, /GAME_ASSETS_URL: ""/u);
+  assert.match(runtimeAcceptanceSource, /requireCandidateHeroes\(rosterPayload\.heroes, entries, expectedHeroBase\)/u);
   assert.match(runtimeAcceptanceSource, /method: "POST"/u);
   assert.match(runtimeAcceptanceSource, /Draft candidate room creation response violates its bounded contract/u);
   assert.doesNotMatch(runtimeAcceptanceSource, /"deploy"|"--remote"/u);

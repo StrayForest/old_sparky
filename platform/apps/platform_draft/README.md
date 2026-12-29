@@ -67,9 +67,13 @@ Mutable Draft UI assets are sent with `no-store` cache headers so a previous CDN
 
 Before any Cloudflare write, the release workflow runs the packaged candidate
 through the pinned Wrangler local runtime with local Durable Objects and Static
-Assets. It creates a disposable room in that local runtime and checks the
-room-creation status, room code and bounded captain-token fields. After the
-Worker is activated, the workflow uses read-only GET checks only.
+Assets. With catalog refresh disabled, `/draft/api/heroes` must match all 44
+entries in `public/heroes.js` in order, including Baba. Each ID and name must
+have its own exact portrait URL under the verified manifest digest. Each WebP
+must appear once. If acceptance fails, check the roster against the generated
+filenames and fix the mapping before publishing. The workflow also creates a
+disposable local room and checks the room-creation status, room code and
+bounded captain-token fields. After activation it uses read-only GET checks.
 
 Local development uses Wrangler, for example:
 
