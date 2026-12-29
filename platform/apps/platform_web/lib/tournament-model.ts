@@ -7,12 +7,12 @@ import type {
 } from "@/lib/types";
 import { rankOptions } from "@/lib/deadlock";
 
-export const tournamentStatuses: Array<{ value: TournamentStatus; label: string }> = [
-  { value: "registration_open", label: "Регистрация открыта" },
-  { value: "registration_closed", label: "Регистрация закрыта" },
-  { value: "in_progress", label: "Идет" },
-  { value: "completed", label: "Завершен" },
-  { value: "cancelled", label: "Отменен" }
+export const tournamentStatuses: readonly TournamentStatus[] = [
+  "registration_open",
+  "registration_closed",
+  "in_progress",
+  "completed",
+  "cancelled"
 ];
 
 export const ranks: Rank[] = rankOptions.map((label, index) => ({
@@ -31,10 +31,6 @@ export function sortRanksByStrengthDesc(rankCodes: string[]): string[] {
     }
     return left.localeCompare(right);
   });
-}
-
-export function statusLabel(status: TournamentStatus): string {
-  return tournamentStatuses.find((item) => item.value === status)?.label ?? "Регистрация закрыта";
 }
 
 export function registrationTimerLabel(status: TournamentStatus): string {

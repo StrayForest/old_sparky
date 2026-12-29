@@ -45,7 +45,6 @@ export type TournamentSummary = {
   registrationTimerLabel: string;
   startTimerLabel: string;
   status: TournamentStatus;
-  statusLabel: string;
   visibility: TournamentVisibility;
   bracketType: TournamentFormat;
   theme: string;

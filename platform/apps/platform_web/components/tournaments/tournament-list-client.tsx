@@ -351,12 +351,12 @@ export function TournamentListClient({ initialPage }: TournamentListClientProps)
           <CatalogCard tournament={tournament} key={tournament.id} />
         )) : null}
         {isLoading ? (
-          <div className="empty-state tournament-list-state tournament-list-loading" role="status">
+          <div className="tournament-list-state tournament-list-loading" role="status">
             {t("tournaments.loading")}
           </div>
         ) : null}
         {!isLoading && (pageLoadFailed || visibleItems.length === 0) ? (
-          <div className="empty-state tournament-list-state" role={pageLoadFailed ? "alert" : "status"}>
+          <div className="tournament-list-state" role={pageLoadFailed ? "alert" : "status"}>
             {pageLoadFailed ? error : emptyMessage}
           </div>
         ) : null}

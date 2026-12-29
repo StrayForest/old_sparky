@@ -16,7 +16,6 @@ type TournamentCardProps = {
 
 export function TournamentCard({ tournament, interactive = true }: TournamentCardProps) {
   const coverUrl = tournamentCoverAssetUrl(tournament.coverUrl);
-  const statusClassName = tournament.status.replaceAll("_", "-");
   const limit = participantLimit(tournament);
   const displayedRanks = sortRanksByStrengthDesc(
     tournament.allowedRanks.length ? tournament.allowedRanks : ranks.map((rank) => rank.code)
@@ -36,12 +35,6 @@ export function TournamentCard({ tournament, interactive = true }: TournamentCar
           fallbackUrl={coverUrl}
           sizes="(max-width: 700px) 100vw, 560px"
         />
-        <span
-          className={`badge status tournament-status-${statusClassName}`}
-          data-testid="tournament-status-badge"
-        >
-          {tournament.statusLabel}
-        </span>
       </div>
 
       <div className="card-body">
@@ -85,7 +78,7 @@ export function TournamentCard({ tournament, interactive = true }: TournamentCar
 
         <div className="ranks-section">
           <div className="ranks-label">Допустимые ранги</div>
-          <div className="ranks-row">
+          <div className={displayedRanks.length === ranks.length ? "ranks-row full-set" : "ranks-row"}>
             {displayedRanks.map((rank) => (
               <CspImage
                 alt=""

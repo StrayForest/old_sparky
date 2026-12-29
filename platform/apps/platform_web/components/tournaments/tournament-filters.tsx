@@ -50,7 +50,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
       : t("tournaments.dateSort");
 
   return (
-    <div className="filters-panel" aria-label={t("tournaments.filters")}>
+    <div className="filters-panel" role="group" aria-label={t("tournaments.filters")}>
       <label className="filter-field">
         <span className="filter-control">
           <span className="left">
@@ -70,7 +70,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
       <label className="filter-field">
         <span className="filter-control select-control">
           <select
-            className="filter-select"
+            className={value.status === "all" ? "filter-select" : "filter-select changed"}
             data-testid="status-filter"
             value={value.status}
             onChange={(event) => updateSelect(event, { status: event.target.value as TournamentStatus | "all" })}
@@ -78,7 +78,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
           >
             <option value="all">{t("tournaments.statusFilter")}</option>
             {tournamentStatuses.map((status) => (
-              <option value={status.value} key={status.value}>{enumLabel(status.value)}</option>
+              <option value={status} key={status}>{enumLabel(status)}</option>
             ))}
           </select>
           <ChevronDown size={17} aria-hidden="true" />
@@ -88,7 +88,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
         <span className="filter-control select-control has-leading-icon">
           <Star size={17} aria-hidden="true" />
           <select
-            className="filter-select"
+            className={value.rank === "all" ? "filter-select" : "filter-select changed"}
             data-testid="rank-filter"
             value={value.rank}
             onChange={(event) => updateSelect(event, { rank: event.target.value })}
@@ -104,7 +104,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
         <span className="filter-control select-control has-leading-icon">
           <ListFilter size={17} aria-hidden="true" />
           <select
-            className="filter-select"
+            className={value.scope === "all" ? "filter-select" : "filter-select changed"}
             data-testid="tournament-scope-filter"
             value={value.scope}
             onChange={(event) => updateSelect(event, { scope: event.target.value as TournamentScope })}

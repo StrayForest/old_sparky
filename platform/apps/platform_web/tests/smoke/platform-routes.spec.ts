@@ -1408,28 +1408,44 @@ test("status and rank filters operate on typed tournament data", async ({ page }
   await expect(page.getByRole("heading", { name: "Citadel Clash #3" })).toHaveCount(0);
 });
 
-test("tournament filters keep invite and dropdown controls equal while search stays wider", async ({ page }) => {
-  await page.setViewportSize({ width: 1800, height: 1000 });
+test("frameless tournament filters keep every control within the catalog", async ({ page }, testInfo) => {
   await page.goto("/tournaments");
-  await expect(page.getByRole("main").getByTestId("status-filter")).toBeVisible();
+  const filters = page.locator(".filters-panel");
+  await expect(filters).toBeVisible();
+  await expect(filters).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(filters).toHaveCSS("border-top-width", "0px");
+  await expect(filters).toHaveCSS("box-shadow", "none");
+  await expect(filters).toHaveCSS("padding", "0px");
+  await expect(filters).toHaveCSS("gap", "10px");
+  await expect(filters.locator(".filter-control").first()).toHaveCSS("border-top-width", "1px");
 
-  const panelBox = await page.getByRole("main").locator(".filters-panel").boundingBox();
-  const searchBox = await page.getByTestId("tournament-search-filter").locator("..").locator("..").boundingBox();
-  const inviteBox = await page.getByTestId("tournament-invite-code").locator("..").locator("..").boundingBox();
-  const statusBox = await page.getByRole("main").getByTestId("status-filter").locator("..").locator("..").boundingBox();
-  const rankBox = await page.getByRole("main").getByTestId("rank-filter").locator("..").locator("..").boundingBox();
-  const scopeBox = await page.getByRole("main").getByTestId("tournament-scope-filter").locator("..").locator("..").boundingBox();
-  const dateBox = await page.getByRole("main").getByTestId("date-sort-filter").boundingBox();
-
-  expect(searchBox?.width).toBeGreaterThan(statusBox?.width ?? 0);
-  for (const box of [inviteBox, rankBox, scopeBox, dateBox]) {
-    expect(Math.abs((box?.width ?? 0) - (statusBox?.width ?? 0))).toBeLessThanOrEqual(1);
+  const expectedRows: Record<string, number[]> = {
+    desktop: [7],
+    "wide-1300": [3, 4],
+    "tablet-820": [1, 2, 2, 2],
+    "mobile-layout": [1, 1, 1, 1, 1, 1, 1]
+  };
+  const layout = () => filters.evaluate((panel) => {
+    const bounds = panel.getBoundingClientRect();
+    const rows = new Map<number, number>();
+    let contained = true;
+    for (const item of panel.children) {
+      const { left, right, top } = item.getBoundingClientRect();
+      const row = Math.round(top);
+      rows.set(row, (rows.get(row) ?? 0) + 1);
+      contained &&= left >= bounds.left - 1 && right <= bounds.right + 1;
+    }
+    return { contained, rows: Array.from(rows.values()) };
+  });
+  expect(await layout()).toEqual({ contained: true, rows: expectedRows[testInfo.project.name] });
+  await expectNoHorizontalOverflow(page);
+  if (testInfo.project.name === "desktop") {
+    for (const width of [1251, 1101]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await layout()).toEqual({ contained: true, rows: [3, 4] });
+      await expectNoHorizontalOverflow(page);
+    }
   }
-
-  const dateTopGap = (dateBox?.y ?? 0) - (panelBox?.y ?? 0);
-  const dateBottomGap = ((panelBox?.y ?? 0) + (panelBox?.height ?? 0))
-    - ((dateBox?.y ?? 0) + (dateBox?.height ?? 0));
-  expect(Math.abs(dateTopGap - dateBottomGap)).toBeLessThanOrEqual(1);
 });
 
 test("tournament filters and profile actions do not overflow a mobile viewport", async ({ page }) => {
@@ -1456,6 +1472,8 @@ test("mobile empty tournament result is centered vertically", async ({ page }, t
   const grid = page.getByTestId("tournaments-grid");
   const emptyState = grid.locator(".tournament-list-state");
   await expect(emptyState).toHaveText("Турниров пока нет.");
+  await expect(emptyState).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(emptyState).toHaveCSS("border-top-width", "0px");
   await expect(grid).toHaveClass(/tournaments-grid-empty/);
   const centers = await grid.evaluate((element) => {
     const state = element.querySelector(".tournament-list-state")!;
@@ -2026,55 +2044,48 @@ test("tournament card points to a detail route that renders", async ({ page }) =
   const detailsLink = page.getByRole("link", { name: "Открыть турнир: Night Veil Open #5" });
   await expect(detailsLink).toBeVisible();
   await expect(detailsLink).toHaveAttribute("href", "/tournaments/night-veil-open-5");
+  await detailsLink.focus();
+  await expect(detailsLink).toHaveCSS("outline-style", "solid");
   await page.goto("/tournaments/night-veil-open-5");
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5$/, { timeout: 20_000 });
   await expect(page.getByRole("heading", { level: 1, name: "Night Veil Open #5" })).toBeVisible();
+  const detailCard = page.locator(".top-detail-grid").getByTestId("tournament-card");
+  await expect(detailCard.locator(".card-banner")).toHaveText("");
+  await expect(detailCard.locator(".card-timers")).toBeVisible();
 });
 
-test("status badges display labels from status data", async ({ page }) => {
-  await page.goto("/tournaments");
-
-  const open = page.getByTestId("tournament-status-badge").filter({ hasText: "Регистрация открыта" }).first();
-  const closed = page.getByTestId("tournament-status-badge").filter({ hasText: "Регистрация закрыта" }).first();
-  await expect(open).toBeVisible();
-  await expect(closed).toBeVisible();
-  await expect(open).toHaveCSS("background-color", "rgba(20, 83, 65, 0.58)");
-  await expect(closed).toHaveCSS("background-color", "rgba(148, 163, 184, 0.14)");
-  await expect(open).toHaveCSS("box-shadow", /rgba\(74, 222, 128, 0\.16\)/);
-  await expect(closed).toHaveCSS("box-shadow", /rgba\(226, 232, 240, 0\.11\)/);
-  await expect(open).toHaveCSS("position", "absolute");
-  await expect(page.getByTestId("tournament-card").first()).toHaveCSS("border-radius", "0px");
-  for (const badge of [open, closed]) {
-    await expect(badge).toHaveCSS("border-radius", "0px");
-    expect(await badge.evaluate((element) => getComputedStyle(element, "::before").borderRadius)).toBe("50%");
-    const placement = await badge.evaluate((element) => {
-      const badgeBox = element.getBoundingClientRect();
-      const bannerBox = element.parentElement!.getBoundingClientRect();
-      return {
-        top: badgeBox.top - bannerBox.top,
-        right: bannerBox.right - badgeBox.right,
-        insideLeft: badgeBox.left >= bannerBox.left,
-        insideRight: badgeBox.right <= bannerBox.right
-      };
-    });
-    expect(Math.abs(placement.top - 14)).toBeLessThanOrEqual(1);
-    expect(Math.abs(placement.right - 14)).toBeLessThanOrEqual(1);
-    expect(placement.insideLeft).toBe(true);
-    expect(placement.insideRight).toBe(true);
-  }
-
-  await page.evaluate(() => {
-    for (const [status, label] of [["in-progress", "Идет"], ["completed", "Завершен"], ["cancelled", "Отменен"]]) {
-      const badge = document.createElement("span");
-      badge.className = `badge status tournament-status-${status}`;
-      badge.dataset.testStatus = status;
-      badge.textContent = label;
-      document.body.append(badge);
+test("catalog filters every tournament status without adding text to covers", async ({ page }) => {
+  await page.route("**/api/v1/tournaments?**", async (route) => {
+    const status = new URL(route.request().url()).searchParams.get("status");
+    if (!status) {
+      await route.fallback();
+      return;
     }
+    await route.fulfill({
+      json: [{
+        id: `test-${status}`,
+        slug: `test-${status}`,
+        name: `Test ${status}`,
+        organizer_display_name: "Test Organizer",
+        visibility: "public",
+        status,
+        format_slug: "solo",
+        participant_count: 2,
+        max_participants: 64
+      }]
+    });
   });
-  await expect(page.locator('[data-test-status="in-progress"]')).toHaveCSS("background-color", "rgba(30, 82, 139, 0.52)");
-  await expect(page.locator('[data-test-status="completed"]')).toHaveCSS("background-color", "rgba(87, 29, 45, 0.58)");
-  await expect(page.locator('[data-test-status="cancelled"]')).toHaveCSS("background-color", "rgba(87, 29, 45, 0.58)");
+  await page.goto("/tournaments");
+  const statusFilter = page.getByTestId("status-filter");
+  for (const status of ["registration_open", "registration_closed", "in_progress", "completed", "cancelled"]) {
+    await statusFilter.selectOption(status);
+    const card = page.getByRole("link", { name: `Открыть турнир: Test ${status}` });
+    await expect(card).toBeVisible();
+    await expect(card.locator(".card-banner")).toHaveText("");
+    await expect(card.locator(".card-timers")).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Сбросить" }).click();
+  await expect(statusFilter).toHaveValue("all");
 });
 
 test("patch detail keeps objective sections, the upper cover crop, and no source toolbar", async ({ page }) => {
@@ -2320,6 +2331,12 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
   await expect(card).toBeVisible();
   await card.hover();
   await expect(card).toHaveCSS("transform", "none");
+  await expect(card).toHaveCSS("box-shadow", "none");
+  await expect(card).toHaveCSS("border-top-width", "0px");
+  await expect(card).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(card).toHaveCSS("border-radius", "0px");
+  await expect(card.locator(".card-body")).toHaveCSS("background-image", "none");
+  await expect(card.locator(".ranks-row")).toHaveCSS("flex-wrap", "nowrap");
   const cardBox = await card.boundingBox();
   expect(cardBox).not.toBeNull();
   expect(cardBox!.height).toBeLessThanOrEqual(330);

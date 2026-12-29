@@ -18,7 +18,7 @@ export default async function TournamentsPage() {
         title="Deadlock-турниры"
         subtitle="Находите турниры, регистрируйтесь и докажите своё превосходство в мире Deadlock."
       />
-      <main className="main">
+      <main className="main tournament-catalog">
         <TournamentListClient initialPage={initialPage} />
       </main>
     </>

@@ -545,11 +545,6 @@ button {
     gap: 18px;
   }
 
-  .filters-panel {
-    grid-template-columns: minmax(230px, 1fr) repeat(5, minmax(150px, 196px)) 112px;
-    margin-bottom: 22px;
-  }
-
   .filter-control,
   .input,
   .textarea,
@@ -657,15 +652,6 @@ button {
     background:
       radial-gradient(circle at 20% 20%, color-mix(in srgb, var(--org-color, #4da6d9), transparent 60%), transparent 30%),
       linear-gradient(110deg, #071014 0%, #111b17 45%, color-mix(in srgb, var(--logo-color, #d99031), #0a0e0d 72%) 100%);
-  }
-
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    min-height: 28px;
-    padding: 0 12px;
-    font-size: 12px;
-    font-weight: 850;
   }
 
   .status-chip {
@@ -1446,7 +1432,6 @@ button {
     :root { --page-pad: 28px; }
     .nav { gap: 2px; }
     .nav-link { padding: 0 12px; }
-    .filters-panel,
     .tournaments-grid,
     .top-detail-grid,
     .info-grid,
@@ -1744,17 +1729,6 @@ body {
   }
 }
 
-.filters-panel {
-  height: 72px;
-  margin: 0;
-  gap: 14px;
-  align-items: center;
-  padding: 12px 14px;
-  background: rgba(13,14,12,.88);
-  border: 1px solid rgba(171,103,27,.55);
-  border-radius: 0;
-}
-
 .filter-field {
   min-width: 0;
 }
@@ -1835,13 +1809,6 @@ body {
   box-shadow: 0 12px 24px rgba(0,0,0,.35), inset 0 0 0 1px rgba(255,180,60,.025);
   color: inherit;
   text-decoration: none;
-  transition: border-color .16s ease, box-shadow .16s ease;
-}
-
-a.tournament-card:hover,
-a.tournament-card:focus-visible {
-  border-color: rgba(242,182,50,.82);
-  box-shadow: 0 18px 36px rgba(0,0,0,.44), inset 0 0 0 1px rgba(255,180,60,.08);
 }
 
 .card-banner {
@@ -1874,16 +1841,6 @@ a.tournament-card:focus-visible {
   display: block;
   object-fit: cover;
   object-position: center;
-}
-
-.card-banner-cover > .badge {
-  position: absolute;
-  top: 14px;
-  right: 14px;
-  left: auto;
-  z-index: 1;
-  max-width: calc(100% - 28px);
-  white-space: nowrap;
 }
 
 .card-body {
@@ -2102,17 +2059,6 @@ img.rank-icon,
 .progress-muted {
   background: rgba(164,164,164,.14);
   border-color: rgba(180,180,180,.22);
-}
-
-.badge {
-  min-height: 26px;
-  height: 26px;
-  padding: 0 12px;
-  border-radius: 0;
-  font-size: 11px;
-  font-weight: 850;
-  letter-spacing: .03em;
-  text-transform: uppercase;
 }
 
 .registration-open {
@@ -3735,15 +3681,6 @@ img.rank-icon,
 }
 
 @media (max-width: 1660px) {
-  .filters-panel {
-    grid-template-columns: repeat(3, 1fr);
-    width: 100%;
-    height: auto;
-    overflow: visible;
-    gap: 12px 18px;
-    padding: 0;
-  }
-
   .reset-area {
     align-self: stretch;
     height: auto;
@@ -3973,7 +3910,6 @@ img.rank-icon,
     max-width: 100%;
   }
 
-  .filters-panel,
   .bracket-panel,
   .next-panel,
   .captain-banner,

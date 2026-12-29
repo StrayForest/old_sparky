@@ -39,6 +39,15 @@ compatibility layer while structural CSS still consumes it.
   that those cases are responsive coverage; responsive specs remain owned by
   the full viewport matrix.
 
+## Tournament catalog
+
+Keep the filter strip, loading and empty states, and catalog card bodies on
+the page canvas. Keep the individual controls, cover art, and keyboard focus
+visible. Wrap the filters to match the available content width, and keep the
+ranks on one line per card. Expose lifecycle status in the catalog filter.
+Public tournament card covers show the art without a status badge. Keep the
+registration and start countdowns in the card body.
+
 ## Tournament creation
 
 The [creation form](../apps/platform_web/components/tournaments/create-tournament-form.tsx)

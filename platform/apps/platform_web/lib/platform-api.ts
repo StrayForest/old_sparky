@@ -7,8 +7,7 @@ import {
   normalizeVisibility,
   ranks,
   registrationTimerLabel,
-  sortRanksByStrengthDesc,
-  statusLabel
+  sortRanksByStrengthDesc
 } from "@/lib/tournament-model";
 import type {
   Bracket,
@@ -1488,7 +1487,6 @@ function mapTournamentSummary(item: ApiTournamentListItem): TournamentSummary {
     registrationTimerLabel: registrationTimerLabel(status),
     startTimerLabel: formatStartTimerLabel(item.starts_at),
     status,
-    statusLabel: statusLabel(status),
     visibility: normalizeVisibility(item.visibility),
     bracketType: "single_elimination",
     theme: "theme-teal",
