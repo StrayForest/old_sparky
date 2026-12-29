@@ -557,14 +557,18 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
         self.assertIn(
             'if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true '
             '|| "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true '
-            '|| "$baseline_rc7" == true ]]; then\n'
+            '|| "$baseline_rc7" == true || "$baseline_ra8b" == true ]]; then\n'
             '    echo "Exact attested predecessor baseline artifact metadata became unavailable." >&2\n'
             '    exit 1',
             materializer,
         )
-        for selector, label, artifact_id in (("r4ed", "4ed", 17479589395), ("rc7", "c7", 17948730257)):
+        for branch, selector, label, artifact_id in (
+            ("if", "ra8b", "a8b", 18100544651),
+            ("elif", "rc7", "c7", 17948730257),
+            ("elif", "r4ed", "4ed", 17479589395),
+        ):
             with self.subTest(predecessor=label):
-                recovered = materializer.split(f'elif [[ "$baseline_{selector}" == true ]]; then', 1)[1].split(
+                recovered = materializer.split(f'\n{branch} [[ "$baseline_{selector}" == true ]]; then', 1)[1].split(
                     "\nelif ", 1
                 )[0]
                 self.assertIn(f'"${selector}_release_artifact_id" == {artifact_id}', recovered)
@@ -576,11 +580,21 @@ class PlatformReleaseBuildContractTests(unittest.TestCase):
                 self.assertIn(f"pin = {selector.upper()}_PROFILE.release_artifact", metadata)
                 self.assertIn('value.get("expired") is not False', metadata)
                 self.assertIn(f'raise SystemExit("{label} predecessor baseline artifact differs', metadata)
-                self.assertIn(
-                    f'if {selector}_text == "true" and archive_sha != {selector}_archive_sha:\n'
-                    f'    raise SystemExit("{label} predecessor baseline archive differs',
-                    materializer,
-                )
+                if selector == "ra8b":
+                    archive = materializer.split("archive_sha = hashlib.sha256(archive_path.read_bytes())", 1)[1]
+                    self.assertIn(guard, archive)
+                    self.assertIn(
+                        '    if (archive_sha != ra8b_archive_sha or archive_sha != RA8B_HOST_DIGESTS["archive_sha256"]\n'
+                        '            or release_json_sha != RA8B_HOST_DIGESTS["release_json_sha256"]):\n'
+                        '        raise SystemExit("a8b predecessor baseline archive differs',
+                        archive.split(guard, 1)[1].split("\nif ", 1)[0],
+                    )
+                else:
+                    self.assertIn(
+                        f'if {selector}_text == "true" and archive_sha != {selector}_archive_sha:\n'
+                        f'    raise SystemExit("{label} predecessor baseline archive differs',
+                        materializer,
+                    )
         self.assertIn('if role == "baseline" and artifact_id == int("15339066072"):', baseline_identity)
         self.assertIn('if role == "baseline" and value.get("expired") is True:', baseline_identity)
         self.assertIn('fail(role_code, "artifact_expired_or_unknown")', baseline_identity)
