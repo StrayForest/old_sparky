@@ -22,10 +22,14 @@ import stat
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
+
+if TYPE_CHECKING:
+    from sqlalchemy.sql.elements import TextClause
 
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
@@ -1018,6 +1022,17 @@ def _candidate_user_insert_values(
     }
 
 
+def _candidate_player_profile_insert(*, user_id: str, display_name: str) -> TextClause:
+    # Even a Core insert against PlayerProfile.__table__ includes client-side
+    # defaults for visibility flags that do not exist on the baseline schema.
+    from sqlalchemy import text
+
+    return text(
+        "INSERT INTO platform.player_profiles (user_id, display_name) "
+        "VALUES (:user_id, :display_name)"
+    ).bindparams(user_id=user_id, display_name=display_name)
+
+
 def _candidate_redis_url() -> str:
     raw = _required_env("PLATFORM_REDIS_URL")
     parsed = urlsplit(raw)
@@ -1149,7 +1164,7 @@ async def prepare(marker: str, receipt_path: Path) -> None:
     with _prepare_failure_stage("prepare_imports"):
         from sqlalchemy import insert, select
         from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-        from python_packages.platform_infra.models import DeadlockProfile, PlayerProfile, User, UserSession
+        from python_packages.platform_infra.models import DeadlockProfile, User, UserSession
         from python_packages.platform_infra.security import new_session_token, session_token_digest
 
     with _prepare_failure_stage("prepare_request_validation"):
@@ -1252,10 +1267,9 @@ async def prepare(marker: str, receipt_path: Path) -> None:
                             )
                         )
                     )
-                    # The explicit parent INSERT is executed before queuing
-                    # rows that reference its ID, so no mapper-wide User flush
-                    # can target columns absent from the baseline schema.
-                    session.add(PlayerProfile(user_id=user_id, display_name=display_name))
+                    await session.execute(
+                        _candidate_player_profile_insert(user_id=user_id, display_name=display_name)
+                    )
                     session.add(DeadlockProfile(
                         user_id=user_id,
                         rank="Phantom",

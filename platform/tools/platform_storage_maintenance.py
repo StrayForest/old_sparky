@@ -450,8 +450,8 @@ def parse_args() -> argparse.Namespace:
         "--purge-profile-access-cache-after-restore",
         action="store_true",
         help=(
-            "Purge only the fixed v1/v2 tournament profile-access Redis namespaces "
-            "after a database restore, while API and worker are stopped."
+            "Purge v1/v2 tournament profile-access keys and the v1 profile read model "
+            "from Redis after a database restore while API and worker are stopped."
         ),
     )
     parser.add_argument(

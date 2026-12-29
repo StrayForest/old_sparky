@@ -16,6 +16,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.platform_api.app.api.profile_dependencies import get_profile_write_session
 from apps.platform_api.app.api.schemas import (
     DeadlockDreamSlotResponse,
     DeadlockDreamSlotsBulkUpdateRequest,
@@ -23,7 +24,6 @@ from apps.platform_api.app.api.schemas import (
     DeadlockProfileUpdateRequest,
     MediaAcceptedResponse,
     MediaDeleteAcceptedResponse,
-    MediaDescriptorResponse,
     MyProfileResponse,
     ProfileUpdateRequest,
     PublicProfileResponse,
@@ -33,6 +33,12 @@ from apps.platform_api.app.services.tournament_catalog_read_models import (
     refresh_tournament_list_read_models_for_organizer_after_commit,
 )
 from apps.platform_api.app.services.profile_read_models import refresh_profile_read_model
+from apps.platform_api.app.services.profile_workspace import (
+    profile_media_descriptors,
+    public_profile_contacts,
+    serialize_my_profile,
+    update_profile_contacts,
+)
 from apps.platform_api.app.services.user_account_read_models import (
     delete_user_account_read_model,
 )
@@ -41,7 +47,6 @@ from apps.platform_api.app.services.media import (
     api_media_service,
     compatibility_media_url,
     enqueue_media_asset,
-    load_media_descriptors,
     raise_media_http_error,
     upload_file_chunks,
     upload_size_hint,
@@ -61,7 +66,6 @@ from python_packages.platform_infra.media_rate_limit import check_media_upload_r
 from python_packages.platform_infra.models import (
     DeadlockDreamSlot,
     DeadlockProfile,
-    ExternalIdentity,
     PlayerProfile,
     User,
 )
@@ -74,52 +78,22 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-async def _refresh_profile_read_model_after_commit(user_id: str) -> None:
+async def _refresh_profile_read_model_after_commit(
+    user_id: str, *, identity_changed: bool = False,
+) -> None:
     """Refresh the shared profile projection without failing a committed write."""
 
     try:
         await refresh_profile_read_model(user_id)
-        await delete_user_account_read_model(user_id)
-        await refresh_tournament_list_read_models_for_organizer_after_commit(user_id)
+        # Contact and gameplay edits never change account or catalog identity.
+        if identity_changed:
+            await delete_user_account_read_model(user_id)
+            await refresh_tournament_list_read_models_for_organizer_after_commit(user_id)
     except Exception:
         logger.exception(
             "Post-commit profile read-model refresh failed user_id=%s",
             user_id,
         )
-
-
-def serialize_my_profile(
-    profile: PlayerProfile,
-    *,
-    account_email: str | None,
-    avatar_media: MediaDescriptorResponse | None = None,
-    banner_media: MediaDescriptorResponse | None = None,
-    verified_steam_id: str | None = None,
-) -> MyProfileResponse:
-    return MyProfileResponse(
-        user_id=profile.user_id,
-        account_email=account_email,
-        display_name=profile.display_name,
-        handle=profile.handle,
-        avatar_url=compatibility_media_url(
-            avatar_media,
-            preferred_variant="avatar-256",
-        ),
-        banner_url=compatibility_media_url(
-            banner_media,
-            preferred_variant="banner-1920",
-        ),
-        avatar_media=avatar_media,
-        banner_media=banner_media,
-        bio=profile.bio,
-        contact_email=profile.contact_email,
-        region=profile.region,
-        steam_id=verified_steam_id,
-        steam_linked=verified_steam_id is not None,
-        discord_account=profile.discord_account,
-        captain_team_name=profile.captain_team_name,
-        updated_at=profile.updated_at,
-    )
 
 
 async def lock_profile_owner(db_session: AsyncSession, user_id: str) -> None:
@@ -131,33 +105,6 @@ async def lock_profile_owner(db_session: AsyncSession, user_id: str) -> None:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile owner not found.",
         )
-
-
-async def profile_media_descriptors(
-    db_session: AsyncSession,
-    profile: PlayerProfile,
-) -> tuple[MediaDescriptorResponse | None, MediaDescriptorResponse | None]:
-    descriptors = await load_media_descriptors(
-        db_session,
-        (profile.avatar_asset_id, profile.banner_asset_id),
-    )
-    return (
-        descriptors.get(profile.avatar_asset_id) if profile.avatar_asset_id else None,
-        descriptors.get(profile.banner_asset_id) if profile.banner_asset_id else None,
-    )
-
-
-async def verified_steam_id_for_user(
-    db_session: AsyncSession,
-    *,
-    user_id: str,
-) -> str | None:
-    return await db_session.scalar(
-        select(ExternalIdentity.subject).where(
-            ExternalIdentity.user_id == user_id,
-            ExternalIdentity.provider == "steam",
-        )
-    )
 
 
 def serialize_profile_dream_slot(
@@ -224,24 +171,13 @@ async def get_my_profile(
     profile = await db_session.scalar(
         select(PlayerProfile).where(PlayerProfile.user_id == auth_session.user.id)
     )
-    avatar_media, banner_media = await profile_media_descriptors(db_session, profile)
-    verified_steam_id = await verified_steam_id_for_user(
-        db_session,
-        user_id=auth_session.user.id,
-    )
-    return serialize_my_profile(
-        profile,
-        account_email=auth_session.user.email,
-        avatar_media=avatar_media,
-        banner_media=banner_media,
-        verified_steam_id=verified_steam_id,
-    )
+    return await serialize_my_profile(db_session, profile, account_email=auth_session.user.email)
 
 
 @router.put("/me", response_model=MyProfileResponse)
 async def update_my_profile(
     payload: ProfileUpdateRequest,
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> MyProfileResponse:
     await lock_profile_owner(db_session, auth_session.user.id)
@@ -258,8 +194,9 @@ async def update_my_profile(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="display_name cannot be cleared.",
         )
-    if "display_name" in fields_set:
-        profile.display_name = payload.display_name.strip()
+    name_changed = "display_name" in fields_set and profile.display_name != payload.display_name
+    if name_changed:
+        profile.display_name = payload.display_name
         auth_session.user.display_name = profile.display_name
     if "handle" in fields_set:
         profile.handle = payload.handle.strip() if payload.handle else None
@@ -269,8 +206,7 @@ async def update_my_profile(
         profile.contact_email = payload.contact_email.strip() if payload.contact_email else None
     if "region" in fields_set:
         profile.region = payload.region.strip() if payload.region else None
-    if "discord_account" in fields_set:
-        profile.discord_account = payload.discord_account.strip() if payload.discord_account else None
+    update_profile_contacts(profile, payload)
     if "captain_team_name" in fields_set:
         profile.captain_team_name = payload.captain_team_name.strip() if payload.captain_team_name else None
     await write_audit_log(
@@ -279,11 +215,12 @@ async def update_my_profile(
         action="profile.update",
         subject_type="profile",
         subject_id=profile.user_id,
-        payload=payload.model_dump(exclude_unset=True),
+        payload=payload.model_dump(exclude_unset=True, exclude={"discord_account", "telegram_account"}),
     )
     try:
         await db_session.commit()
-        invalidate_user_session_cache(auth_session.user.id)
+        if name_changed:
+            invalidate_user_session_cache(auth_session.user.id)
     except IntegrityError as exc:
         await db_session.rollback()
         if "uq_player_profiles_handle" in str(exc.orig):
@@ -295,20 +232,9 @@ async def update_my_profile(
             status_code=status.HTTP_409_CONFLICT,
             detail="Profile update conflicts with existing data.",
         ) from exc
-    await _refresh_profile_read_model_after_commit(auth_session.user.id)
+    await _refresh_profile_read_model_after_commit(auth_session.user.id, identity_changed=name_changed)
     await db_session.refresh(profile)
-    avatar_media, banner_media = await profile_media_descriptors(db_session, profile)
-    verified_steam_id = await verified_steam_id_for_user(
-        db_session,
-        user_id=auth_session.user.id,
-    )
-    return serialize_my_profile(
-        profile,
-        account_email=auth_session.user.email,
-        avatar_media=avatar_media,
-        banner_media=banner_media,
-        verified_steam_id=verified_steam_id,
-    )
+    return await serialize_my_profile(db_session, profile, account_email=auth_session.user.email)
 
 
 @router.get("/public/{handle}", response_model=PublicProfileResponse)
@@ -327,7 +253,7 @@ async def get_public_profile(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
 
     profile, deadlock_profile = row
-    avatar_media, banner_media = await profile_media_descriptors(db_session, profile)
+    avatar_media, banner_media, team_avatar_media = await profile_media_descriptors(db_session, profile)
     return PublicProfileResponse(
         user_id=profile.user_id,
         display_name=profile.display_name,
@@ -342,15 +268,10 @@ async def get_public_profile(
         ),
         avatar_media=avatar_media,
         banner_media=banner_media,
+        team_avatar_media=team_avatar_media,
         bio=profile.bio,
-        # Email is account/private data and is never exposed by public profiles.
-        contact_email=None,
         region=profile.region,
-        # Auth identities are private account credentials. Public exposure can
-        # be added later only as an explicit profile privacy choice.
-        steam_id=None,
-        steam_linked=False,
-        discord_account=profile.discord_account,
+        **public_profile_contacts(profile),
         captain_team_name=profile.captain_team_name,
         deadlock_profile=(
             DeadlockProfileResponse.model_validate(deadlock_profile)
@@ -421,7 +342,7 @@ async def accept_profile_media_upload(
 async def upload_my_profile_avatar(
     request: Request,
     file: UploadFile = File(...),
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> MediaAcceptedResponse:
     return await accept_profile_media_upload(
@@ -435,6 +356,27 @@ async def upload_my_profile_avatar(
 
 
 @router.post(
+    "/me/team-avatar",
+    response_model=MediaAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def upload_my_profile_team_avatar(
+    request: Request,
+    file: UploadFile = File(...),
+    auth_session=Depends(get_profile_write_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> MediaAcceptedResponse:
+    return await accept_profile_media_upload(
+        request=request,
+        file=file,
+        purpose="profile_team_avatar",
+        audit_action="profile.team_avatar.upload.accepted",
+        auth_session=auth_session,
+        db_session=db_session,
+    )
+
+
+@router.post(
     "/me/banner",
     response_model=MediaAcceptedResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -442,7 +384,7 @@ async def upload_my_profile_avatar(
 async def upload_my_profile_banner(
     request: Request,
     file: UploadFile = File(...),
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> MediaAcceptedResponse:
     return await accept_profile_media_upload(
@@ -479,8 +421,11 @@ async def delete_profile_media(
         owner_id=auth_session.user.id,
         before_commit=audit_unlink,
     )
-    await _refresh_profile_read_model_after_commit(auth_session.user.id)
-    invalidate_user_session_cache(auth_session.user.id)
+    await _refresh_profile_read_model_after_commit(
+        auth_session.user.id, identity_changed=purpose == "profile_avatar",
+    )
+    if purpose == "profile_avatar":
+        invalidate_user_session_cache(auth_session.user.id)
     return MediaDeleteAcceptedResponse(
         asset_id=asset_id,
         status="cleanup_pending" if asset_id else "deleted",
@@ -493,7 +438,7 @@ async def delete_profile_media(
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def delete_my_profile_avatar(
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> MediaDeleteAcceptedResponse:
     return await delete_profile_media(
@@ -505,12 +450,29 @@ async def delete_my_profile_avatar(
 
 
 @router.delete(
+    "/me/team-avatar",
+    response_model=MediaDeleteAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def delete_my_profile_team_avatar(
+    auth_session=Depends(get_profile_write_session),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> MediaDeleteAcceptedResponse:
+    return await delete_profile_media(
+        purpose="profile_team_avatar",
+        audit_action="profile.team_avatar.delete.accepted",
+        auth_session=auth_session,
+        db_session=db_session,
+    )
+
+
+@router.delete(
     "/me/banner",
     response_model=MediaDeleteAcceptedResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def delete_my_profile_banner(
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> MediaDeleteAcceptedResponse:
     return await delete_profile_media(
@@ -537,7 +499,7 @@ async def get_my_deadlock_profile(
 @router.put("/me/deadlock", response_model=DeadlockProfileResponse)
 async def upsert_my_deadlock_profile(
     payload: DeadlockProfileUpdateRequest,
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> DeadlockProfileResponse:
     normalized_roles = normalize_roles(payload.roles)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.platform_api.app.api.profile_dependencies import get_profile_write_session
 from apps.platform_api.app.api.profile_schemas import (
     CaptainProfileResponse,
     CaptainProfileUpdateRequest,
@@ -47,7 +48,7 @@ async def get_my_profile_bootstrap(
 @router.put("/me/captain", response_model=CaptainProfileResponse)
 async def put_my_captain_profile(
     payload: CaptainProfileUpdateRequest,
-    auth_session=Depends(get_authenticated_session),
+    auth_session=Depends(get_profile_write_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> CaptainProfileResponse:
     return await update_captain_profile(

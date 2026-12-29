@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from apps.platform_api.app.main import create_app
 from apps.platform_api.app.services import media as media_service_helpers
 from python_packages.platform_infra.config import get_settings
 from python_packages.platform_infra.db import dispose_engine, session_factory
+from python_packages.platform_infra.media.repository import MediaRepository, VariantRecord
 from python_packages.platform_infra.media.service import MediaService
 from python_packages.platform_infra.media.source_store import MediaSourceStore
 from python_packages.platform_infra.models import (
@@ -31,6 +33,7 @@ from tests.platform_async_case import (
     next_test_asgi_peer,
     same_origin_request_headers,
 )
+from tools.platform_cleanup_live_user_qa import _validate_media_scope
 
 
 class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
@@ -60,7 +63,7 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
                 await db_session.execute(
                     update(PlayerProfile)
                     .where(PlayerProfile.user_id.in_(user_ids))
-                    .values(avatar_asset_id=None, banner_asset_id=None)
+                    .values(avatar_asset_id=None, banner_asset_id=None, team_avatar_asset_id=None)
                 )
                 await db_session.execute(
                     delete(MediaAsset).where(MediaAsset.owner_user_id.in_(user_ids))
@@ -124,7 +127,7 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
                 "subrank": 4,
                 "playtime": "1001-1500",
                 "roles": ["Carry"],
-                "pool": ["Abrams"],
+                "pool": ["Yamato", "Abrams", "The Doorman", "Doorman"],
                 "captain_priority": "neutral",
             },
             headers=same_origin_request_headers(owner),
@@ -137,11 +140,109 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
         payload = response.json()
         self.assertEqual(payload["handle"], handle)
         self.assertEqual(payload["deadlock_profile"]["rank"], "Oracle")
+        self.assertEqual(payload["deadlock_profile"]["pool"], ["Yamato", "Abrams", "The Doorman"])
         self.assertNotIn("contact_email", payload)
         self.assertNotIn("steam_id", payload)
         self.assertNotIn("steam_linked", payload)
         self.assertEqual(payload["discord_account"], "private-discord")
         self.assertEqual(payload["region"], "Private region")
+
+    async def test_contact_opt_out_survives_partial_saves_and_legacy_discord_reads(self) -> None:
+        owner = await self._register("privacy")
+        anonymous = await self._new_client()
+        handle = f"{self.prefix}-privacy"
+        owner_id = (await owner.get("/api/v1/profiles/me")).json()["user_id"]
+        editor = {"X-Profile-Owner": owner_id}
+
+        async def edit(**fields):
+            response = await owner.put(
+                "/api/v1/profiles/me", json=fields, headers=same_origin_request_headers(owner, extra=editor)
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        async def public_contacts():
+            response = await anonymous.get(f"/api/v1/profiles/public/{handle}")
+            self.assertEqual(response.status_code, 200, response.text)
+            public = response.json()
+            for key in ("show_discord", "show_telegram", "hidden_discord_account"):
+                self.assertNotIn(key, public)
+            return public["discord_account"], public["telegram_account"]
+
+        saved = await edit(handle=handle, discord_account=" gamer ", telegram_account=" @player ")
+        self.assertTrue(saved["show_discord"])
+        self.assertTrue(saved["show_telegram"])
+        self.assertEqual(await public_contacts(), ("gamer", "@player"))
+        with patch.object(
+            profile_routes, "refresh_tournament_list_read_models_for_organizer_after_commit"
+        ) as refresh_catalog:
+            await edit(show_discord=False)
+            refresh_catalog.assert_not_awaited()
+        self.assertEqual(await public_contacts(), (None, "@player"))
+        await edit(discord_account="revised", show_telegram=False)
+        await edit(region="EU")
+        self.assertEqual(await public_contacts(), (None, None))
+        for suffix in ("", "/workspace", "/bootstrap"):
+            result = await owner.get(f"/api/v1/profiles/me{suffix}")
+            self.assertEqual(result.status_code, 200, result.text)
+            profile = result.json()["profile"] if suffix else result.json()
+            self.assertEqual(profile["discord_account"], "revised")
+            self.assertEqual(profile["telegram_account"], "@player")
+            self.assertFalse(profile["show_discord"])
+            self.assertFalse(profile["show_telegram"])
+            self.assertNotIn("hidden_discord_account", profile)
+
+        async with session_factory()() as db:
+            row = await db.get(PlayerProfile, saved["user_id"])
+            self.assertIsNone(row.discord_account)
+            self.assertEqual(row.hidden_discord_account, "revised")
+            audits = await db.scalars(select(AuditLog.payload).where(
+                AuditLog.actor_user_id == saved["user_id"], AuditLog.action == "profile.update"
+            ))
+            for payload in audits:
+                self.assertNotIn("discord_account", payload)
+                self.assertNotIn("telegram_account", payload)
+
+        await edit(show_discord=True)
+        self.assertEqual(await public_contacts(), ("revised", None))
+        await edit(show_telegram=True, telegram_account="  ", discord_account=None)
+        self.assertEqual(await public_contacts(), (None, None))
+
+        # A stale tab may retry with a new session's valid CSRF token. None of
+        # the editor mutations may apply to that account, including uploads.
+        other = await self._register("new-session")
+        base = "/api/v1/profiles/me"
+        before = (await other.get(f"{base}/workspace")).json()
+        stale = same_origin_request_headers(other, extra=editor)
+        for suffix, payload in (
+            ("", {"discord_account": "other-player", "show_discord": False}),
+            ("/deadlock", {"rank": "Oracle", "subrank": 4, "playtime": "1001-1500", "roles": ["Carry"]}),
+            ("/captain", {"captain_team_name": "Other", "slots": []}),
+        ):
+            rejected = await other.put(f"{base}{suffix}", json=payload, headers=stale)
+            self.assertEqual(rejected.status_code, 409, rejected.text)
+            self.assertEqual(rejected.json()["detail"], "Profile owner changed. Reload the page before saving.")
+        with patch.object(profile_routes, "api_media_service") as service:
+            for purpose in ("avatar", "banner", "team-avatar"):
+                media = f"{base}/{purpose}"
+                upload = await other.post(
+                    media, files={"file": ("profile.png", b"stale", "image/png")}, headers=stale
+                )
+                self.assertEqual(upload.status_code, 409, upload.text)
+                unlink = await other.delete(media, headers=stale)
+                self.assertEqual(unlink.status_code, 409, unlink.text)
+            service.assert_not_called()
+        self.assertEqual((await other.get(f"{base}/workspace")).json(), before)
+
+        for invalid in (
+            {"show_telegram": "true"}, {"show_discord": None}, {"display_name": " a "},
+            {"telegram_account": "x" * 65}, {"hidden_discord_account": "bypass"},
+            {"team_avatar_asset_id": new_uuid()},
+        ):
+            rejected = await owner.put(
+                "/api/v1/profiles/me", json=invalid, headers=same_origin_request_headers(owner)
+            )
+            self.assertEqual(rejected.status_code, 422, rejected.text)
 
     async def test_profile_rejects_manual_steam_identity(self) -> None:
         owner = await self._register("manual-steam")
@@ -447,6 +548,44 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
             )
             self.assertEqual(len(active_sessions), 2)
 
+    async def test_unlinked_team_avatar_cannot_be_restored_by_inflight_worker(self) -> None:
+        owner = await self._register("late-avatar")
+        user_id = (await owner.get("/api/v1/profiles/me")).json()["user_id"]
+        asset_id = new_uuid()
+        now = datetime.now(UTC)
+        async with session_factory()() as worker:
+            repo = MediaRepository(worker)
+            repo.add_pending_asset(
+                asset_id=asset_id, owner_user_id=user_id, tournament_id=None,
+                purpose="profile_team_avatar", source_mime="image/png",
+                source_bytes=68, source_sha256="b" * 64,
+            )
+            await worker.commit()
+            claimed = await repo.claim_for_processing(
+                asset_id, now=now, stale_before=now - timedelta(minutes=5), max_attempts=3
+            )
+            await worker.commit()
+            async with session_factory()() as writer:
+                unlinked = await MediaRepository(writer).unlink_active_asset(
+                    purpose="profile_team_avatar", owner_id=user_id,
+                    now=now, cleanup_grace=timedelta(days=1),
+                )
+                self.assertEqual(unlinked, asset_id)
+                await writer.commit()
+
+            self.assertEqual(claimed.status, "processing")
+            variant = VariantRecord(
+                variant_name="avatar-256",
+                object_key=f"public/avatars/{user_id}/{asset_id}/avatar-256.webp",
+                mime_type="image/webp", width=256, height=256, byte_size=100, sha256="a" * 64,
+            )
+            with self.assertRaisesRegex(RuntimeError, "not in processing state"):
+                await repo.finalize_ready(asset_id, (variant,), now=now, cleanup_grace=timedelta(days=1))
+            await worker.rollback()
+        async with session_factory()() as check:
+            self.assertIsNone((await check.get(PlayerProfile, user_id)).team_avatar_asset_id)
+            self.assertEqual((await check.get(MediaAsset, asset_id)).status, "replaced")
+
     async def test_avatar_upload_is_staged_owner_safe_and_replaces_inflight_media(self) -> None:
         owner = await self._register("avatar")
         outsider = await self._register("avatar-outsider")
@@ -517,6 +656,52 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
                 hidden_status = await outsider.get(first.json()["status_url"])
                 self.assertEqual(hidden_status.status_code, 404, hidden_status.text)
 
+                team = await owner.post(
+                    "/api/v1/profiles/me/team-avatar",
+                    files={"file": ("team.png", tiny_png, "image/png")},
+                    headers=same_origin_request_headers(owner),
+                )
+                self.assertEqual(team.status_code, 202, team.text)
+                team_id = team.json()["asset_id"]
+                self.assertEqual(queued, [first_asset_id, team_id])
+                self.assertEqual((await outsider.get(team.json()["status_url"])).status_code, 404)
+                self.assertEqual((await owner.get(first.json()["status_url"])).json()["status"], "pending")
+                owner_id = profile.json()["user_id"]
+                outsider_id = (await outsider.get("/api/v1/profiles/me")).json()["user_id"]
+                now = datetime.now(UTC)
+                async with session_factory()() as db:
+                    repo = MediaRepository(db)
+                    claimed = await repo.claim_for_processing(
+                        team_id, now=now, stale_before=now - timedelta(minutes=5), max_attempts=3
+                    )
+                    self.assertEqual(claimed.purpose, "profile_team_avatar")
+                    variant = VariantRecord(
+                        variant_name="avatar-256",
+                        object_key=f"public/avatars/{owner_id}/{team_id}/avatar-256.webp",
+                        mime_type="image/webp", width=256, height=256, byte_size=100, sha256="a" * 64,
+                    )
+                    await repo.finalize_ready(team_id, (variant,), now=now, cleanup_grace=timedelta(days=1))
+                    await db.commit()
+                    # The cleanup guard must detect even a reference from a
+                    # profile that is not listed in the fixture inventory.
+                    await db.execute(update(PlayerProfile).where(
+                        PlayerProfile.user_id == outsider_id
+                    ).values(team_avatar_asset_id=team_id))
+                    with self.assertRaisesRegex(RuntimeError, "outside its liveqa profile owner"):
+                        await _validate_media_scope(db, {owner_id}, set(), {first_asset_id, team_id})
+                    await db.rollback()
+
+                media_settings = SimpleNamespace(platform_media_public_base_url="https://media.example.test")
+                with patch.object(media_service_helpers, "get_settings", return_value=media_settings):
+                    loaded = (await owner.get("/api/v1/profiles/me/bootstrap")).json()["profile"]
+                    self.assertIsNone(loaded["avatar_media"])
+                    self.assertIsNone(loaded["banner_media"])
+                    self.assertEqual(loaded["team_avatar_media"]["asset_id"], team_id)
+                    self.assertEqual(
+                        loaded["team_avatar_media"]["variants"][0]["url"],
+                        f"https://media.example.test/{variant.object_key}",
+                    )
+
                 second = await owner.post(
                     "/api/v1/profiles/me/avatar",
                     files={"file": ("avatar.png", tiny_png, "image/png")},
@@ -534,6 +719,13 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
                 self.assertEqual(deleted.json()["status"], "cleanup_pending")
                 second_status = await owner.get(second.json()["status_url"])
                 self.assertEqual(second_status.json()["status"], "replaced")
+                team_delete = await owner.delete(
+                    "/api/v1/profiles/me/team-avatar", headers=same_origin_request_headers(owner)
+                )
+                self.assertEqual(team_delete.status_code, 202, team_delete.text)
+                self.assertEqual(team_delete.json()["asset_id"], team_id)
+                self.assertEqual((await owner.get(team.json()["status_url"])).json()["status"], "replaced")
+                self.assertIsNone((await owner.get("/api/v1/profiles/me")).json()["team_avatar_media"])
 
         owner_record = await owner.get("/api/v1/users/me")
         self.assertEqual(owner_record.status_code, 200, owner_record.text)
@@ -547,3 +739,5 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
             )
         self.assertIn("profile.avatar.upload.accepted", audit_actions)
         self.assertIn("profile.avatar.delete.accepted", audit_actions)
+        self.assertIn("profile.team_avatar.upload.accepted", audit_actions)
+        self.assertIn("profile.team_avatar.delete.accepted", audit_actions)

@@ -1460,7 +1460,7 @@ test("tournament filters and profile actions do not overflow a mobile viewport",
     url: "http://127.0.0.1:3100"
   }]);
   await page.goto("/profile/me");
-  await expect(page.getByTestId("profile-save-settings-button")).toBeVisible();
+  await expect(page.getByTestId("profile-hours")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
 });
 
@@ -1488,18 +1488,14 @@ test("mobile empty tournament result is centered vertically", async ({ page }, t
   expect(centers.delta).toBeLessThanOrEqual(1);
 });
 
-test("mobile profile banners show their complete descriptions", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== "mobile-layout", "Mobile profile banner clipping is covered once.");
+test("profile tabs and live preview stay within the viewport", async ({ page }) => {
   await authenticateTestUser(page);
   await page.goto("/profile/me");
-
-  for (const tab of ["Турнирный профиль", "Профиль капитана", "Аккаунт"]) {
-    await page.getByRole("button", { name: tab, exact: true }).click();
-    const description = page.locator(".captain-banner:visible .description-text");
-    await expect(description).toBeVisible();
-    await expect(description).toHaveCSS("white-space", "normal");
-    await expect(description).toHaveCSS("overflow", "visible");
-    expect(await description.evaluate((element) => element.scrollHeight <= element.clientHeight + 1)).toBe(true);
+  for (const tab of ["Игровые данные", "Мои герои", "Капитан", "Личные данные", "Безопасность"]) {
+    await page.getByRole("tab", { name: tab, exact: true }).click();
+    await expect(page.getByRole("tabpanel", { name: tab })).toBeVisible();
+    await expect(page.locator(".profile-card")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
   }
 });
 
@@ -3607,7 +3603,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
       },
       body: JSON.stringify({
         user: {
-          id: "u_smoke",
+          id: "u_lisalexy",
           email: "smoke@example.test",
           display_name: "Smoke Player",
           status: "active",
@@ -3636,7 +3632,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
       },
       body: JSON.stringify({
         user: {
-          id: "u_smoke",
+          id: "u_lisalexy",
           email: "smoke@example.test",
           display_name: "Smoke Player",
           status: "active",
@@ -3665,6 +3661,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
       await route.fallback();
       return;
     }
+    expect(route.request().headers()["x-profile-owner"]).toBe("u_lisalexy");
     profileMutationAttemptCount += 1;
     const csrfHeader = route.request().headers()["x-csrf-token"] ?? "";
     profileCsrfHeaders.push(csrfHeader);
@@ -3687,7 +3684,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
         "X-CSRF-Token": retryIssuedToken
       },
       body: JSON.stringify({
-        user_id: "u_smoke",
+        user_id: "u_lisalexy",
         account_email: "smoke@example.test",
         display_name: "RotatedPlayer",
         handle: "rotated-player",
@@ -3713,8 +3710,8 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
   await expect(page.getByRole("link", { name: /Smoke Player/ })).toBeVisible();
   await expect(page.getByRole("banner").getByRole("button", { name: "Выйти" })).toHaveCount(0);
   await page.getByRole("link", { name: /Smoke Player/ }).click();
-  await expect(page.locator(".profile-summary").getByRole("button", { name: /Выйти/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "Аккаунт" }).click();
+  await expect(page.locator(".profile-card").getByRole("button", { name: /Выйти/ })).toHaveCount(0);
+  await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти из аккаунта");
   await page.getByTestId("profile-logout-button").click();
   await expect(page).toHaveURL(/\/$/u);
@@ -3741,7 +3738,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
       },
       body: JSON.stringify({
         user: {
-          id: "u_smoke",
+          id: "u_lisalexy",
           email: "smoke@example.test",
           display_name: "Smoke Player",
           status: "active",
@@ -3766,9 +3763,11 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
   }]);
   await otherTab.close();
   await page.getByRole("link", { name: /Smoke Player/ }).click();
-  await page.getByRole("button", { name: "Аккаунт" }).click();
-  await page.getByLabel("Ник").fill("RotatedPlayer");
-  await page.getByTestId("profile-save-account-button").click();
+  await page.getByRole("tab", { name: "Личные данные" }).click();
+  await page.getByRole("button", { name: "Изменить — Ник" }).click();
+  await page.getByTestId("profile-nickname").fill("RotatedPlayer");
+  await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
+  await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect.poll(() => profileMutationAttemptCount).toBe(2);
   await page.getByTestId("profile-logout-button").click();
   await expect(page).toHaveURL(/\/$/u);
@@ -4806,12 +4805,12 @@ test("Steam-only account is immediately usable and attaches optional email only 
 
   await page.goto("/profile/me?tab=account");
   await expect(page.getByRole("link", { name: "Профиль: SteamPlayer" })).toBeVisible();
-  await expect(page.locator("#profile-panel-account .account-settings-grid").getByText("76561198999999999", { exact: true })).toBeVisible();
+  await expect(page.locator("#panel-account .profile-security").getByText("76561198999999999", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Привязать Steam" })).toHaveCount(0);
   await expect(page.getByText(/Почта не обязательна для профиля и участия в турнирах/u)).toBeVisible();
 
   const emailInput = page.getByTestId("profile-account-email");
-  const profileSaveButton = page.getByTestId("profile-save-account-button");
+  const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("");
   await emailInput.fill("linked@example.test");
   await expect(profileSaveButton).toBeEnabled();
@@ -5006,7 +5005,7 @@ test("profile distinguishes authentication from transient account API failures",
   await page.getByRole("button", { name: "Повторить проверку сессии" }).click();
   await expect(page.getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
   await page.getByRole("button", { name: "Повторить", exact: true }).click();
-  await expect(page.getByText("Фотография профиля", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("profile-account-email")).toBeVisible();
   expect(await page.evaluate(() => performance.getEntriesByType("navigation").length)).toBe(navigationEntriesBefore);
 });
 
@@ -5026,9 +5025,9 @@ test("authoritative session expiry immediately removes the mounted profile edito
     });
   });
 
-  await page.goto("/profile/me?tab=account");
-  await page.getByLabel("Ник").fill("ExpiredPlayer");
-  await page.getByTestId("profile-save-account-button").click();
+  await page.goto("/profile/me?tab=personal");
+  await page.getByRole("button", { name: "Изменить — Ник" }).click();
+  await page.getByTestId("profile-nickname").fill("ExpiredPlayer");
   await expect(page.getByRole("heading", { name: "Нужен вход" })).toBeVisible();
   await expect(page.getByText("Фотография профиля", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("main").getByRole("link", { name: "Войти", exact: true })).toBeVisible();
@@ -5554,20 +5553,15 @@ test("tournament detail switches opponent roster panel and returns to team list"
     expect(hoursBox!.y).toBeGreaterThan(rankBox!.y + rankBox!.height);
   }
   const scopedContactRows = page.locator(".public-profile-contact");
-  await expect(scopedContactRows).toHaveCount(3);
+  await expect(scopedContactRows).toHaveCount(4);
   await expect(scopedContactRows.first()).toHaveCSS("border-top-width", "0px");
   await expect(scopedContactRows.nth(1)).toHaveCSS("border-top-width", "1px");
   if ((page.viewportSize()?.width ?? 0) > 1100) {
-    const rowGeometry = (items: Element[]) => items.map((item) => {
-      const { y, height } = item.getBoundingClientRect();
-      return { y, height };
-    });
-    expect(await scopedContactRows.evaluateAll(rowGeometry)).toEqual(
-      await page.locator(".public-profile-details > *").evaluateAll(rowGeometry)
-    );
+    const rows = await scopedContactRows.evaluateAll((items) => items.map((item) => item.getBoundingClientRect().height));
+    expect(Math.max(...rows) - Math.min(...rows)).toBeLessThanOrEqual(1);
   }
   await expect(scopedContactRows.first()).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(page.locator(".public-profile-contact-icon svg")).toHaveCount(3);
+  await expect(page.locator(".public-profile-contact-icon svg")).toHaveCount(4);
   await expect(page.locator('.public-profile-contact-icon svg[data-brand="discord"]')).toHaveCount(1);
   await expect(page.locator('.public-profile-contact-icon svg[data-brand="steam"]')).toHaveCount(1);
   await expect(page.locator(".public-profile-hero img").first()).toHaveCSS("object-position", "50% 50%");
@@ -5735,203 +5729,37 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
   });
 
   await page.goto("/profile/me");
-  await expect(page.getByText("Единая шкала учитывает")).toHaveCount(0);
-  await expect(page.getByTestId("profile-completion")).toHaveText("Профиль заполнен на 60%");
-  await expect(page.locator(".profile-summary .profile-avatar")).toHaveCSS("border-radius", "50%");
-  await expect(page.locator(".profile-summary .profile-avatar svg")).toHaveCount(1);
-  await expect(page.locator(".tournament-profile-panel")).toHaveCSS("min-height", "540px");
-  const wideProfileSummary = (page.viewportSize()?.width ?? 0) > 1250;
-  await expect(page.locator(".completion")).toHaveCSS("justify-self", wideProfileSummary ? "end" : "center");
-  await expect(page.locator(".completion > .panel-title")).toHaveCSS("justify-content", "flex-start");
-  await expect(page.locator(".profile-summary").getByRole("button", { name: /Выйти/ })).toHaveCount(0);
-  await expect(page.locator(".progress-row").locator(":scope > *")).toHaveCount(1);
-  const tournamentProfileActions = page.locator(".tournament-profile-actions");
-  await expect(tournamentProfileActions).toHaveCount(1);
-  await expect(tournamentProfileActions).toHaveCSS("justify-content", "flex-end");
-  await expect(tournamentProfileActions).toHaveCSS("border-top-width", "0px");
-  await expect(tournamentProfileActions.locator("button").nth(0)).toContainText("Отменить");
-  await expect(tournamentProfileActions.locator("button").nth(1)).toContainText("Сохранить");
-  await expect(page.getByTestId("profile-save-heroes-button")).toHaveCount(0);
-  await expect(page.getByTestId("profile-cancel-heroes-button")).toHaveCount(0);
-  const tournamentProfileColumns = page.locator(".tournament-profile-columns");
-  if ((page.viewportSize()?.width ?? 0) > 1100) {
-    await expect(tournamentProfileColumns).toHaveCSS("grid-template-columns", /.+ .+/);
-  }
-  await expect(page.locator(".tournament-profile-heroes")).toHaveCSS("border-left-width", "0px");
-  await expect(page.locator(".tournament-profile-heroes")).toHaveCSS("border-top-width", "0px");
-  await expect(page.locator(".captain-banner .lucide-sword")).toHaveCount(1);
-  await expect(page.locator(".captain-banner .lucide-shield")).toHaveCount(0);
-  const rankCards = page.locator(".profile-rank-card");
-  await expect(rankCards).toHaveCount(11);
-  await expect(rankCards.locator("img")).toHaveCount(11);
-  expect(await rankCards.locator("img").evaluateAll((images) => images.every((image) => image.getAttribute("src")?.includes(".webp")))).toBe(true);
-  await expect.poll(() => rankCards.locator("img").evaluateAll((images) => images.every((image) => (
-    (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth >= 256
-  )))).toBe(true);
-  await expect(page.locator(".profile-rank-picker > .label")).toHaveCount(0);
-  const activeRank = page.getByTestId("profile-pill-eternus");
-  await expect(activeRank).toHaveCSS("border-radius", "0px");
-  expect(await activeRank.evaluate((element) => {
-    const check = getComputedStyle(element, "::after");
-    return [check.content, check.borderRadius];
-  })).toEqual(['"✓"', "0px"]);
-  if ((page.viewportSize()?.width ?? 0) > 820) {
-    const rankBoxes = await Promise.all([0, 1, 2, 3, 4, 5, 6].map((index) => rankCards.nth(index).boundingBox()));
-    expect(rankBoxes.slice(0, 6).every((box) => Math.abs((box?.y ?? 0) - (rankBoxes[0]?.y ?? 0)) <= 1)).toBe(true);
-    expect(rankBoxes[6]!.y).toBeGreaterThan(rankBoxes[0]!.y);
-    const heroCardBox = await page.locator(".tournament-profile-heroes .hero-card").first().boundingBox();
-    expect(rankBoxes[0]!.width).toBeCloseTo(heroCardBox!.width, 0);
-    expect(rankBoxes[0]!.height).toBeCloseTo(heroCardBox!.height, 0);
-    expect(Math.abs(rankBoxes[0]!.y - heroCardBox!.y)).toBeLessThanOrEqual(1);
-    const rankGridBox = await page.locator(".profile-rank-grid").boundingBox();
-    const subrankBlock = page.locator(".profile-settings-list > div").nth(1);
-    const subrankLabelBox = await subrankBlock.locator(".label").boundingBox();
-    const subrankControlsBox = await subrankBlock.locator(".pill-row").boundingBox();
-    const betweenGroups = subrankLabelBox!.y - (rankGridBox!.y + rankGridBox!.height);
-    const withinGroup = subrankControlsBox!.y - (subrankLabelBox!.y + subrankLabelBox!.height);
-    expect(betweenGroups).toBeGreaterThan(withinGroup);
-  }
-  await expect(page.getByTestId("profile-save-settings-button")).toBeDisabled();
-  await expect(page.getByTestId("profile-cancel-settings-button")).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Billy" })).toBeDisabled();
-  const sourceHero = page.getByRole("button", { name: "Source New Hero" });
-  await expect(sourceHero).toBeVisible();
-  await expect(sourceHero).toBeDisabled();
-  await page.getByRole("button", { name: "Abrams" }).click();
-  await expect(sourceHero).toBeEnabled();
-  await page.getByRole("button", { name: "Abrams" }).click();
+  await expect(page.getByRole("tab")).toHaveCount(5);
+  await expect(page.locator(".profile-league button")).toHaveCount(11);
+  await expect(page.getByTestId("profile-pill-eternus")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: /Сохранить изменения|Открыть карточку/ })).toHaveCount(0);
   await page.getByTestId("profile-pill-phantom").click();
-  await expect(page.getByTestId("profile-save-settings-button")).toBeEnabled();
-  await expect(page.getByTestId("profile-cancel-settings-button")).toBeEnabled();
-  await page.getByTestId("profile-cancel-settings-button").click();
-  await expect(page.getByTestId("profile-pill-eternus")).toHaveClass(/active/);
-  await expect(page.getByTestId("profile-save-settings-button")).toBeDisabled();
-
-  await page.getByTestId("profile-pill-phantom").click();
-  await page.getByTestId("profile-save-settings-button").click();
-
-  await expect(page.getByTestId("profile-save-settings-button")).toHaveText(/Сохранено/);
+  await page.getByTestId("profile-hours").click();
+  await expect(page.getByRole("option")).toHaveCount(6);
+  await page.getByTestId("profile-pill-1501-2000").click();
+  await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
   expect(requestBody).toMatchObject({
-    rank: "Phantom",
-    subrank: 6,
-    playtime: "3000+",
-    roles: ["Carry", "Semi-Carry", "Support"],
-    pool: ["Abrams", "Apollo", "Bebop"]
+    rank: "Phantom", subrank: 6, playtime: "1501-2000",
+    roles: ["Carry", "Semi-Carry", "Support"], pool: ["Abrams", "Apollo", "Bebop"],
+    captain_priority: "neutral"
   });
-
+  await expect(page.locator(".profile-card-stats")).toContainText("Phantom VI");
   if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("profile-tournament-1920-loaded.png")
-    });
+    await page.screenshot({ fullPage: true, path: testInfo.outputPath("profile-game-loaded.png") });
   }
+  await page.getByRole("tab", { name: "Личные данные" }).click();
+  await expect(page.getByTestId("profile-nickname")).toHaveCount(0);
+  await page.getByRole("button", { name: "Изменить — Ник" }).click();
+  await page.getByTestId("profile-nickname").fill("EditedPlayer");
+  await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
+  expect(accountRequestBody).toEqual({ display_name: "EditedPlayer" });
+  await expect(page.locator(".profile-card-name")).toContainText("EditedPlayer");
 
-  await page.getByRole("button", { name: "Аккаунт" }).click();
-  await expect(page.locator('.account-input-wrap svg[data-brand="discord"]')).toHaveCount(1);
-  await expect(page.getByRole("heading", { name: "Профиль и контакты" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Вход и безопасность" })).toHaveCount(0);
-  await expect(page.locator(".account-settings-side")).toBeVisible();
-  await expect(page.locator(".account-signoff-card")).toContainText("Спасибо, что вы с нами!");
-  await expect(page.locator(".account-support-message > span")).toHaveText([
-    "Есть идеи по улучшению сайта?",
-    "Напишите нам через форму поддержки."
-  ]);
-  const supportLineCounts = await page.locator(".account-support-message > span").evaluateAll((lines) => lines.map((line) => {
-    const style = getComputedStyle(line);
-    return Math.round(line.getBoundingClientRect().height / Number.parseFloat(style.lineHeight));
-  }));
-  if ((page.viewportSize()?.width ?? 0) > 1100) {
-    expect(supportLineCounts).toEqual([1, 1]);
-  }
-  await expect(page.locator(".account-signoff-card")).not.toContainText("support@old-sparky.com");
-  await expect(page.getByRole("link", { name: "Открыть форму поддержки" })).toHaveAttribute("href", "/info#support");
-  await expect(page.getByRole("link", { name: "Открыть форму поддержки" }).locator("svg")).toHaveCount(1);
+  await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти из аккаунта");
-  await expect(page.getByText("Исходный файл не больше 5 МБ.")).toBeVisible();
-  await expect(page.locator(".account-avatar-preview")).toHaveCSS("border-radius", "50%");
-  await expect(page.locator(".account-avatar-preview svg")).toHaveCount(1);
-  const accountCardGaps = await page.locator(".account-settings-card:not(.account-signoff-card)").evaluateAll((cards) => cards.map((card) => {
-    const cardBox = card.getBoundingClientRect();
-    const firstChild = card.firstElementChild!.getBoundingClientRect();
-    const lastChild = card.lastElementChild!.getBoundingClientRect();
-    return {
-      top: firstChild.top - cardBox.top,
-      bottom: cardBox.bottom - lastChild.bottom
-    };
-  }));
-  expect(
-    accountCardGaps.every((gap) => gap.top <= 18 && gap.bottom <= 18),
-    `Unexpected account card padding: ${JSON.stringify(accountCardGaps)}`
-  ).toBe(true);
-  const accountSecurityForm = page.locator("form.account-security-card");
-  await expect(accountSecurityForm).toHaveCount(1);
+  await expect(page.getByRole("link", { name: "Открыть форму поддержки" })).toHaveAttribute("href", "/info#support");
+  const accountSecurityForm = page.locator("#account-password-change-form");
   await expect(page.getByTestId("profile-save-security-button")).toHaveAttribute("type", "submit");
-  await expect(page.locator(".account-security-fields")).toHaveCSS("grid-template-columns", /.+/);
-  const passwordFieldTops = await page.locator(".account-security-fields > .account-field").evaluateAll(
-    (fields) => fields.map((field) => Math.round(field.getBoundingClientRect().top))
-  );
-  expect(new Set(passwordFieldTops).size).toBe(3);
-  const signoffHeight = await page.locator(".account-signoff-card").evaluate((card) => card.getBoundingClientRect().height);
-  expect(signoffHeight).toBeLessThan(280);
-  const signoffGeometry = await page.locator(".account-signoff-card").evaluate((card) => {
-    const cardBox = card.getBoundingClientRect();
-    const copy = card.querySelector<HTMLElement>(".account-signoff-copy")!.getBoundingClientRect();
-    const logout = card.querySelector<HTMLElement>("[data-testid='profile-logout-button']")!.getBoundingClientRect();
-    return {
-      buttonBelowCopy: logout.top >= copy.bottom,
-      copyInside: copy.left >= cardBox.left && copy.right <= cardBox.right,
-      logoutInside: logout.left >= cardBox.left && logout.right <= cardBox.right
-    };
-  });
-  if ((page.viewportSize()?.width ?? 0) > 1100) {
-    expect(signoffGeometry.buttonBelowCopy).toBe(true);
-    expect(signoffGeometry.copyInside).toBe(true);
-    expect(signoffGeometry.logoutInside).toBe(true);
-    const accountBottoms = await page.locator(".account-settings-grid > .account-settings-card, .account-signoff-card").evaluateAll(
-      (cards) => cards.map((card) => Math.round(card.getBoundingClientRect().bottom))
-    );
-    expect(new Set(accountBottoms).size).toBe(1);
-  }
-  if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("profile-account-loaded.png")
-    });
-  }
-
-    const accountSaveButton = page.getByTestId("profile-save-account-button");
-  const accountCancelButton = page.getByTestId("profile-cancel-account-button");
-  const nicknameInput = page.getByLabel("Ник");
-  const emailIdentityButton = page.locator(".account-email-identity .account-identity-button");
-
-  await expect(nicknameInput).toHaveValue("lisalexy");
-  await expect(nicknameInput).toHaveAttribute("maxlength", "15");
-  await expect(emailIdentityButton).toContainText("player@example.com");
-  await expect(page.getByLabel("Новая почта")).toHaveCount(0);
-  await expect(page.getByLabel("Текущий пароль")).toHaveCount(1);
-  await expect(accountSaveButton).toBeDisabled();
-  await expect(accountCancelButton).toBeDisabled();
-
-  await nicknameInput.fill("lisalexy2");
-  await expect(accountSaveButton).toBeEnabled();
-  await expect(accountCancelButton).toBeEnabled();
-
-  await accountCancelButton.click();
-  await expect(nicknameInput).toHaveValue("lisalexy");
-  await expect(accountSaveButton).toBeDisabled();
-
-  await nicknameInput.fill("lisalexy2");
-  await accountSaveButton.click();
-  await expect(accountSaveButton).toBeDisabled();
-
-  await expect.poll(() => accountRequestBody).toEqual({
-    display_name: "lisalexy2",
-    contact_email: "player@example.com",
-    discord_account: "lisalexy#4821",
-    region: "Finland, Kannus"
-  });
-  expect(accountRequestBody).not.toHaveProperty("steam_id");
-
   const accountNewPassword = accountSecurityForm.getByLabel("Новый пароль", { exact: true });
   const accountConfirmPassword = accountSecurityForm.getByLabel("Повторите новый пароль");
   await expect(accountNewPassword).toHaveAttribute("name", "new_password");
@@ -5955,6 +5783,7 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
     new_password: "New-password-2"
   });
 
+  await page.getByRole("tab", { name: "Личные данные" }).click();
   await page.getByTestId("profile-avatar-input").setInputFiles({
     name: "too-large.png",
     mimeType: "image/png",
@@ -5964,68 +5793,33 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
   expect(avatarRequestCount).toBe(0);
 });
 
-test("account keeps avatar media controls while hiding profile background and active sessions", async ({ page }) => {
-  const mediaCalls: Array<{ method: string; path: string }> = [];
+test("profile media keeps the team avatar, personal avatar and card banner independent", async ({ page }) => {
   await authenticateTestUser(page);
-  await page.route("**/api/v1/profiles/me/avatar", async (route) => {
-    mediaCalls.push({ method: route.request().method(), path: new URL(route.request().url()).pathname });
-    await route.fallback();
+  const mediaCalls: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (/\/profiles\/me\/(avatar|banner|team-avatar)$/.test(path)) {
+      expect(request.headers()["x-profile-owner"]).toBe("u_lisalexy");
+      mediaCalls.push(request.method() + " " + path);
+    }
   });
-  await page.goto("/profile/me");
-  await page.getByRole("button", { name: "Аккаунт" }).click();
-  await expect(page.getByRole("heading", { name: "Активные сессии" })).toHaveCount(0);
-  await expect(page.getByTestId("profile-banner-input")).toHaveCount(0);
-  await expect(page.getByText("Фон профиля", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Сменить", { exact: true })).toBeVisible();
-
-  await page.getByTestId("profile-avatar-input").setInputFiles({
-    name: "avatar.png",
-    mimeType: "image/png",
-    buffer: Buffer.from("prepared-avatar-smoke")
-  });
-  const preparedAvatar = page.locator(".account-avatar-preview img[data-media-source='prepared']");
-  await expect(preparedAvatar).toBeVisible();
-  await expect(preparedAvatar).toHaveAttribute("srcset", /128w.*256w.*512w/u);
-  await expect(page.locator(".media-upload-status")).toHaveCount(0);
-
-  const deleteAvatarButton = page.getByRole("button", { name: "Удалить фото" });
-  const changeAvatarButton = page.locator(".account-avatar-actions").getByText("Сменить", { exact: true });
-  await expect(deleteAvatarButton.locator("svg.lucide-trash-2")).toBeVisible();
-  const actions = page.locator(".account-avatar-actions");
-  const avatarGeometry = await actions.evaluate((row) => {
-    const first = row.querySelector("label")!;
-    const second = row.querySelector("button")!;
-    const change = first.getBoundingClientRect();
-    const remove = second.getBoundingClientRect();
-    const editor = row.closest(".account-avatar-editor")!;
-    const photo = editor.querySelector(".account-avatar-preview")!.getBoundingClientRect();
-    const copy = editor.querySelector(".account-avatar-copy")!.getBoundingClientRect();
-    const changeStyle = getComputedStyle(first);
-    const removeStyle = getComputedStyle(second);
-    return {
-      sameHeight: Math.abs(change.height - remove.height) <= 1,
-      sameFont: changeStyle.fontFamily === removeStyle.fontFamily
-        && changeStyle.fontSize === removeStyle.fontSize
-        && changeStyle.fontWeight === removeStyle.fontWeight
-        && changeStyle.lineHeight === removeStyle.lineHeight,
-      rightOfChange: remove.left > change.right && Math.abs(change.top - remove.top) <= 1,
-      copyAligned: copy.top >= photo.bottom
-        ? Math.abs(photo.left + photo.width / 2 - copy.left - copy.width / 2) <= 1
-        : Math.abs(photo.top + photo.height / 2 - copy.top - copy.height / 2) <= 1,
-    };
-  });
-  await expect(changeAvatarButton).toBeVisible();
-  expect(avatarGeometry).toEqual({ sameHeight: true, sameFont: true, rightOfChange: true, copyAligned: true });
-  await expect(deleteAvatarButton).toHaveCSS("border-top-width", "1px");
-  await expect(deleteAvatarButton).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await deleteAvatarButton.click();
-  await expect(page.locator(".account-avatar-preview img")).toHaveCount(0);
-  await expect(page.locator(".media-upload-status")).toHaveCount(0);
-  expect(mediaCalls).toEqual([
-    { method: "POST", path: "/api/v1/profiles/me/avatar" },
-    { method: "DELETE", path: "/api/v1/profiles/me/avatar" }
-  ]);
-  await expectNoHorizontalOverflow(page);
+  await page.goto("/profile/me?tab=personal");
+  const file = { name: "avatar.png", mimeType: "image/png", buffer: Buffer.from("prepared-avatar-smoke") };
+  await page.getByTestId("profile-avatar-input").setInputFiles(file);
+  const photo = page.locator(".profile-card .profile-photo img");
+  await expect(photo).toHaveAttribute("srcset", /128w.*256w.*512w/u);
+  const avatarId = await photo.getAttribute("data-media-asset-id");
+  await page.getByTestId("profile-banner-input").setInputFiles(file);
+  await expect(page.locator(".profile-card .profile-cover img")).toHaveAttribute("srcset", /960w.*1920w/u);
+  await page.getByRole("tab", { name: "Капитан" }).click();
+  await page.getByTestId("profile-team-avatar-input").setInputFiles(file);
+  await expect(page.locator("#panel-captain .profile-photo img")).toHaveAttribute("srcset", /128w.*256w.*512w/u);
+  await expect(photo).toHaveAttribute("data-media-asset-id", avatarId!);
+  await page.getByRole("button", { name: "Удалить — Аватар команды" }).click();
+  await expect(page.locator("#panel-captain .profile-photo img")).toHaveCount(0);
+  await expect(photo).toBeVisible();
+  expect(mediaCalls).toEqual(["POST /api/v1/profiles/me/avatar", "POST /api/v1/profiles/me/banner",
+    "POST /api/v1/profiles/me/team-avatar", "DELETE /api/v1/profiles/me/team-avatar"]);
 });
 
 test("account email changes only after inline code confirmation", async ({ page }) => {
@@ -6069,16 +5863,16 @@ test("account email changes only after inline code confirmation", async ({ page 
   });
 
   await page.goto("/profile/me?tab=account");
-  await page.getByRole("button", { name: "Турнирный профиль", exact: true }).click();
-  await expect(page.locator("#profile-panel-tournament")).not.toHaveAttribute("hidden", "");
-  await page.getByRole("button", { name: "Аккаунт", exact: true }).click();
-  await expect(page.locator("#profile-panel-account")).not.toHaveAttribute("hidden", "");
+  await page.getByRole("tab", { name: "Игровые данные", exact: true }).click();
+  await expect(page.locator("#panel-tournament")).not.toHaveAttribute("hidden", "");
+  await page.getByRole("tab", { name: "Безопасность", exact: true }).click();
+  await expect(page.locator("#panel-account")).not.toHaveAttribute("hidden", "");
 
   const emailInput = page.getByTestId("profile-account-email");
-  const profileSaveButton = page.getByTestId("profile-save-account-button");
+  const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("player@example.com");
   await emailInput.fill("pending-new@example.test");
-  await expect(profileSaveButton).toHaveAttribute("aria-disabled", "false");
+  await expect(profileSaveButton).toBeEnabled();
   await profileSaveButton.click();
   await expect(page.getByRole("dialog", { name: "Подтвердите смену почты" })).toBeVisible();
   await page.getByRole("dialog", { name: "Подтвердите смену почты" }).getByLabel("Текущий пароль").fill("CurrentPassword123!");
@@ -6092,7 +5886,7 @@ test("account email changes only after inline code confirmation", async ({ page 
   await page.getByRole("button", { name: "Подтвердить", exact: true }).click();
 
   await expect(
-    page.locator("#profile-panel-account .account-settings-grid").getByText("pending-new@example.test", { exact: true })
+    page.locator("#panel-account .profile-security").getByText("pending-new@example.test", { exact: true })
   ).toBeVisible();
 
   expect(emailChangePayloads).toEqual([
@@ -6103,7 +5897,7 @@ test("account email changes only after inline code confirmation", async ({ page 
     { email: "pending-new@example.test", code: "654321" }
   ]);
 
-  expect(profilePutCount).toBe(1);
+  expect(profilePutCount).toBe(0);
 });
 
 test("profile editor validation blocks empty role payload before API", async ({ page }) => {
@@ -6160,220 +5954,6 @@ test("profile editor validation blocks empty role payload before API", async ({ 
   await page.getByTestId("profile-pill-carry").click();
   await page.getByTestId("profile-pill-semi-carry").click();
   await page.getByTestId("profile-pill-support").click();
-  await page.getByTestId("profile-save-settings-button").click();
-
-  await expect(page.getByTestId("profile-settings-validation")).toContainText("Выберите минимум одну роль");
+  await expect(page.getByTestId("profile-tournament-validation")).toContainText("Выберите минимум одну роль");
   expect(putCount).toBe(0);
-});
-
-test("captain profile uses one full-width dream-slot hero picker", async ({ page }) => {
-  type CaptainRequest = {
-    captain_team_name?: string;
-    slots: Array<{ slot_number: number; allowed_roles: string[]; desired_heroes: string[] }>;
-  };
-  let requestBody: CaptainRequest | null = null;
-  let captainProfileBody: Record<string, unknown> | null = null;
-  let requestCount = 0;
-
-  await page.route("**/api/v1/profiles/me", async (route) => {
-    if (route.request().method() === "PUT") {
-      captainProfileBody = route.request().postDataJSON() as Record<string, unknown>;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        id: "u_lisalexy",
-        handle: "lisalexy",
-        captain_team_name: captainProfileBody?.captain_team_name ?? "OldTeam",
-        completion_percent: 82
-      })
-    });
-  });
-
-  await page.route("**/api/v1/profiles/me/deadlock", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        user_id: "u_lisalexy",
-        rank: "Eternus",
-        subrank: 6,
-        playtime: "3000+",
-        roles: ["Carry", "Semi-Carry", "Support"],
-        pool: ["Abrams", "Apollo", "Bebop"],
-        captain_priority: "neutral",
-        updated_at: new Date().toISOString()
-      })
-    });
-  });
-
-  await page.route("**/api/v1/profiles/me/captain", async (route) => {
-    const payload = route.request().postDataJSON() as CaptainRequest;
-    requestBody = payload;
-    captainProfileBody = payload;
-    requestCount += 1;
-    const slots = payload.slots;
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        captain_team_name: payload.captain_team_name ?? "OldTeam",
-        dream_slots: Array.from({ length: 6 }, (_, index) => {
-          const slot = slots.find((item) => item.slot_number === index + 1);
-          return {
-            user_id: "u_lisalexy",
-            slot_number: index + 1,
-            allowed_roles: slot?.allowed_roles ?? [],
-            desired_heroes: slot?.desired_heroes ?? [],
-            updated_at: new Date().toISOString()
-          };
-        })
-      })
-    });
-  });
-
-  await page.context().addCookies([{
-    name: "deadlock_platform_session",
-    value: "smoke-session",
-    url: "http://127.0.0.1:3100"
-  }]);
-
-  await page.goto("/profile/me");
-  await page.getByRole("button", { name: "Профиль капитана" }).click();
-  await expect(page.getByRole("heading", { name: "Автоматическое формирование команд для капитана" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Профиль капитана", exact: true })).toHaveCount(0);
-  await expect(page.getByText("Название команды и пожелания к тиммейтам сохраняются одним действием.")).toHaveCount(0);
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(0);
-  await expect(page.locator(".dream-hero")).toHaveCount(0);
-
-  const firstSlotCard = page.locator(".dream-slot-card").first();
-  const firstSlotHeroes = firstSlotCard.locator(".dream-selected-heroes");
-  const firstSlotToggle = page.getByTestId("profile-dream-slot-1-heroes-toggle");
-  const firstSlotBadge = firstSlotCard.locator(".state-badge");
-  const teamNameInput = page.getByTestId("profile-captain-team-name");
-  const saveCaptainButton = page.getByTestId("profile-save-captain-button");
-  const cancelCaptainButton = page.getByTestId("profile-cancel-captain-button");
-  await expect(page.locator(".captain-settings-head")).toHaveCSS("display", "block");
-  const teamNameLabel = page.locator(".captain-team-name-field .panel-subtitle");
-  const teammateTitle = page.getByRole("heading", { name: "Пожелания по тиммейтам" });
-  await expect(teamNameLabel).toHaveCSS("font-size", "17px");
-  await expect(teamNameLabel).toHaveCSS("font-weight", "780");
-  await expect(teammateTitle).toHaveCSS("font-size", "17px");
-  await expect(teammateTitle).toHaveCSS("font-weight", "780");
-  const teamNameLabelBox = await teamNameLabel.boundingBox();
-  const teamNameInputBox = await teamNameInput.boundingBox();
-  const teammateTitleBox = await teammateTitle.boundingBox();
-  const teammateCardsGridBox = await page.locator(".teammates-panel .teammate-grid").boundingBox();
-  const teamNameGap = (teamNameInputBox?.y ?? 0) - ((teamNameLabelBox?.y ?? 0) + (teamNameLabelBox?.height ?? 0));
-  const teammateGap = (teammateCardsGridBox?.y ?? 0) - ((teammateTitleBox?.y ?? 0) + (teammateTitleBox?.height ?? 0));
-  expect(Math.abs(teamNameGap - teammateGap)).toBeLessThanOrEqual(1);
-  await expect(firstSlotCard).toHaveCSS("gap", "16px");
-  await expect(firstSlotCard).toHaveCSS("min-height", "0px");
-  await expect(firstSlotCard.locator(".dream-slot-section").first()).toHaveCSS("gap", "10px");
-  await expect(firstSlotBadge).toHaveText("Не настроен");
-  await expect(teamNameInput).toHaveValue("OldTeam");
-  await expect(saveCaptainButton).toBeDisabled();
-  await expect(cancelCaptainButton).toBeDisabled();
-
-  await teamNameInput.fill("SmokeTeam");
-  const carryButton = firstSlotCard.getByRole("button", { name: "Carry", exact: true });
-  await carryButton.click();
-  await expect(firstSlotBadge).toHaveText("Не настроен");
-  await expect(saveCaptainButton).toBeEnabled();
-  await expect(cancelCaptainButton).toBeEnabled();
-  await saveCaptainButton.click();
-  await expect(firstSlotBadge).toHaveText("Настроен");
-  await expect(saveCaptainButton).toBeDisabled();
-  const roleOnlyRequestBody = requestBody as { slots: Array<{ slot_number: number; allowed_roles: string[]; desired_heroes: string[] }> } | null;
-  expect(roleOnlyRequestBody?.slots[0]).toMatchObject({
-    slot_number: 1,
-    allowed_roles: ["Carry"],
-    desired_heroes: []
-  });
-  expect(captainProfileBody).toMatchObject({
-    captain_team_name: "SmokeTeam"
-  });
-
-  const supportButton = firstSlotCard.getByRole("button", { name: "Support", exact: true });
-  await supportButton.click();
-  await expect(firstSlotBadge).toHaveText("Не настроен");
-  await expect(cancelCaptainButton).toBeEnabled();
-  await cancelCaptainButton.click();
-  await expect(firstSlotBadge).toHaveText("Настроен");
-  await expect(carryButton).toHaveClass(/active/);
-  await expect(supportButton).not.toHaveClass(/active/);
-  await expect(saveCaptainButton).toBeDisabled();
-  await expect(cancelCaptainButton).toBeDisabled();
-
-  const emptyHeroesBox = await firstSlotHeroes.boundingBox();
-  expect(emptyHeroesBox?.height).toBeGreaterThanOrEqual(52);
-  await expect(firstSlotHeroes).toContainText("Герои не выбраны.");
-  await expect(firstSlotToggle).toHaveText("Выбрать героев");
-
-  await firstSlotToggle.click();
-  const firstSlotPicker = page.getByTestId("profile-dream-slot-1-hero-picker");
-  await expect(firstSlotPicker).toBeVisible();
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(1);
-  const expectedRowEndSlot = await page.locator(".teammate-grid").evaluate((grid) => {
-    const columns = window.getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length;
-    return Math.max(1, Math.min(columns, 3));
-  });
-  expect(await firstSlotPicker.evaluate((node, slotNumber) => (
-    node.previousElementSibling?.textContent?.includes(`Тиммейт ${slotNumber}`)
-  ), expectedRowEndSlot)).toBe(true);
-  const teammateGridBox = await page.locator(".teammate-grid").boundingBox();
-  const pickerBox = await firstSlotPicker.boundingBox();
-  expect(pickerBox?.width).toBeGreaterThanOrEqual((teammateGridBox?.width ?? 0) - 2);
-  const abramsDreamHero = page.getByTestId("profile-dream-slot-1-hero-abrams");
-  await abramsDreamHero.click();
-  await expect(abramsDreamHero).toHaveClass(/selected/);
-  expect(await abramsDreamHero.evaluate((element) => getComputedStyle(element, "::after").content)).toBe('"✓"');
-  await expect(firstSlotBadge).toHaveText("Не настроен");
-  await saveCaptainButton.click();
-  await expect(saveCaptainButton).toHaveText("Сохранено");
-  await expect(firstSlotBadge).toHaveText("Настроен");
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(0);
-  expect(requestCount).toBe(2);
-  const firstHeroRequestBody = requestBody as { slots: Array<{ desired_heroes: string[] }> } | null;
-  expect(firstHeroRequestBody?.slots[0]).toMatchObject({ desired_heroes: ["Abrams"] });
-
-  await firstSlotToggle.click();
-  await expect(firstSlotPicker).toBeVisible();
-  await page.getByTestId("profile-dream-slot-1-hero-apollo").click();
-  await page.getByTestId("profile-dream-slot-1-hero-bebop").click();
-  await expect(page.getByTestId("profile-dream-slot-1-hero-billy")).toBeEnabled();
-  await page.getByTestId("profile-dream-slot-1-hero-billy").click();
-  await page.getByTestId("profile-dream-slot-1-hero-calico").click();
-  await expect(page.getByTestId("profile-dream-slot-1-hero-dynamo")).toBeDisabled();
-  await expect(firstSlotToggle).toHaveText("Выбрать героев");
-
-  await saveCaptainButton.click();
-  await expect(saveCaptainButton).toHaveText("Сохранено");
-  await expect(saveCaptainButton).toBeDisabled();
-  await expect(cancelCaptainButton).toBeDisabled();
-  await expect(firstSlotBadge).toHaveText("Настроен");
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(0);
-  await expect(page.locator(".captain-profile-actions")).toHaveCSS("align-items", "center");
-  expect(requestCount).toBe(3);
-  const savedRequestBody = requestBody as { slots: Array<{ slot_number: number; allowed_roles: string[]; desired_heroes: string[] }> } | null;
-  expect(savedRequestBody?.slots[0]).toMatchObject({
-    slot_number: 1,
-    allowed_roles: ["Carry"],
-    desired_heroes: ["Abrams", "Apollo", "Bebop", "Billy", "Calico"]
-  });
-  if ((page.viewportSize()?.width ?? 0) <= 820) {
-    const heroPositions = await firstSlotHeroes.locator(".dream-selected-hero").evaluateAll((heroes) => (
-      heroes.map((hero) => ({
-        left: hero.getBoundingClientRect().left,
-        top: hero.getBoundingClientRect().top,
-        width: hero.getBoundingClientRect().width
-      }))
-    ));
-    expect(heroPositions).toHaveLength(5);
-    expect(Math.max(...heroPositions.slice(0, 3).map(({ top }) => top))
-      - Math.min(...heroPositions.slice(0, 3).map(({ top }) => top))).toBeLessThanOrEqual(1);
-    expect(heroPositions[3].top).toBeGreaterThan(heroPositions[0].top);
-    expect(new Set(heroPositions.slice(0, 3).map(({ width }) => Math.round(width))).size).toBe(1);
-  }
 });

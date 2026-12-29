@@ -325,23 +325,20 @@ checks, an empty profile key from a successful pipeline saves one Redis
 again to catch concurrent fills. An unavailable pipeline falls back to the
 database for access and retains the initial profile cache check.
 
-After authorization, a cold builder reads the live profile, media and one
-member's frozen gameplay in a single PostgreSQL statement. This also applies
-when the bounded lock wait expires or Redis is unavailable. A positive cache
-hit, including a waiter or lock recheck, runs the same gameplay lookup on
-its own. Both paths bind the tournament ID and the same player ID for the
-snapshot key and yes vote. A published or locked assignment identifies the
-source Ready Check. Before publication the lookup uses the latest round.
-The scalar lookup preserves the live profile if there is no yes vote, round,
-snapshot or entry for that player.
+After authorization, one PostgreSQL statement reads the current captain name, contacts, visibility flags and frozen gameplay.
+Cold builds, expired lock waits and Redis outages include the live profile and media in that statement.
+Both paths bind the tournament and same player ID for the snapshot key and yes vote. Published or locked assignments
+identify the source Ready Check. Earlier reads use the latest round. Missing votes or snapshot entries retain live gameplay.
 
-The builder releases its database connection before writing live bytes to
-the user cache. A newer cached revision wins the write. The builder still
-answers from its own database read. A missing live profile returns 404 and
-uses the short negative cache only if the key is absent. Only the outgoing
-[tournament card](product-reference.md#tournament-contract) overlays frozen
-gameplay on current contact and media fields. Shared bytes never contain
-tournament snapshots or private assignment inputs.
+The builder releases its connection before writing the user cache and answers from its own read even if a newer revision wins.
+Missing profiles return 404 and use the short negative cache only for absent keys. Shared bytes omit snapshots and private
+assignment inputs and set Discord and Telegram to null. The [tournament card](product-reference.md#tournament-contract)
+overlays frozen gameplay and current permitted contacts. Rollback and database restore also purge and verify `platform:profile:read-model:v1:*` within the profile access purge limits.
+
+The profile editor sends `X-Profile-Owner`. A mismatch with the authenticated user returns HTTP 409. Legacy clients may omit it.
+Personal edits apply only supplied fields under the shared user lock. Contact and gameplay saves skip catalog refreshes. Owner reads share one serializer.
+Migration `20261228_0060` stores hidden Discord values in `hidden_discord_account` and enforces a null legacy column through app rollback.
+Profile audits omit both handles. Schema downgrade refuses to discard contact settings or retained team avatars.
 
 Migration `20261223_0058` groups inserted or deleted roster members by
 tournament using PostgreSQL statement transition tables. Each statement
@@ -501,6 +498,8 @@ The release renderer separately pins the readiness location and the private `127
 ## Media boundary
 
 Uploads stream into bounded private staging. The worker decodes, validates, normalizes and re-encodes WebP variants, writes immutable R2 keys, commits metadata and removes staging. Public R2 contains no new originals. API serialization builds CDN descriptors from committed media rows and makes no render-path S3 read.
+
+The authenticated `/api/v1/profiles/me/team-avatar` upload and delete routes share personal avatar limits and variants. Only `profile_team_avatar` targets `player_profiles.team_avatar_asset_id`. Replacement and deletion lock the profile before its assets. Workers reload the locked processing row so an intervening unlink wins.
 
 FastAPI exposes no `/api/v1/uploads/*` media-serving route and has no uploads `StaticFiles` mount. Normal runtime storage has no object-read API, R2 `get_object()`/`Body.read()` proxy path or R2-to-local-disk read fallback. Historical `avatar_url`, `banner_url` and `cover_url` fields remain only as API/data-migration compatibility fields; runtime resolution ignores their stored values, and only ready `MediaDescriptor` URLs can reach public serialization. Legacy upload-URL parsing and object mutation helpers are migration tooling for existing data only and must not become browser delivery paths. Physical field removal requires a reviewed API/schema migration after data and consumer inventory.
 

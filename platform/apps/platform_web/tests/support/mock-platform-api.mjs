@@ -931,13 +931,13 @@ const server = createServer((request, response) => {
     } : { detail: "Not authenticated." });
     return;
   }
-  const profileMediaMatch = path.match(/^\/api\/v1\/profiles\/me\/(avatar|banner)$/u);
+  const profileMediaMatch = path.match(/^\/api\/v1\/profiles\/me\/(avatar|team-avatar|banner)$/u);
   const tournamentMediaMatch = path.match(/^\/api\/v1\/tournaments\/([^/]+)\/banner$/u);
   if ((profileMediaMatch || tournamentMediaMatch) && request.method === "POST") {
     request.resume();
     mockMediaSequence += 1;
     const purpose = profileMediaMatch
-      ? profileMediaMatch[1] === "avatar" ? "profile_avatar" : "profile_banner"
+      ? `profile_${profileMediaMatch[1].replace("-", "_")}`
       : "tournament_banner";
     const assetId = `00000000-0000-4000-8000-${String(mockMediaSequence).padStart(12, "0")}`;
     mockMediaAssets.set(assetId, purpose);
@@ -955,7 +955,7 @@ const server = createServer((request, response) => {
   const mediaStatusMatch = path.match(/^\/api\/v1\/media\/([^/]+)\/status$/u);
   if (mediaStatusMatch) {
     const purpose = mockMediaAssets.get(mediaStatusMatch[1]);
-    const variants = purpose === "profile_avatar"
+    const variants = purpose === "profile_avatar" || purpose === "profile_team_avatar"
       ? [128, 256, 512].map((width) => ({
           name: `avatar-${width}`,
           width,

@@ -95,6 +95,27 @@ class PlatformInstallNginxTests(unittest.TestCase):
             self.assertEqual(len(public_tls_servers), 1)
             public_tls_server = public_tls_servers[0]
             self.assertIn(MODULE.PUBLIC_GATE_INCLUDE, public_tls_server)
+            media_locations = [
+                line.removesuffix(" {")
+                for line in public_tls_server
+                if line.startswith("location ~ ") and "profiles/me/" in line
+            ]
+            self.assertEqual(len(media_locations), 1)
+            media_pattern = re.compile(media_locations[0].removeprefix("location ~ "))
+            for path in ("avatar", "team-avatar", "banner"):
+                self.assertRegex(f"/api/v1/profiles/me/{path}", media_pattern)
+            self.assertNotRegex("/api/v1/profiles/me/team-avatar/other", media_pattern)
+            self.assertNotRegex("/api/v1/profiles/me/captain", media_pattern)
+            media_blocks = MODULE._extract_exact_blocks("\n".join(public_tls_server), media_locations[0])
+            self.assertEqual(len(media_blocks), 1)
+            for directive in (
+                "client_max_body_size 6m;",
+                "limit_req zone=platform_media_uploads burst=10 nodelay;",
+                "limit_conn platform_media_connections 2;",
+                "proxy_request_buffering on;",
+                "proxy_pass http://platform_api;",
+            ):
+                self.assertIn(directive, media_blocks[0])
             report_blocks = MODULE._extract_exact_blocks(
                 "\n".join(public_tls_server),
                 "location = /api/v1/security/csp-report",

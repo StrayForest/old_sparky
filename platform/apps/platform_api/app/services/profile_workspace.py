@@ -14,6 +14,7 @@ from apps.platform_api.app.api.schemas import (
     DeadlockDreamSlotResponse,
     DeadlockProfileResponse,
     MyProfileResponse,
+    ProfileUpdateRequest,
 )
 from apps.platform_api.app.services.home_content import get_supported_deadlock_hero_names
 from apps.platform_api.app.services.media import compatibility_media_url, load_media_descriptors
@@ -29,14 +30,39 @@ from python_packages.platform_infra.models import (
 from python_packages.platform_infra.security import invalidate_user_session_cache
 
 
-async def _profile_media_descriptors(db_session: AsyncSession, profile: PlayerProfile):
+def update_profile_contacts(profile: PlayerProfile, payload: ProfileUpdateRequest) -> None:
+    """Apply a partial owner edit under the profile owner lock."""
+    fields = payload.model_fields_set
+    if fields.intersection({"discord_account", "show_discord"}):
+        value = payload.discord_account if "discord_account" in fields else profile.owner_discord_account
+        if "show_discord" in fields:
+            profile.show_discord = payload.show_discord
+        # Older application versions read discord_account without a visibility check.
+        profile.discord_account = (value or None) if profile.show_discord else None
+        profile.hidden_discord_account = None if profile.show_discord else (value or None)
+    if "show_telegram" in fields:
+        profile.show_telegram = payload.show_telegram
+    if "telegram_account" in fields:
+        profile.telegram_account = payload.telegram_account or None
+
+
+def public_profile_contacts(profile) -> dict[str, str | None]:
+    """Allowlist for public and tournament cards, including cached reads."""
+    return {
+        "discord_account": profile.discord_account if profile.show_discord else None,
+        "telegram_account": profile.telegram_account if profile.show_telegram else None,
+    }
+
+
+async def profile_media_descriptors(db_session: AsyncSession, profile: PlayerProfile):
     descriptors = await load_media_descriptors(
         db_session,
-        (profile.avatar_asset_id, profile.banner_asset_id),
+        (profile.avatar_asset_id, profile.banner_asset_id, profile.team_avatar_asset_id),
     )
     return (
         descriptors.get(profile.avatar_asset_id) if profile.avatar_asset_id else None,
         descriptors.get(profile.banner_asset_id) if profile.banner_asset_id else None,
+        descriptors.get(profile.team_avatar_asset_id) if profile.team_avatar_asset_id else None,
     )
 
 
@@ -53,14 +79,14 @@ async def _verified_steam_id(
     )
 
 
-def _serialize_profile(
+async def serialize_my_profile(
+    db_session: AsyncSession,
     profile: PlayerProfile,
     *,
     account_email: str | None,
-    avatar_media,
-    banner_media,
-    steam_id: str | None,
 ) -> MyProfileResponse:
+    avatar_media, banner_media, team_avatar_media = await profile_media_descriptors(db_session, profile)
+    steam_id = await _verified_steam_id(db_session, user_id=profile.user_id)
     return MyProfileResponse(
         user_id=profile.user_id,
         account_email=account_email,
@@ -76,12 +102,16 @@ def _serialize_profile(
         ),
         avatar_media=avatar_media,
         banner_media=banner_media,
+        team_avatar_media=team_avatar_media,
         bio=profile.bio,
         contact_email=profile.contact_email,
         region=profile.region,
         steam_id=steam_id,
         steam_linked=steam_id is not None,
-        discord_account=profile.discord_account,
+        discord_account=profile.owner_discord_account,
+        telegram_account=profile.telegram_account,
+        show_discord=profile.show_discord,
+        show_telegram=profile.show_telegram,
         captain_team_name=profile.captain_team_name,
         updated_at=profile.updated_at,
     )
@@ -170,18 +200,11 @@ async def _load_profile_workspace_parts(
         )
     profile, deadlock_profile = row
 
-    avatar_media, banner_media = await _profile_media_descriptors(db_session, profile)
-    steam_id = await _verified_steam_id(db_session, user_id=user.id)
+    owner_profile = await serialize_my_profile(db_session, profile, account_email=user.email)
     dream_slots = await _list_dream_slots(db_session, user_id=user.id)
 
     return (
-        _serialize_profile(
-            profile,
-            account_email=user.email,
-            avatar_media=avatar_media,
-            banner_media=banner_media,
-            steam_id=steam_id,
-        ),
+        owner_profile,
         (
             DeadlockProfileResponse.model_validate(deadlock_profile)
             if deadlock_profile is not None

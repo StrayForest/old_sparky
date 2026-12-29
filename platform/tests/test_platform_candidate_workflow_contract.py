@@ -2799,13 +2799,28 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIsInstance(insert_call.func, ast.Name)
         self.assertEqual(insert_call.func.id, "insert")
         self.assertEqual(ast.unparse(insert_call.args[0]), "User.__table__")
-        for dependent_model in ("PlayerProfile", "DeadlockProfile", "UserSession"):
+        # Candidate fixtures also run before the baseline database migrates.
+        # Only the shared-column INSERT may create the profile in this loop.
+        profile_inserts = [
+            index
+            for index, statement in enumerate(role_loop.body)
+            if ast.unparse(statement) == (
+                "await session.execute(_candidate_player_profile_insert("
+                "user_id=user_id, display_name=display_name))"
+            )
+        ]
+        self.assertEqual(len(profile_inserts), 1)
+        self.assertGreater(profile_inserts[0], user_insert_index)
+        self.assertNotIn("PlayerProfile", {
+            node.id for node in ast.walk(role_loop) if isinstance(node, ast.Name)
+        })
+        for dependent_model in ("DeadlockProfile", "UserSession"):
             dependent_add_index = direct_add_index(
                 lambda argument, model=dependent_model: isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
                 and argument.func.id == model
             )
-            self.assertGreater(dependent_add_index, user_insert_index)
+            self.assertGreater(dependent_add_index, profile_inserts[0])
         prepare_stages = {
             node.args[0].value
             for node in ast.walk(prepare_function)

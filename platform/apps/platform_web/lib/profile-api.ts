@@ -1,4 +1,4 @@
-import { platformApiRequest } from "@/lib/platform-api";
+import { platformApiRequest, profileMutationHeaders } from "@/lib/platform-api";
 import {
   captainPreferenceFromApi,
   captainPreferenceToApi,
@@ -27,12 +27,15 @@ type CaptainProfileResponse = {
 };
 
 export async function updateTournamentProfile(
+  ownerId: string,
   payload: TournamentProfileUpdate
 ): Promise<TournamentProfileUpdateResult> {
   const updated = await platformApiRequest<PlatformDeadlockProfile>(
     "/profiles/me/deadlock",
     {
       method: "PUT",
+      keepalive: true,
+      headers: profileMutationHeaders(ownerId),
       body: JSON.stringify({
         rank: payload.rank,
         subrank: numericSubrank(payload.subrank),
@@ -55,6 +58,7 @@ export async function updateTournamentProfile(
 }
 
 export async function updateCaptainProfile(
+  ownerId: string,
   teamName: string,
   slots: PlatformDeadlockDreamSlot[]
 ): Promise<{
@@ -65,6 +69,8 @@ export async function updateCaptainProfile(
     "/profiles/me/captain",
     {
       method: "PUT",
+      keepalive: true,
+      headers: profileMutationHeaders(ownerId),
       body: JSON.stringify({
         captain_team_name: teamName,
         slots: slots.map((slot) => ({

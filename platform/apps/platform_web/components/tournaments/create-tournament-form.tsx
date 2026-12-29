@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
-  Calendar, Check, Clock, Copy, Gamepad2, Globe, Infinity as InfinityIcon,
+  Calendar, Check, Clock, Gamepad2, Globe, Infinity as InfinityIcon,
   Layers, Lock, Minus, Plus, RefreshCcw, SlidersHorizontal, Upload, Users
 } from "lucide-react";
 import type { FormEvent } from "react";
@@ -12,7 +12,8 @@ import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
 import { CreateTournamentTicket } from "./create-tournament-ticket";
 import "./create-tournament-form.css";
-import { copyTextToClipboard } from "@/lib/clipboard";
+import { EditorTabs } from "@/components/editor/editor-tabs";
+import { CopyButton } from "@/components/editor/copy-button";
 import { deadlockRankIconPath, deadlockRankPlaceholderPath } from "@/lib/deadlock";
 import {
   checkTournamentInviteCode,
@@ -64,7 +65,6 @@ const MAX_TITLE_LENGTH = 25;
 const MAX_DESCRIPTION_LENGTH = 200;
 const MAX_DESCRIPTION_LINES = 10;
 const MAX_DESCRIPTION_LINE_LENGTH = 70;
-const COPY_CONFIRMATION_MS = 3000;
 const MAX_MANUAL_PARTICIPANTS = 99_999;
 const UNLIMITED_PARTICIPANTS = 999_999_999;
 const TEAM_COUNT_CHOICES = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192] as const;
@@ -94,7 +94,6 @@ export function CreateTournamentForm({
   const parsedServerNowMs = Date.parse(serverNowIso);
   const serverNowMs = Number.isFinite(parsedServerNowMs) ? parsedServerNowMs : Date.now();
   const inviteCodeTouchedRef = useRef(false);
-  const inviteCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inviteRequestGenerationRef = useRef(0);
   const checkingInviteRef = useRef<{ code: string; generation: number; request: Promise<boolean> } | null>(null);
   const submitInFlightRef = useRef(false);
@@ -104,14 +103,6 @@ export function CreateTournamentForm({
     inviteCode: fallbackInviteCode()
   }));
   const [section, setSection] = useState("main");
-  const [vertical, setVertical] = useState(true);
-  useEffect(() => {
-    const media = window.matchMedia("(min-width: 1080px)");
-    const sync = () => setVertical(media.matches);
-    sync();
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
-  }, []);
   const [titleTouched, setTitleTouched] = useState(false);
   const [organizerAvatarUrl, setOrganizerAvatarUrl] = useState<string | null>(null);
   const [organizerAvatarMedia, setOrganizerAvatarMedia] = useState<PlatformMediaDescriptor | null>(null);
@@ -122,7 +113,6 @@ export function CreateTournamentForm({
   const [formMessage, setFormMessage] = useState<string | null>(null);
   const [createdTournamentSlug, setCreatedTournamentSlug] = useState<string | null>(null);
   const [inviteCodeStatus, setInviteCodeStatus] = useState<"idle" | "checking" | "available" | "taken" | "unknown">("idle");
-  const [inviteCopied, setInviteCopied] = useState(false);
   useEffect(() => () => {
     if (coverPreviewUrl.startsWith("blob:")) URL.revokeObjectURL(coverPreviewUrl);
   }, [coverPreviewUrl]);
@@ -150,9 +140,6 @@ export function CreateTournamentForm({
 
   useEffect(() => () => {
     inviteRequestGenerationRef.current += 1;
-    if (inviteCopyTimerRef.current) {
-      clearTimeout(inviteCopyTimerRef.current);
-    }
   }, []);
 
   useEffect(() => {
@@ -338,7 +325,6 @@ export function CreateTournamentForm({
     }
     inviteCodeTouchedRef.current = true;
     inviteRequestGenerationRef.current += 1;
-    resetInviteCopyState();
     update({ inviteCode: normalizeInviteCode(value) });
     setInviteCodeStatus("idle");
   }
@@ -440,7 +426,6 @@ export function CreateTournamentForm({
       return;
     }
     inviteCodeTouchedRef.current = true;
-    resetInviteCopyState();
     const requestGeneration = ++inviteRequestGenerationRef.current;
     setInviteCodeStatus("checking");
     const suggestion = await generateInviteCode();
@@ -449,31 +434,6 @@ export function CreateTournamentForm({
     }
     setValues((current) => ({ ...current, inviteCode: suggestion.code }));
     setInviteCodeStatus(suggestion.verified ? "available" : "unknown");
-  }
-
-  async function copyInviteCode() {
-    if (inviteCopied || !values.inviteCode) {
-      return;
-    }
-    if (!await copyTextToClipboard(values.inviteCode)) {
-      return;
-    }
-    if (inviteCopyTimerRef.current) {
-      clearTimeout(inviteCopyTimerRef.current);
-    }
-    setInviteCopied(true);
-    inviteCopyTimerRef.current = setTimeout(() => {
-      setInviteCopied(false);
-      inviteCopyTimerRef.current = null;
-    }, COPY_CONFIRMATION_MS);
-  }
-
-  function resetInviteCopyState() {
-    if (inviteCopyTimerRef.current) {
-      clearTimeout(inviteCopyTimerRef.current);
-      inviteCopyTimerRef.current = null;
-    }
-    setInviteCopied(false);
   }
 
   function verifyInviteCode(code: string): Promise<boolean> {
@@ -546,27 +506,8 @@ export function CreateTournamentForm({
 
   return (
     <div className="create-workspace" data-server-now={serverNowIso}>
-      <form id="create-tournament-form" aria-label={t("create.form")} aria-busy={status === "saving"} onSubmit={handleCreate}>
-        <div className="creation-tabs" role="tablist" aria-label={t("create.sections")} aria-orientation={vertical ? "vertical" : "horizontal"}>
-          {sections.map(({ id, Icon, label, summary, invalid }, index) => (
-            <button type="button" role="tab" key={id} id={`tab-${id}`} aria-controls={`panel-${id}`}
-              aria-selected={section === id} tabIndex={section === id ? 0 : -1}
-              aria-labelledby={`label-${id}`} aria-describedby={`summary-${id}`}
-              className={invalid ? "has-issue" : undefined} onClick={() => setSection(id)}
-              onKeyDown={(event) => {
-                const target = { ArrowRight: index + 1, ArrowDown: index + 1, ArrowLeft: index - 1,
-                  ArrowUp: index - 1, Home: 0, End: sections.length - 1 }[event.key];
-                if (target === undefined) return;
-                event.preventDefault();
-                const next = sections[(target + sections.length) % sections.length].id;
-                setSection(next);
-                document.getElementById(`tab-${next}`)?.focus();
-              }}>
-              <Icon size={21} aria-hidden="true" />
-              <span><span id={`label-${id}`}>{label}</span><small id={`summary-${id}`}>{summary}</small></span>
-            </button>
-          ))}
-        </div>
+      <form className="workspace-fields" id="create-tournament-form" aria-label={t("create.form")} aria-busy={status === "saving"} onSubmit={handleCreate}>
+        <EditorTabs label={t("create.sections")} sections={sections} section={section} setSection={setSection} />
         <fieldset className="creation-stage" disabled={!!createdTournamentSlug || status === "saving"}>
           {sections.map(({ id }) => (
             <section key={id} id={`panel-${id}`} role="tabpanel" aria-labelledby={`tab-${id}`} hidden={section !== id}>
@@ -646,10 +587,7 @@ export function CreateTournamentForm({
                       <input id="create-code" maxLength={24} value={values.inviteCode} aria-invalid={inviteCodeStatus === "taken"}
                         onChange={(event) => updateInviteCode(event.target.value)} onBlur={() => void verifyInviteCode(values.inviteCode)} />
                       <button aria-label={t("create.generate")} type="button" onClick={() => void refreshInviteCode()}><RefreshCcw size={18} /></button>
-                      <button aria-label={t(inviteCopied ? "create.copied" : "create.copy")} disabled={inviteCopied || !values.inviteCode}
-                        type="button" onClick={() => void copyInviteCode()}>
-                        {inviteCopied ? <Check aria-hidden="true" size={17} /> : <Copy aria-hidden="true" size={17} />}
-                      </button>
+                      <CopyButton value={values.inviteCode} label={t("create.copy")} copiedLabel={t("create.copied")} />
                     </div>
                   </div>
                   <div className="creation-pair">

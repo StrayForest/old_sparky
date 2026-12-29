@@ -38,13 +38,25 @@ advertising consent. Session cookies and request protections remain in use.
   The action shares any pending token request. Clearing the session cancels
   that request and discards the cached token. A delayed `401` from the
   previous session cannot clear the new session.
-- Profile, password, avatar, contacts, captain preferences and dream slots are
-  owned by the authenticated account. New-password confirmation is an
-  independent browser field; only the password manager may fill both.
-- Anonymous public profiles use an explicit public DTO. Account/contact email,
-  SteamID and Steam-link state stay outside that contract; user-entered public
-  fields such as Discord and region remain visible. A future public email
-  feature requires a separate explicit opt-in instead of reusing account data.
+- The signed-in player owns the profile, password, media and captain
+  preferences. The editor saves valid changes after a pause and preserves
+  unsaved edits across sections. Writes from an editor opened for another
+  account fail with HTTP 409. Account security actions remain explicit.
+  New-password confirmation is an independent browser field. Only the
+  password manager may fill both fields.
+- The player card shows the first three heroes in selection order. The API
+  accepts existing pools of up to twelve heroes. Profile and teammate choices
+  accept all 44 bundled heroes alongside live catalog additions, including
+  during partial catalog refreshes.
+  The captain's team avatar and optional 15-character name are separate from
+  the player's avatar and nickname. Six profile slots hold choices for five
+  teammates and one reserve, with up to four roles and five heroes per slot.
+- Discord and Telegram visibility default to on independently. A public or
+  tournament card returns a handle only when provided and enabled. A hidden
+  or empty handle returns null. Only the account owner can read hidden values
+  or the switches. Anonymous profiles include region and exclude account and
+  contact email, SteamID and Steam-link state. Any future public email field
+  requires separate opt-in.
 - Organizer scope applies only to owned tournaments. Admin and superadmin
   checks remain application-side even when Cloudflare Access is enabled.
 - Admin roster operations are intent-specific: the control center separates
@@ -223,7 +235,7 @@ exceptions live in the [security audit](application-security-audit.md).
   platform admins. A recorded yes and a snapshot in the roster's source
   round give `gameplay_frozen: true`. Otherwise the card shows the current
   profile, including for legacy rounds and manual fixtures. The nickname,
-  avatar, banner and permitted tournament contacts (Discord and Steam) stay
+  avatars, banner and permitted contacts (Discord, Telegram and Steam) stay
   current in both cases. The card excludes email and dream slots. Invite
   codes alone never authorize a card.
 - Admin and superadmin users can resume manual tournament test fixtures through

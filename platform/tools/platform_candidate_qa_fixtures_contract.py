@@ -293,6 +293,20 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
         }
         self.assertEqual(cleanup_audit_columns, {"actor_user_id", "subject_id"})
 
+    def test_player_profile_seed_binds_only_columns_shared_with_baseline(self) -> None:
+        from sqlalchemy.dialects import postgresql
+
+        statement = fixtures._candidate_player_profile_insert(
+            user_id="candidate-user", display_name="Candidate"
+        )
+        compiled = statement.compile(dialect=postgresql.dialect(paramstyle="named"))
+        self.assertEqual(
+            str(compiled),
+            "INSERT INTO platform.player_profiles (user_id, display_name) "
+            "VALUES (:user_id, :display_name)",
+        )
+        self.assertEqual(compiled.params, {"user_id": "candidate-user", "display_name": "Candidate"})
+
     def test_candidate_profile_roles_match_backend_allowlist_and_update_bounds(self) -> None:
         from apps.platform_api.app.api.schemas import DeadlockProfileUpdateRequest
         from python_packages.platform_domain.deadlock.constants import ROLE_OPTIONS

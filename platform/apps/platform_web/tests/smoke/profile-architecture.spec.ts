@@ -112,26 +112,22 @@ test("captain tab is server seeded and saves through one atomic endpoint", async
       request.method() === "PUT" &&
       url.pathname.startsWith("/api/v1/profiles/me")
     ) {
-      writes.push(url.pathname);
+      writes.push(url.pathname + " " + request.headers()["x-profile-owner"]);
     }
   });
 
   await page.goto("/profile/me?tab=captain");
-  await expect(
-    page.getByRole("button", { name: "Профиль капитана" })
-  ).toHaveClass(/active/);
-  await expect(page.getByTestId("profile-captain-team-name")).toHaveValue(
-    "OldTeam"
-  );
-
-  await page.getByTestId("profile-captain-team-name").fill("Atomic Team");
-  await page.getByTestId("profile-save-captain-button").click();
-  await expect(page.getByTestId("profile-save-captain-button")).toContainText(
-    "Сохранено"
-  );
+  await expect(page.getByRole("tab", { name: "Капитан" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("profile-captain-team-name")).toHaveCount(0);
+  await page.getByRole("button", { name: "Изменить — Название команды" }).click();
+  const field = page.getByTestId("profile-captain-team-name");
+  await expect(field).toHaveValue("OldTeam");
+  await expect(field).toHaveAttribute("maxlength", "15");
+  await field.fill("Atomic Team");
+  await expect(page.getByTestId("profile-save-status")).toContainText("Сохранено");
 
   expect(browserReads).toEqual([]);
-  expect(writes).toEqual(["/api/v1/profiles/me/captain"]);
+  expect(writes).toEqual(["/api/v1/profiles/me/captain u_lisalexy"]);
 });
 
 test("stored captain priority is visible after SSR and tab URL stays shareable", async ({
@@ -147,9 +143,9 @@ test("stored captain priority is visible after SSR and tab URL stays shareable",
     page.getByTestId("profile-pill-повысить")
   ).toHaveClass(/active/);
 
-  await page.getByRole("button", { name: "Профиль капитана" }).click();
+  await page.getByRole("tab", { name: "Капитан" }).click();
   await expect(page).toHaveURL(/[?&]tab=captain(?:&|$)/);
-  await page.getByRole("button", { name: "Аккаунт" }).click();
+  await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect(page).toHaveURL(/[?&]tab=account(?:&|$)/);
 });
 
@@ -169,20 +165,20 @@ test("profile tabs mount lazily and share the security config request", async ({
   });
 
   await page.goto("/profile/me?tab=tournament");
-  await expect(page.getByTestId("profile-save-account-button")).toHaveCount(0);
+  await expect(page.getByTestId("profile-confirm-email")).toHaveCount(0);
   expect(securityConfigRequests).toBe(0);
 
-  await page.getByRole("button", { name: "Аккаунт", exact: true }).click();
-  await expect(page.getByTestId("profile-save-account-button")).toBeVisible();
+  await page.getByRole("tab", { name: "Безопасность", exact: true }).click();
+  await expect(page.getByTestId("profile-confirm-email")).toBeVisible();
   await expect.poll(() => securityConfigRequests).toBe(1);
 
-  await page.getByRole("button", { name: "Турнирный профиль", exact: true }).click();
-  await page.getByRole("button", { name: "Аккаунт", exact: true }).click();
-  await expect(page.getByTestId("profile-save-account-button")).toBeVisible();
+  await page.getByRole("tab", { name: "Игровые данные", exact: true }).click();
+  await page.getByRole("tab", { name: "Безопасность", exact: true }).click();
+  await expect(page.getByTestId("profile-confirm-email")).toBeVisible();
   expect(securityConfigRequests).toBe(1);
 });
 
-test("atomic captain editor preserves hero picker layout and save semantics", async ({
+test("captain saves only valid atomic snapshots and keeps collapsed roles and portraits visible", async ({
   page,
 }, testInfo) => {
   test.skip(!["desktop", "mobile-layout"].includes(testInfo.project.name), "Profile UI contract is covered on desktop and phone layouts.");
@@ -211,166 +207,159 @@ test("atomic captain editor preserves hero picker layout and save semantics", as
   });
 
   await page.goto("/profile/me?tab=captain");
-  await expect(
-    page.getByRole("heading", {
-      name: "Автоматическое формирование команд для капитана",
-    })
-  ).toBeVisible();
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(0);
-
-  const firstSlotCard = page.locator(".dream-slot-card").first();
-  const firstSlotHeroes = firstSlotCard.locator(".dream-selected-heroes");
-  const firstSlotBadge = firstSlotCard.locator(".state-badge");
-  const firstSlotToggle = page.getByTestId(
-    "profile-dream-slot-1-heroes-toggle"
-  );
-  const teamNameInput = page.getByTestId("profile-captain-team-name");
-  const saveButton = page.getByTestId("profile-save-captain-button");
-  const cancelButton = page.getByTestId("profile-cancel-captain-button");
-  const carryButton = firstSlotCard.getByRole("button", {
-    name: "Carry",
-    exact: true,
-  });
-  const supportButton = firstSlotCard.getByRole("button", {
-    name: "Support",
-    exact: true,
-  });
-
-  await expect(firstSlotBadge).toHaveText("Не настроен");
-  await expect(teamNameInput).toHaveValue("OldTeam");
-  await expect(saveButton).toBeDisabled();
-  await expect(cancelButton).toBeDisabled();
-
-  await teamNameInput.fill("SmokeTeam");
-  await carryButton.click();
-  await expect(saveButton).toBeEnabled();
-  await saveButton.click();
-  await expect(saveButton).toContainText("Сохранено");
-  await expect(firstSlotBadge).toHaveText("Настроен");
-  expect(requestBodies).toHaveLength(1);
-  const roleOnlyRequest = requestBodies[0]!;
-  expect(roleOnlyRequest).toMatchObject({
-    captain_team_name: "SmokeTeam",
-  });
-  expect(roleOnlyRequest.slots[0]).toMatchObject({
-    slot_number: 1,
-    allowed_roles: ["Carry"],
-    desired_heroes: [],
-  });
-
-  await supportButton.click();
-  await expect(cancelButton).toBeEnabled();
-  await cancelButton.click();
-  await expect(carryButton).toHaveClass(/active/);
-  await expect(supportButton).not.toHaveClass(/active/);
-  await expect(saveButton).toBeDisabled();
-
-  const emptyHeroesBox = await firstSlotHeroes.boundingBox();
-  expect(emptyHeroesBox?.height).toBeGreaterThanOrEqual(52);
-  await expect(firstSlotHeroes).toContainText("Герои не выбраны.");
-
-  await firstSlotToggle.click();
-  const picker = page.getByTestId("profile-dream-slot-1-hero-picker");
-  await expect(picker).toBeVisible();
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(1);
-  const newlyCataloguedHero = page.getByTestId("profile-dream-slot-1-hero-source-new-hero");
-  await expect(newlyCataloguedHero).toBeVisible();
-  const pickerImages = picker.locator("img");
-  const pickerImageCount = await pickerImages.count();
-  expect(pickerImageCount).toBeGreaterThan(0);
-  const gameAssetsResponse = await page.request.get("/api/v1/content/game-assets");
-  expect(gameAssetsResponse.ok()).toBe(true);
-  const gameAssets = await gameAssetsResponse.json() as {
-    heroes: Array<{ name: string; image_url?: string | null; image_candidates?: string[] }>;
-  };
-  const imageAssetsByName = new Map(gameAssets.heroes.map((hero) => [hero.name, hero]));
-  for (let imageIndex = 0; imageIndex < pickerImageCount; imageIndex += 1) {
-    const image = pickerImages.nth(imageIndex);
-    await image.scrollIntoViewIfNeeded();
-    await expect.poll(
-      () => image.evaluate(async (element) => {
-        const pickerImage = element as HTMLImageElement;
-        if (!pickerImage.complete) return false;
-        try {
-          await pickerImage.decode();
-        } catch {
-          return false;
-        }
-        return pickerImage.naturalWidth > 0 && pickerImage.naturalHeight > 0;
-      }),
-      { message: `Profile picker hero image ${imageIndex + 1} should decode`, timeout: 10_000 },
-    ).toBe(true);
-    const heroName = (await image.locator("xpath=ancestor::button").innerText()).trim();
-    const imageAsset = imageAssetsByName.get(heroName);
-    if (imageAsset?.image_url || imageAsset?.image_candidates?.length) {
-      const expectedSources = [
-        ...(imageAsset.image_candidates ?? []),
-        imageAsset.image_url,
-        `/assets/heroes/${encodeURIComponent(heroName.replaceAll(" ", "_"))}.png`,
-      ].filter((source): source is string => Boolean(source));
-      expect(expectedSources).toContain(await image.getAttribute("src"));
-    }
+  await expect(page.locator(".profile-teammate")).toHaveCount(6);
+  const toggle = page.getByTestId("profile-dream-slot-1-heroes-toggle");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await page.getByTestId("profile-dream-slot-1-hero-abrams").click();
+  await expect(page.getByTestId("profile-captain-validation")).toContainText("Выберите хотя бы одну роль");
+  await page.getByRole("tab", { name: "Мои герои" }).click();
+  // The mock adds a forward-compatible catalog entry to the 44 bundled names.
+  await expect(page.locator(".profile-heroes .profile-portraits button")).toHaveCount(45);
+  await expect(page.getByRole("button", { name: "Source New Hero" })).toBeVisible();
+  await page.getByRole("tab", { name: "Капитан" }).click();
+  expect(requestBodies).toHaveLength(0);
+  const slot = page.locator(".profile-teammate").first();
+  await slot.getByRole("button", { name: "Carry", exact: true }).click();
+  await slot.getByRole("button", { name: "Support", exact: true }).click();
+  for (const hero of ["apollo", "bebop", "billy", "calico"]) {
+    await page.getByTestId("profile-dream-slot-1-hero-" + hero).click();
   }
-  const teammateGridBox = await page.locator(".teammate-grid").boundingBox();
-  const pickerBox = await picker.boundingBox();
-  expect(pickerBox?.width).toBeGreaterThanOrEqual(
-    (teammateGridBox?.width ?? 0) - 2
-  );
-
-  const abrams = page.getByTestId("profile-dream-slot-1-hero-abrams");
-  await abrams.click();
-  await expect(abrams).toHaveClass(/selected/);
-  await saveButton.click();
-  await expect(saveButton).toContainText("Сохранено");
-  await expect(page.locator(".dream-hero-picker-panel")).toHaveCount(0);
-  expect(requestBodies).toHaveLength(2);
-  const firstHeroRequest = requestBodies[1]!;
-  expect(firstHeroRequest.slots[0]).toMatchObject({
-    allowed_roles: ["Carry"],
-    desired_heroes: ["Abrams"],
-  });
-
-  await firstSlotToggle.click();
-  await page.getByTestId("profile-dream-slot-1-hero-apollo").click();
-  await page.getByTestId("profile-dream-slot-1-hero-bebop").click();
-  await page.getByTestId("profile-dream-slot-1-hero-billy").click();
-  await page.getByTestId("profile-dream-slot-1-hero-calico").click();
-  await expect(
-    page.getByTestId("profile-dream-slot-1-hero-dynamo")
-  ).toBeDisabled();
-
-  await saveButton.click();
-  await expect(saveButton).toContainText("Сохранено");
-  await expect(saveButton).toBeDisabled();
-  await expect(cancelButton).toBeDisabled();
-  expect(requestBodies).toHaveLength(3);
-  const finalRequest = requestBodies[2]!;
-  expect(finalRequest.slots[0]).toMatchObject({
-    slot_number: 1,
-    allowed_roles: ["Carry"],
+  await expect(page.getByTestId("profile-dream-slot-1-hero-dynamo")).toBeDisabled();
+  await toggle.click();
+  await expect(toggle).toContainText("Carry · Support");
+  await expect(toggle.locator("img")).toHaveCount(5);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
+  const last = requestBodies.at(-1)!;
+  expect(last.slots).toHaveLength(6);
+  expect(last.slots[0]).toMatchObject({
+    allowed_roles: ["Carry", "Support"],
     desired_heroes: ["Abrams", "Apollo", "Bebop", "Billy", "Calico"],
   });
+  expect(requestBodies.every((body) => body.slots[0].allowed_roles.length > 0)).toBe(true);
+});
 
-  if ((page.viewportSize()?.width ?? 0) <= 820) {
-    const heroPositions = await firstSlotHeroes
-      .locator(".dream-selected-hero")
-      .evaluateAll((heroes) =>
-        heroes.map((hero) => ({
-          top: hero.getBoundingClientRect().top,
-          width: hero.getBoundingClientRect().width,
-        }))
-      );
-    expect(heroPositions).toHaveLength(5);
-    expect(
-      Math.max(...heroPositions.slice(0, 3).map(({ top }) => top)) -
-        Math.min(...heroPositions.slice(0, 3).map(({ top }) => top))
-    ).toBeLessThanOrEqual(1);
-    expect(heroPositions[3].top).toBeGreaterThan(heroPositions[0].top);
-    expect(
-      new Set(heroPositions.slice(0, 3).map(({ width }) => Math.round(width)))
-        .size
-    ).toBe(1);
-  }
+test("profile autosave coalesces changes and serializes the latest draft through a stale response", async ({ page }) => {
+  await authenticateTestUser(page);
+  const writes: { rank: string; pool: string[] }[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/profiles/me/deadlock", async (route) => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    if (writes.length === 1) await held;
+    await route.fulfill({ json: body });
+  });
+  await page.goto("/profile/me");
+  await page.clock.install();
+  await page.clock.fastForward(1000);
+  expect(writes).toHaveLength(0);
+  await page.getByTestId("profile-pill-phantom").click();
+  await page.getByTestId("profile-pill-eternus").click();
+  await page.clock.fastForward(1000);
+  expect(writes).toHaveLength(0);
+  await page.getByTestId("profile-pill-phantom").click();
+  await expect.poll(() => writes.length).toBe(1);
+  await page.getByTestId("profile-pill-oracle").click();
+  await page.getByRole("tab", { name: "Мои герои" }).click();
+  await page.getByRole("button", { name: "Герой 2" }).click();
+  await page.getByRole("searchbox").fill("Nurse");
+  await page.getByRole("button", { name: "Nurse Harrow" }).click();
+  await page.clock.fastForward(1000);
+  expect(writes).toHaveLength(1);
+  release();
+  await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toMatchObject({ rank: "Oracle", pool: ["Abrams", "Nurse Harrow", "Bebop"] });
+  await expect(page.locator(".profile-card-stats")).toContainText("Oracle VI");
+});
+
+test("logout drains the current profile write and the latest draft in order", async ({ page }) => {
+  await authenticateTestUser(page);
+  const calls: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/profiles/me/deadlock", async (route) => {
+    const body = route.request().postDataJSON();
+    calls.push(body.rank + " " + route.request().headers()["x-profile-owner"]);
+    if (calls.length === 1) await held;
+    await route.fulfill({ json: body });
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    calls.push("logout");
+    await route.fulfill({ status: 204 });
+  });
+  await page.goto("/profile/me");
+  const warns = () => page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  expect(await warns()).toBe(false);
+  await page.getByTestId("profile-pill-phantom").click();
+  await expect.poll(() => calls.length).toBe(1);
+  await page.getByTestId("profile-pill-oracle").click();
+  await page.getByRole("tab", { name: "Безопасность" }).click();
+  expect(await warns()).toBe(true);
+  await page.getByTestId("profile-logout-button").click();
+  await expect(page.getByTestId("profile-logout-button")).toBeDisabled();
+  expect(calls).toEqual(["Phantom u_lisalexy"]);
+  release();
+  await expect(page).toHaveURL(/\/$/u);
+  expect(calls).toEqual(["Phantom u_lisalexy", "Oracle u_lisalexy", "logout"]);
+});
+
+test("rejected owner keeps changes unsaved until intentional sign-out", async ({ page }) => {
+  await authenticateTestUser(page);
+  let logoutCount = 0;
+  await page.route("**/api/v1/profiles/me", async (route) => {
+    await route.fulfill({ status: 409, json: { detail: "Profile owner changed. Reload the page before saving." } });
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    logoutCount++;
+    await route.fulfill({ status: 204 });
+  });
+  await page.goto("/profile/me?tab=personal");
+  await page.getByRole("switch", { name: "Discord" }).click();
+  await page.getByRole("tab", { name: "Безопасность" }).click();
+  await page.getByTestId("profile-logout-button").click();
+  await expect(page.getByTestId("profile-personal-validation")).toContainText("Аккаунт изменился");
+  expect(await page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
+  expect(logoutCount).toBe(0);
+  await page.getByRole("button", { name: "Выйти без сохранения" }).click();
+  await expect(page).toHaveURL(/\/$/u);
+  expect(logoutCount).toBe(1);
+});
+
+test("contact privacy is independent, retries explicitly and omits unrelated account fields", async ({ page }) => {
+  await authenticateTestUser(page);
+  const writes: Record<string, unknown>[] = [];
+  await page.route("**/api/v1/profiles/me", async (route) => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    await route.fulfill(writes.length === 1 ? { status: 503, json: { detail: "Недоступно" } }
+      : { json: { user_id: "u_lisalexy", display_name: "lisalexy", ...body } });
+  });
+  await page.goto("/profile/me?tab=personal");
+  const card = page.locator(".profile-card");
+  await expect(card.getByRole("button", { name: "Скопировать Discord" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "Скопировать Telegram" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Изменить — Ник" }).click();
+  await page.getByTestId("profile-nickname").fill("Ol");
+  await page.getByTestId("profile-nickname").fill("🐈");
+  await expect(page.getByText("Ник должен содержать от 2 до 15 символов.")).toBeVisible();
+  await page.getByRole("switch", { name: "Discord" }).click();
+  await expect(card).not.toContainText("lisalexy#4821");
+  await expect(card.getByRole("button", { name: "Скопировать Discord" })).toHaveCount(0);
+  await expect(page.getByTestId("profile-personal-validation")).toContainText("Недоступно");
+  expect(writes).toEqual([{ show_discord: false }]);
+  await page.getByRole("button", { name: "Повторить", exact: true }).click();
+  await expect.poll(() => writes.length).toBe(2);
+  await page.getByRole("button", { name: "Изменить — Telegram" }).click();
+  await page.getByTestId("profile-telegram").fill("@player");
+  await expect(page.getByRole("switch", { name: "Telegram" })).toHaveAttribute("aria-checked", "true");
+  await expect(card.getByRole("link")).toHaveCount(0);
+  await card.getByRole("button", { name: "Скопировать Telegram" }).click();
+  await expect(card.getByRole("button", { name: "Telegram: скопировано" })).toBeDisabled();
+  await expect.poll(() => writes.at(-1)).toEqual({ telegram_account: "@player" });
+  expect(writes).toHaveLength(3);
 });
 
 test("public profile loads the local hero image when its catalog source fails", async ({ page }) => {

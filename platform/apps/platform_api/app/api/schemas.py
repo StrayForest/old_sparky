@@ -592,6 +592,10 @@ class ProfileResponse(BaseModel):
 
 class MyProfileResponse(ProfileResponse):
     account_email: EmailStr | None
+    telegram_account: str | None
+    show_discord: bool
+    show_telegram: bool
+    team_avatar_media: MediaDescriptorResponse | None = None
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -603,7 +607,15 @@ class ProfileUpdateRequest(BaseModel):
     contact_email: EmailStr | None = Field(default=None, max_length=254)
     region: str | None = Field(default=None, max_length=40)
     discord_account: str | None = Field(default=None, max_length=64)
+    telegram_account: str | None = Field(default=None, max_length=64)
+    show_discord: bool = Field(default=True, strict=True)
+    show_telegram: bool = Field(default=True, strict=True)
     captain_team_name: str | None = Field(default=None, max_length=15)
+
+    @field_validator("display_name", "discord_account", "telegram_account", mode="before")
+    @classmethod
+    def trim_player_fields(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class DeadlockProfileUpdateRequest(BaseModel):
@@ -639,6 +651,8 @@ class PublicProfileResponse(BaseModel):
     bio: str | None
     region: str | None
     discord_account: str | None
+    telegram_account: str | None
+    team_avatar_media: MediaDescriptorResponse | None = None
     captain_team_name: str | None = None
     deadlock_profile: DeadlockProfileResponse | None = None
 
@@ -1200,6 +1214,8 @@ class TournamentProfileResponse(BaseModel):
     steam_id: str | None
     steam_linked: bool = False
     discord_account: str | None
+    telegram_account: str | None = None
+    team_avatar_media: MediaDescriptorResponse | None = None
     captain_team_name: str | None = None
     updated_at: datetime
 

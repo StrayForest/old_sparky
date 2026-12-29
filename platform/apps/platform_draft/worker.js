@@ -719,9 +719,10 @@ function normalizeGameAssetRoster(value) {
     if (!id || seenIds.has(id) || seenNames.has(nameKey)) continue;
     seenIds.add(id);
     seenNames.add(nameKey);
-    const fallback = HERO_BY_ID.get(id);
-    const image = safeHeroImage(candidate.image_url, fallback?.image, name);
+    const bundled = HERO_BY_ID.get(id);
+    const image = safeHeroImage(candidate.image_url, bundled?.image, name);
     const imageCandidates = uniqueHeroImageCandidates([
+      bundled?.image,
       image,
       ...safeHeroImageCandidates(candidate.image_candidates),
     ]).slice(0, 4);

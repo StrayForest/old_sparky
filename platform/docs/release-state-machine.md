@@ -2,7 +2,7 @@
 
 - Status: Active release design
 - Owner: Production operator and platform maintainers
-- Last reviewed: 2026-11-23
+- Last reviewed: 2026-12-29
 
 This document owns the end-to-end release transaction. Normal production
 releases start through the exact-SHA GitHub Actions chain. Before the child
@@ -277,14 +277,14 @@ complete P/E receipt tuple and prior-open digest are present.
 
 The rollback target's systemd units and Nginx configuration are installed while
 the receipt is in `rollback-runtime-pending`, before any restart or smoke.
-Before the restored release can restart, the transaction purges the fixed
-legacy profile-access cache namespaces and records `rollback-cache-purged`.
-That phase is the durable proof that the old runtime cannot reuse stale v1
-authorization projections. Recovery resumes restart only from this phase; an
-older `restart-pending` receipt lacks purge proof and fails closed with its receipts
-retained. In a candidate-gated rollback, a purge failure retains the closed
-gate and transaction; recovery resumes toward the authenticated E target and
-does not restore P while the public gate remains closed.
+Before restart, the `current-before` release's API helper clears the three v1
+tournament profile-access prefixes and `platform:profile:read-model:v1:*` so
+older code cannot reuse stale grants or expose a hidden Discord account.
+It verifies all four are empty. Restart requires `rollback-cache-purged` with
+the unchanged proof scope `tournament-profile-access-v1`. A legacy `restart-pending`
+receipt lacks proof and fails closed with receipts retained. A purge failure
+in a candidate-gated rollback retains the closed gate and transaction. Recovery
+resumes toward authenticated E without restoring P while the gate is closed.
 `--no-restart` still restores units and Nginx but deliberately omits service
 restart and smoke. Runtime restore always invokes the unit installer with
 `PLATFORM_ENABLE_SYSTEMD_UNITS=0`, so restoring unit files never enables or
@@ -373,12 +373,12 @@ the original transaction and evidence and follow the documented recovery path.
     --app-dir /opt/oldsparky/platform
   ```
 
-  This restores the recorded pointers and venv, reapplies the old units and
-  Nginx configuration without an unconditional restart, then idempotently
-  purges the fixed legacy profile-access cache namespaces before reactivating
-  the prior runtime, then restarts and checks only services that were active
-  before the transaction. If the source-bound purge cannot complete, recovery
-  keeps the application services stopped and retains the transaction.
+  This restores the recorded pointers and venv and reapplies the old units
+  and Nginx configuration. The candidate's API helper idempotently purges
+  the three v1 tournament profile-access prefixes and `platform:profile:read-model:v1:*`.
+  Recovery then restarts and checks only services active before the transaction.
+  If the source-bound purge cannot complete, recovery keeps the application
+  services stopped and retains the transaction.
   Services intentionally inactive before quiesce remain stopped. A restart,
   readiness, pointer or identity mismatch retains the receipt for another
   recovery attempt. The confirmation is an operator statement that the

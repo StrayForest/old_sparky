@@ -1,9 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { CopyButton } from "@/components/editor/copy-button";
 import {
-  Check,
-  Copy,
+  Send,
   LockKeyhole,
   MapPin,
   UserRound
@@ -13,49 +12,14 @@ import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
 import { DeadlockHeroImage } from "@/components/media/deadlock-hero-image";
 import { PreparedMedia } from "@/components/media/prepared-media";
-import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   deadlockRankIconPath,
   deadlockRankPlaceholderPath
 } from "@/lib/deadlock";
 import type { ContactField, PlayerProfile } from "@/lib/types";
 
-const COPY_CONFIRMATION_MS = 3000;
-const contactCopyLabels: Record<string, string> = {
-  "Discord": "Скопировать Discord",
-  "Steam ID": "Скопировать Steam ID",
-  "Регион": "Скопировать регион"
-};
-
 export function PublicProfileView({ heroOptions = [], profile }: { profile: PlayerProfile; heroOptions?: Array<{ name: string; imageUrl: string | null; imageCandidates?: string[] }> }) {
   const { t } = useI18n();
-  const [copiedContact, setCopiedContact] = useState<string | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => () => {
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-    }
-  }, []);
-
-  async function copyContact(contact: ContactField) {
-    const value = contact.value.trim();
-    if (!value || copiedContact === contact.label) {
-      return;
-    }
-    if (!await copyTextToClipboard(value)) {
-      return;
-    }
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-    }
-    setCopiedContact(contact.label);
-    copyTimerRef.current = setTimeout(() => {
-      setCopiedContact(null);
-      copyTimerRef.current = null;
-    }, COPY_CONFIRMATION_MS);
-  }
-
   return (
     <div className="public-profile-view">
       <section className="panel public-profile-summary">
@@ -131,12 +95,7 @@ export function PublicProfileView({ heroOptions = [], profile }: { profile: Play
         <section className="panel public-profile-section public-profile-contact-section">
           <div className="public-profile-contacts">
             {profile.contacts.map((contact) => (
-              <ProfileContact
-                contact={contact}
-                copied={copiedContact === contact.label}
-                key={contact.label}
-                onCopy={() => void copyContact(contact)}
-              />
+              <ProfileContact contact={contact} key={contact.label} />
             ))}
           </div>
         </section>
@@ -175,17 +134,10 @@ function ProfileStat({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ProfileContact({
-  contact,
-  copied,
-  onCopy
-}: {
-  contact: ContactField;
-  copied: boolean;
-  onCopy: () => void;
-}) {
+export function ProfileContact({ contact }: { contact: ContactField }) {
+  const { t } = useI18n();
   const rawValue = contact.value.trim();
-  const value = rawValue || "Не указано";
+  const value = rawValue || t("profile.empty");
   const icon = contactIcon(contact.label);
   return (
     <div className="public-profile-contact">
@@ -194,16 +146,9 @@ function ProfileContact({
         <small>{contact.label}</small>
         <span>{value}</span>
       </div>
-      <button
-        aria-label={copied ? `${contact.label}: скопировано` : (contactCopyLabels[contact.label] ?? `Скопировать ${contact.label}`)}
-        className={copied ? "public-profile-copy-button copied" : "public-profile-copy-button"}
-        disabled={copied || !rawValue}
-        onClick={onCopy}
-        title={copied ? "Скопировано" : "Скопировать"}
-        type="button"
-      >
-        {copied ? <Check aria-hidden="true" size={17} /> : <Copy aria-hidden="true" size={17} />}
-      </button>
+      {rawValue && <CopyButton className="public-profile-copy-button" value={rawValue}
+        label={t("profile.copy", { label: contact.label })}
+        copiedLabel={t("profile.copied", { label: contact.label })} />}
     </div>
   );
 }
@@ -212,6 +157,7 @@ function contactIcon(label: string) {
   if (label === "Discord") {
     return <DiscordIcon size={18} />;
   }
+  if (label === "Telegram") return <Send size={18} />;
   if (label === "Steam ID") {
     return <SteamIcon size={18} />;
   }

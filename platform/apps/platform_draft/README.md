@@ -36,16 +36,24 @@ The production workflow hashes the sorted generated WebP filenames and byte
 digests, writes that asset-set digest into the compiled roster, uploads the
 candidate's thumbnails to its matching R2 prefix, and verifies every CDN
 response byte before activating the Worker. Keep prior prefixes so open rooms
-and cached clients can continue reading their pinned hero images. The asset
-generator defaults to `v1` for local output; production builds pass its content
-digest to the static asset builder.
+and cached clients can continue reading their pinned hero images. The static
+asset builder defaults to `v1` locally. Production builds pass it the digest
+from the thumbnail generator.
+
+Keep the 44 entries in `public/heroes.js` in sync with the
+[web hero PNGs](../platform_web/public/assets/heroes/README.md). Preserve each public
+`draft_id` for room actions. If the generated filename differs from that ID,
+provide its WebP stem as the third field. For example, Violet uses room ID
+`artist` and thumbnail `violet.webp`.
 
 The Worker refreshes the selectable roster from the public
 `/api/v1/content/game-assets` endpoint and caches it for five minutes. It only
 accepts the configured HTTPS origin and path, requests with manual redirect
-handling, and rejects redirects before reading a response body. If the source
-is unavailable, it uses the bundled roster; newly created rooms pin the roster
-they received, while existing room rosters stay unchanged.
+handling, and rejects redirects before reading a response body. For known
+IDs the Worker puts the generated thumbnail first, then validated image
+alternatives from the catalog. If the source is unavailable, the Worker
+keeps its last cached roster or uses the bundled roster. New rooms pin the
+roster they received. Existing rooms keep their original roster.
 
 ## Cloudflare deploy
 

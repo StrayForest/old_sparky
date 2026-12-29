@@ -156,7 +156,7 @@ test("live player completes the accelerated tournament journey through visible c
         "base64",
       ),
     });
-    const coverPreview = coverPage.locator(".cover-box .cover-preview-image");
+    const coverPreview = coverPage.locator(".creation-upload img");
     await expect(coverPreview).toHaveAttribute("src", /^blob:/u);
     await expect(coverPreview).toHaveCSS("object-fit", "cover");
     await coverPage.close();
@@ -169,18 +169,19 @@ test("live player completes the accelerated tournament journey through visible c
 
     await playerPage.getByTestId("profile-pill-phantom").click();
     await playerPage.getByTestId("profile-pill-vi").click();
+    await playerPage.getByTestId("profile-hours").click();
     await playerPage.getByTestId("profile-pill-1501-2000").click();
     await playerPage.getByTestId("profile-pill-carry").click();
+    await playerPage.getByRole("tab", { name: "Мои герои" }).click();
     await playerPage.getByRole("button", { name: "Abrams", exact: true }).click();
     await playerPage.getByRole("button", { name: "Apollo", exact: true }).click();
-    await playerPage.getByRole("button", { name: "Bebop", exact: true }).click();
     const profileUpdateResponse = playerPage.waitForResponse((response) => (
       response.request().method() === "PUT"
       && new URL(response.url()).pathname === "/api/v1/profiles/me/deadlock"
     ));
-    await playerPage.getByTestId("profile-save-settings-button").click();
+    await playerPage.getByRole("button", { name: "Bebop", exact: true }).click();
     expect((await profileUpdateResponse).status()).toBe(200);
-    await expect(playerPage.getByTestId("profile-save-settings-button")).toHaveText(/Сохранено/);
+    await expect(playerPage.getByTestId("profile-save-status")).toHaveText(/Сохранено/);
     confirmedBrowserMutations.add("PUT:/api/v1/profiles/me/deadlock");
     await screenshot(playerPage, testInfo, "02-profile-complete");
 

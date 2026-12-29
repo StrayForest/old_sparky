@@ -509,10 +509,12 @@ async def _validate_media_scope(
             select(
                 PlayerProfile.user_id,
                 PlayerProfile.avatar_asset_id,
+                PlayerProfile.team_avatar_asset_id,
                 PlayerProfile.banner_asset_id,
             ).where(
                 or_(
                     PlayerProfile.avatar_asset_id.in_(media_ids),
+                    PlayerProfile.team_avatar_asset_id.in_(media_ids),
                     PlayerProfile.banner_asset_id.in_(media_ids),
                     PlayerProfile.user_id.in_(user_ids),
                 )
@@ -521,7 +523,7 @@ async def _validate_media_scope(
     ).all() if media_ids or user_ids else []
     for row in profile_rows:
         profile_user_id = str(row.user_id)
-        for asset_id in (row.avatar_asset_id, row.banner_asset_id):
+        for asset_id in (row.avatar_asset_id, row.team_avatar_asset_id, row.banner_asset_id):
             if asset_id is None:
                 continue
             normalized_asset_id = str(asset_id)

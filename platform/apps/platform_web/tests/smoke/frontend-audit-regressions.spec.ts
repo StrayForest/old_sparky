@@ -1675,20 +1675,18 @@ test("tournament creation serializes submit and invite-code async state", () => 
   expect(source("lib/i18n.ts")).toContain("Пн Вт Ср Чт Пт Сб Вс");
 });
 
-test("profile editor mutations cannot overlap their editable drafts", () => {
-  const account = source("components/profile/editor/account-profile-tab.tsx");
-  const tournament = source("components/profile/editor/tournament-profile-tab.tsx");
-  const captain = source("components/profile/editor/captain-profile-tab.tsx");
+test("profile editor serializes writes independently of mutable drafts", () => {
+  const editor = source("components/profile/editor/profile-editor.tsx");
+  const queue = source("components/profile/editor/use-profile-autosave.ts");
 
-  expect(account).toContain("const accountSaveInFlightRef = useRef(false)");
-  expect(account).toContain("if (accountSaveInFlightRef.current)");
-  expect(account).toContain("disabled={saveState === \"saving\"}");
-
-  for (const editor of [tournament, captain]) {
-    expect(editor).toContain("const saveInFlightRef = useRef(false)");
-    expect(editor).toContain("if (saveInFlightRef.current)");
-    expect(editor).toContain("disabled={saveState === \"saving\"}");
-  }
+  expect(editor.match(/= useProfileAutosave/gu)).toHaveLength(3);
+  expect(queue).toContain("if (running || !pending || validation) return");
+  expect(queue).toContain("if (key === confirmed)");
+  expect(queue).toContain("if (pending && timer === undefined) flush()");
+  expect(queue).toContain("if (running) await running");
+  expect(queue).toContain("if (mounted) notify(state)");
+  expect(queue).toContain("if (sent === key && !validation)");
+  expect(queue).toContain("clearTimeout(timer)");
 });
 
 test("admin cleanup keeps committed success independent from reload", () => {

@@ -2030,6 +2030,18 @@ async def get_deadlock_asset_catalog() -> dict[str, Any]:
     return catalog or {"heroes": {}, "items": {}, "ranks": {}, "objectives": {}}
 
 
+# These catalog additions use source slugs as public Draft IDs. Preserve
+# them when the live catalog is unavailable and only bundled images remain.
+_FALLBACK_DRAFT_IDS = {
+    "Deadman Danny": "deadpack",
+    "Nurse Harrow": "nurse",
+    "Rat King": "ratking",
+    "Solomon": "chessmaster",
+    "Violet": "artist",
+}
+_FALLBACK_HEROES = sorted([*POOL_LIST, *_FALLBACK_DRAFT_IDS], key=str.casefold)
+
+
 async def get_supported_deadlock_hero_names() -> set[str]:
     catalog = await _cached_deadlock_asset_catalog()
     source_names = {
@@ -2037,7 +2049,8 @@ async def get_supported_deadlock_hero_names() -> set[str]:
         for hero in ((catalog or {}).get("heroes") or {}).values()
         if isinstance(hero, dict) and str(hero.get("name") or "").strip()
     }
-    return source_names or set(POOL_LIST)
+    # The editor retains bundled choices during partial catalog refreshes.
+    return source_names.union(_FALLBACK_HEROES)
 
 
 def public_deadlock_game_assets(catalog: dict[str, Any]) -> dict[str, Any]:
@@ -2048,7 +2061,7 @@ def public_deadlock_game_assets(catalog: dict[str, Any]) -> dict[str, Any]:
         name = str(hero.get("name") or "").strip()
         if name:
             unique_heroes[name.casefold()] = name
-    hero_names = sorted(unique_heroes.values(), key=str.casefold) or list(POOL_LIST)
+    hero_names = sorted(unique_heroes.values(), key=str.casefold) or _FALLBACK_HEROES
     heroes_by_name = {
         str(hero.get("name") or "").casefold(): hero
         for hero in (catalog.get("heroes") or {}).values()
@@ -2100,7 +2113,7 @@ def _public_draft_hero_id(name: str, catalog: dict[str, Any]) -> str:
         source_slug = source_slug.removeprefix("hero_")
     candidate = source_slug if not legacy_name else legacy_name.casefold()
     if not candidate:
-        candidate = normalized_name
+        candidate = _FALLBACK_DRAFT_IDS.get(name, normalized_name)
     candidate = candidate.replace("&", " and ")
     candidate = re.sub(r"[^a-z0-9]+", "-", candidate).strip("-")
     return candidate[:64] if candidate else "hero"

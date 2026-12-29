@@ -26,12 +26,13 @@ class RegistrationPayload:
 def normalize_pool(pool: list[str] | None) -> list[str]:
     if not pool:
         return []
-    unique_items = {
+    # Main hero slots are ordered. Deduplicate after resolving aliases so
+    # replacing one slot never moves another on the next profile read.
+    return list(dict.fromkeys(
         "The Doorman" if hero.strip().lower() == "doorman" else hero.strip()
         for hero in pool
         if hero and hero.strip()
-    }
-    return sorted(unique_items, key=lambda value: value.lower())
+    ))
 
 
 def normalize_roles(roles: list[str] | None) -> list[str]:

@@ -259,6 +259,10 @@ export type PlatformProfile = {
   region: string | null;
   steam_id: string | null;
   discord_account: string | null;
+  telegram_account?: string | null;
+  show_discord?: boolean;
+  show_telegram?: boolean;
+  team_avatar_media?: PlatformMediaDescriptor | null;
   captain_team_name?: string | null;
   updated_at: string;
 };

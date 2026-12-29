@@ -367,7 +367,7 @@ class MediaAsset(TimestampMixin, Base):
     __tablename__ = "media_assets"
     __table_args__ = (
         CheckConstraint(
-            "purpose IN ('profile_avatar', 'profile_banner', 'tournament_banner')",
+            "purpose IN ('profile_avatar', 'profile_team_avatar', 'profile_banner', 'tournament_banner')",
             name="purpose_allowed",
         ),
         CheckConstraint(
@@ -375,7 +375,7 @@ class MediaAsset(TimestampMixin, Base):
             name="status_allowed",
         ),
         CheckConstraint(
-            "((purpose IN ('profile_avatar', 'profile_banner') "
+            "((purpose IN ('profile_avatar', 'profile_team_avatar', 'profile_banner') "
             "AND owner_user_id IS NOT NULL AND tournament_id IS NULL) OR "
             "(purpose = 'tournament_banner' "
             "AND owner_user_id IS NULL AND tournament_id IS NOT NULL))",
@@ -504,6 +504,13 @@ class PatchTranslation(TimestampMixin, Base):
 
 class PlayerProfile(TimestampMixin, Base):
     __tablename__ = "player_profiles"
+    __table_args__ = (
+        CheckConstraint(
+            "(show_discord AND hidden_discord_account IS NULL) OR "
+            "(NOT show_discord AND discord_account IS NULL)",
+            name="discord_visibility",
+        ),
+    )
 
     user_id: Mapped[str] = mapped_column(
         String(36),
@@ -520,6 +527,12 @@ class PlayerProfile(TimestampMixin, Base):
         nullable=True,
         index=True,
     )
+    team_avatar_asset_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("platform.media_assets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     banner_asset_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("platform.media_assets.id", ondelete="SET NULL"),
@@ -531,7 +544,15 @@ class PlayerProfile(TimestampMixin, Base):
     region: Mapped[str | None] = mapped_column(String(40), nullable=True)
     steam_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     discord_account: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    hidden_discord_account: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    telegram_account: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    show_discord: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    show_telegram: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     captain_team_name: Mapped[str | None] = mapped_column(String(15), nullable=True)
+
+    @property
+    def owner_discord_account(self) -> str | None:
+        return self.discord_account if self.show_discord else self.hidden_discord_account
 
 
 class DeadlockProfile(TimestampMixin, Base):

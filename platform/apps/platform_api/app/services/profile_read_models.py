@@ -31,7 +31,9 @@ from apps.platform_api.app.services.media import (
     media_descriptor_response,
     public_media_url,
 )
-from python_packages.platform_infra.db import session_factory
+from apps.platform_api.app.services.profile_workspace import public_profile_contacts
+from apps.platform_api.app.services.tournament_profile_access import PROFILE_READ_MODEL_KEY_PREFIX
+from python_packages.platform_infra.db import release_db_connection, session_factory
 from python_packages.platform_infra.media.repository import AssetDescriptor, VariantRecord
 from python_packages.platform_infra.models import (
     DeadlockProfile,
@@ -44,7 +46,6 @@ from python_packages.platform_infra.redis import redis_client
 
 logger = logging.getLogger(__name__)
 
-PROFILE_READ_MODEL_KEY_PREFIX = "platform:profile:read-model:v1"
 PROFILE_READ_MODEL_LOCK_KEY_PREFIX = "platform:profile:read-model-lock:v1"
 PROFILE_READ_MODEL_SAFETY_TTL_SECONDS = 7 * 24 * 60 * 60
 PROFILE_READ_MODEL_NEGATIVE_TTL_SECONDS = 60
@@ -267,8 +268,8 @@ async def get_profile_avatar_read_model(
 ) -> ProfileAvatarReadModel | None:
     """Read only the avatar projection required by auth bootstrap.
 
-    The full profile read model also hydrates DeadlockProfile, banner media and
-    both variant aggregates. Those fields are intentionally kept on profile
+    The full profile read model also hydrates DeadlockProfile, team and banner
+    media and their variant aggregates. Those fields stay on profile
     endpoints; the global SSR shell only needs one ready avatar URL. The
     responsive descriptor is deliberately omitted because SiteHeader already
     has a safe URL fallback and does not render a responsive media surface.
@@ -320,30 +321,36 @@ def profile_read_model_revision(
     deadlock_profile: DeadlockProfile | None,
     avatar_asset: MediaAsset | None,
     banner_asset: MediaAsset | None,
+    team_avatar_asset: MediaAsset | None = None,
 ) -> int:
     return max(
         _revision_timestamp(getattr(profile, "updated_at", None)),
         _revision_timestamp(getattr(deadlock_profile, "updated_at", None)),
         _revision_timestamp(getattr(avatar_asset, "updated_at", None)),
         _revision_timestamp(getattr(banner_asset, "updated_at", None)),
+        _revision_timestamp(getattr(team_avatar_asset, "updated_at", None)),
     )
 
 
 def _profile_read_model_statement():
     AvatarAsset = aliased(MediaAsset, name="avatar_asset")
     BannerAsset = aliased(MediaAsset, name="banner_asset")
+    TeamAvatarAsset = aliased(MediaAsset, name="team_avatar_asset")
     return (
         select(
             PlayerProfile,
             DeadlockProfile,
             AvatarAsset,
             BannerAsset,
+            TeamAvatarAsset,
             _variant_json_aggregate(PlayerProfile.avatar_asset_id).label("avatar_variants"),
             _variant_json_aggregate(PlayerProfile.banner_asset_id).label("banner_variants"),
+            _variant_json_aggregate(PlayerProfile.team_avatar_asset_id).label("team_avatar_variants"),
         )
         .outerjoin(DeadlockProfile, DeadlockProfile.user_id == PlayerProfile.user_id)
         .outerjoin(AvatarAsset, AvatarAsset.id == PlayerProfile.avatar_asset_id)
         .outerjoin(BannerAsset, BannerAsset.id == PlayerProfile.banner_asset_id)
+        .outerjoin(TeamAvatarAsset, TeamAvatarAsset.id == PlayerProfile.team_avatar_asset_id)
         .where(PlayerProfile.user_id == bindparam("profile_user_id", type_=PlayerProfile.user_id.type))
     )
 
@@ -354,31 +361,51 @@ _PROFILE_READ_MODEL_STATEMENT = _profile_read_model_statement()
 _TOURNAMENT_PROFILE_STATEMENT = _PROFILE_READ_MODEL_STATEMENT.add_columns(
     READY_USER_PROFILE_STATEMENT.scalar_subquery().label("frozen_profile")
 )
+_TOURNAMENT_LIVE_FIELDS = select(
+    PlayerProfile.captain_team_name,
+    PlayerProfile.show_discord,
+    PlayerProfile.discord_account,
+    PlayerProfile.show_telegram,
+    PlayerProfile.telegram_account,
+    READY_USER_PROFILE_STATEMENT.scalar_subquery().label("frozen_profile"),
+).where(PlayerProfile.user_id == bindparam("user_id", type_=PlayerProfile.user_id.type))
 
 
-def tournament_profile_payload(
+async def resolve_cached_tournament_profile(
+    db_session: AsyncSession,
     payload: bytes,
     *,
+    tournament_id: str,
     user_id: str,
-    frozen: dict[str, Any] | None,
-) -> bytes:
-    """Apply gameplay only to this authorized response, never to the shared cache."""
-    if frozen is None:
-        return payload
+) -> bytes | None:
+    """Recheck contacts with gameplay even on legacy or stale cache hits."""
+    row = (
+        await db_session.execute(
+            _TOURNAMENT_LIVE_FIELDS, ready_user_profile_params(tournament_id, user_id)
+        )
+    ).one_or_none()
+    await release_db_connection(db_session)
+    if row is None:
+        return None
     live = TournamentScopedProfileResponse.model_validate_json(payload)
     if live.profile.user_id != user_id:
         raise ValueError("Tournament profile identity mismatch.")
-    return _frozen_card_payload(live.profile, frozen)
+    live.profile = live.profile.model_copy(update={
+        **public_profile_contacts(row), "captain_team_name": row.captain_team_name,
+    })
+    return _card_payload(live, row.frozen_profile)
 
 
-def _frozen_card_payload(
-    profile: TournamentProfileResponse,
-    frozen: dict[str, Any],
+def _card_payload(
+    live: TournamentScopedProfileResponse,
+    frozen: dict[str, Any] | None,
 ) -> bytes:
+    if frozen is None:
+        return live.model_dump_json(include={"profile", "deadlock_profile"}).encode("utf-8")
     # Explicit public fields only. In particular the assignment's dream slots
     # and any future internal inputs must not cross this boundary.
     gameplay = DeadlockProfileResponse(
-        user_id=profile.user_id,
+        user_id=live.profile.user_id,
         rank=frozen["rank"],
         subrank=frozen["subrank"],
         playtime=frozen["playtime"],
@@ -388,7 +415,7 @@ def _frozen_card_payload(
         updated_at=frozen["updated_at"],
     )
     return TournamentScopedProfileResponse(
-        profile=profile,
+        profile=live.profile,
         deadlock_profile=gameplay,
         gameplay_frozen=True,
     ).model_dump_json().encode("utf-8")
@@ -410,8 +437,8 @@ async def _build_profile_with_session(
     return model
 
 
-def _live_profile_from_row(row: Any) -> tuple[ProfileReadModel, TournamentProfileResponse]:
-    profile, deadlock_profile, avatar_asset, banner_asset = row[:4]
+def _live_profile_from_row(row: Any) -> tuple[ProfileReadModel, TournamentScopedProfileResponse]:
+    profile, deadlock_profile, avatar_asset, banner_asset, team_avatar_asset = row[:5]
     avatar_media = _media_descriptor(avatar_asset, row.avatar_variants)
     banner_media = _media_descriptor(banner_asset, row.banner_variants)
     profile_response = TournamentProfileResponse.model_validate(profile).model_copy(
@@ -426,6 +453,8 @@ def _live_profile_from_row(row: Any) -> tuple[ProfileReadModel, TournamentProfil
             ),
             "avatar_media": avatar_media,
             "banner_media": banner_media,
+            "team_avatar_media": _media_descriptor(team_avatar_asset, row.team_avatar_variants),
+            **public_profile_contacts(profile),
         }
     )
     response = TournamentScopedProfileResponse(
@@ -436,16 +465,20 @@ def _live_profile_from_row(row: Any) -> tuple[ProfileReadModel, TournamentProfil
             else None
         ),
     )
-    # This cache is keyed only by user. Tournament-specific fields such as
-    # gameplay_frozen belong only in the authorized tournament response.
-    payload = response.model_dump_json(include={"profile", "deadlock_profile"}).encode("utf-8")
+    # Never cache revocable handles. Older app versions also consume these
+    # bytes and expect discord_account to exist, even when it is NULL.
+    shared = response.model_copy(update={
+        "profile": profile_response.model_copy(update={"discord_account": None, "telegram_account": None}),
+    })
+    payload = _card_payload(shared, None)
     revision = profile_read_model_revision(
         profile,
         deadlock_profile,
         avatar_asset,
         banner_asset,
+        team_avatar_asset,
     )
-    return ProfileReadModel(revision=revision, payload=payload), profile_response
+    return ProfileReadModel(revision=revision, payload=payload), response
 
 
 async def build_profile_read_model(
@@ -550,7 +583,7 @@ async def _build_and_cache_profile_read_model(
                 model = None
             else:
                 model, owner_profile = _live_profile_from_row(row)
-                if owner_profile.user_id != user_id:
+                if owner_profile.profile.user_id != user_id:
                     raise ValueError("Tournament profile identity mismatch.")
                 frozen = row.frozen_profile
     record_profile_read_model_event(
@@ -571,8 +604,7 @@ async def _build_and_cache_profile_read_model(
         return model.payload
     # Only live bytes cross the user-keyed write. Render from this read even
     # if a newer revision won the CAS while the database session was closing.
-    payload = model.payload if frozen is None else _frozen_card_payload(owner_profile, frozen)
-    return TournamentProfileCard(payload)
+    return TournamentProfileCard(_card_payload(owner_profile, frozen))
 
 
 async def _wait_for_profile_read_model(

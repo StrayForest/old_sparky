@@ -79,6 +79,7 @@ def create_app() -> FastAPI:
                 "Content-Type",
                 "Idempotency-Key",
                 "X-CSRF-Token",
+                "X-Profile-Owner",
                 "X-Platform-QA-Phase",
             ],
             expose_headers=[

@@ -246,6 +246,14 @@ class AuthSecurityUnitTests(PlatformIsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=app),
                 base_url="https://old-sparky.com",
             ) as client:
+                preflight = await client.options(
+                    "/api/v1/profiles/me",
+                    headers={
+                        "Origin": settings.platform_web_origin,
+                        "Access-Control-Request-Method": "PUT",
+                        "Access-Control-Request-Headers": "content-type,x-csrf-token,x-profile-owner",
+                    },
+                )
                 response = await client.get(
                     "/cors-pagination-probe",
                     headers={"Origin": settings.platform_web_origin},
@@ -259,6 +267,9 @@ class AuthSecurityUnitTests(PlatformIsolatedAsyncioTestCase):
                     headers=same_origin_request_headers(client, extra={"Origin": settings.platform_web_origin}),
                 )
 
+        self.assertEqual(preflight.status_code, 200, preflight.text)
+        self.assertEqual(preflight.headers["Access-Control-Allow-Origin"], settings.platform_web_origin)
+        self.assertIn("x-profile-owner", preflight.headers["Access-Control-Allow-Headers"].lower())
         self.assertEqual(response.status_code, 200, response.text)
         exposed_headers = {
             value.strip().lower()

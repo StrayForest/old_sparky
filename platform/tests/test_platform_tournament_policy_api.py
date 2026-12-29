@@ -374,7 +374,10 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
         await self._put_deadlock_profile(player, "Oracle")
         self._assert_status(await player_client.put(
             "/api/v1/profiles/me",
-            json={"display_name": "CurrentName", "discord_account": "current_contact"},
+            json={
+                "display_name": "CurrentName", "discord_account": "current_contact",
+                "telegram_account": "private_telegram", "show_telegram": False,
+            },
             headers=same_origin_request_headers(player_client),
         ), 200)
         async with session_factory()() as db:
@@ -419,8 +422,8 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
         self._assert_status(await outsider["client"].get(card_url), 403)
         for viewer, lookups in ((client, 0), (player_client, 1)):
             with patch.object(
-                tournament_routes, "load_ready_user_profile",
-                wraps=tournament_routes.load_ready_user_profile,
+                tournament_routes, "resolve_cached_tournament_profile",
+                wraps=tournament_routes.resolve_cached_tournament_profile,
             ) as standalone_lookup:
                 card = self._assert_status(await viewer.get(card_url), 200)
             self.assertEqual(standalone_lookup.await_count, lookups)
@@ -428,8 +431,18 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             self.assertEqual(card["deadlock_profile"]["rank"], "Phantom")
             self.assertEqual(card["profile"]["display_name"], "CurrentName")
             self.assertEqual(card["profile"]["discord_account"], "current_contact")
+            self.assertIsNone(card["profile"]["telegram_account"])
             self.assertNotIn("contact_email", card["profile"])
             self.assertNotIn("dream_slots", card["deadlock_profile"])
+        self._assert_status(await player_client.put(
+            "/api/v1/profiles/me",
+            json={"show_discord": False, "show_telegram": True},
+            headers=same_origin_request_headers(player_client),
+        ), 200)
+        changed = self._assert_status(await client.get(card_url), 200)
+        self.assertTrue(changed["gameplay_frozen"])
+        self.assertIsNone(changed["profile"]["discord_account"])
+        self.assertEqual(changed["profile"]["telegram_account"], "private_telegram")
         current = self._assert_status(await player_client.get("/api/v1/profiles/me/deadlock"), 200)
         self.assertEqual(current["rank"], "Oracle")
 
@@ -488,7 +501,8 @@ class PlatformTournamentPolicyApiTests(PlatformIsolatedAsyncioTestCase):
             card = self._assert_status(await player_client.get(card_url), 200)
             self.assertNotIn("gameplay_frozen", card)
             self.assertEqual(card["deadlock_profile"]["rank"], "Oracle")
-            self.assertEqual(card["profile"]["discord_account"], "current_contact")
+            self.assertIsNone(card["profile"]["discord_account"])
+            self.assertEqual(card["profile"]["telegram_account"], "private_telegram")
 
     async def test_tournament_banner_upload_is_manager_only_staged_and_deletable(self) -> None:
         organizer = await self._register_user("cover-organizer")

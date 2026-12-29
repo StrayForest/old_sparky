@@ -134,6 +134,30 @@ class PlatformPublicContentTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(not_modified.body, b"")
         self.assertEqual(not_modified.headers["etag"], etag)
 
+    async def test_empty_hero_catalog_preserves_profile_choices_and_draft_ids(self) -> None:
+        with patch.object(home_content, "_cached_deadlock_asset_catalog", AsyncMock(return_value=None)):
+            supported = await home_content.get_supported_deadlock_hero_names()
+        fallback = home_content.public_deadlock_game_assets({})["heroes"]
+        ids = {hero["name"]: hero["draft_id"] for hero in fallback}
+        self.assertEqual(len(ids), 44)
+        self.assertEqual(set(ids), supported)
+        self.assertEqual(len(set(ids.values())), len(ids))
+        partial = {"heroes": {"abrams": {"name": "Abrams"}, "new": {"name": "New Source Hero"}}}
+        with patch.object(home_content, "_cached_deadlock_asset_catalog", AsyncMock(return_value=partial)):
+            self.assertEqual(await home_content.get_supported_deadlock_hero_names(), supported | {"New Source Hero"})
+        self.assertEqual(
+            [hero["name"] for hero in home_content.public_deadlock_game_assets(partial)["heroes"]],
+            ["Abrams", "New Source Hero"],
+        )
+        for name, draft_id in {
+            "Deadman Danny": "deadpack", "Nurse Harrow": "nurse", "Rat King": "ratking",
+            "Solomon": "chessmaster", "Violet": "artist", "Baba": "baba",
+        }.items():
+            self.assertEqual(ids[name], draft_id)
+            catalog = {"heroes": {name: {"name": name, "slug": f"hero_{draft_id}"}}}
+            live = home_content.public_deadlock_game_assets(catalog)["heroes"]
+            self.assertEqual([hero["draft_id"] for hero in live], [draft_id])
+
     def test_support_rejects_whitespace_only_message_after_normalization(self) -> None:
         with self.assertRaises(ValidationError):
             SupportMessageRequest(

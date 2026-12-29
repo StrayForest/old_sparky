@@ -225,6 +225,9 @@ export type PlayerProfile = {
   heroPool: HeroOption[];
   completionPercent: number;
   teamName: string;
+  teamAvatarMedia?: PlatformMediaDescriptor | null;
+  showDiscord?: boolean;
+  showTelegram?: boolean;
   teammatePreferences: TeammatePreference[];
   contacts: ContactField[];
 };

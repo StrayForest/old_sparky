@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-27
+- Last reviewed: 2026-12-29
 
 ## Ephemeral synthetic restore diagnostic
 
@@ -571,10 +571,10 @@ A production restore is destructive and requires explicit operator approval.
 4. Restore only to `platformdb`; never use `sparkydb`.
 5. Run Alembic head and database-only readiness checks while API and worker
    remain stopped.
-6. Purge profile-access cache entries for both cache generations before
-   starting either service. The fixed command acquires the normal maintenance
-   lock order, verifies both units are inactive, and removes only the three
-   source-owned v1 and three v2 profile-access prefixes:
+6. The command takes maintenance locks in order and checks both units are
+   inactive. The current release's API helper clears only the three v1 and
+   three v2 tournament profile-access prefixes and `platform:profile:read-model:v1:*`.
+   It verifies all seven are empty before either service can restart.
 
    ```bash
    cd /opt/oldsparky/platform/current

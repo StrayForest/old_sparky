@@ -289,8 +289,22 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             }
         )
 
-    async def test_warm_route_returns_cached_bytes_without_database_session(self) -> None:
-        payload = b'{"profile":{"user_id":"target-1"},"deadlock_profile":null}'
+    async def test_warm_route_rechecks_contact_visibility_without_profile_rebuild(self) -> None:
+        payload = json.dumps({
+            "profile": {
+                "user_id": "target-1", "display_name": "Old", "handle": None,
+                "avatar_url": None, "banner_url": None, "bio": None, "region": None,
+                "steam_id": None, "discord_account": "legacy-discord",
+                "telegram_account": "old-telegram", "updated_at": "2026-10-01T00:00:00Z",
+            },
+            "deadlock_profile": None,
+        }).encode()
+        db = AsyncMock()
+        row = SimpleNamespace(
+            show_discord=False, discord_account=None, show_telegram=False,
+            telegram_account="private-telegram", captain_team_name="Current", frozen_profile=None,
+        )
+        db.execute.return_value = SimpleNamespace(one_or_none=lambda: row)
         pipeline = TournamentProfilePipelineResult(
             access_raw=self._ready_access_raw(),
             requester_is_viewer=True,
@@ -317,9 +331,16 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
                 "target-1",
                 self._profile_request(),
                 self._auth_session(),
+                db,
             )
 
-        self.assertEqual(response.body, payload)
+        profile = json.loads(response.body)["profile"]
+        self.assertEqual(profile["display_name"], "Old")
+        self.assertEqual(profile["captain_team_name"], "Current")
+        self.assertIsNone(profile["discord_account"])
+        self.assertIsNone(profile["telegram_account"])
+        db.execute.assert_awaited_once()
+        db.close.assert_awaited_once()
         session_factory.assert_not_called()
         r2_head.assert_not_called()
 
@@ -346,9 +367,14 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             patch.object(redis, "get", wraps=redis.get) as get,
             patch.object(
                 profile_read_models,
-                "build_profile_read_model",
-                AsyncMock(return_value=profile_read_models.ProfileReadModel(11, payload)),
+                "_build_and_cache_profile_read_model",
+                AsyncMock(return_value=profile_read_models.TournamentProfileCard(payload)),
             ) as build,
+            patch.object(
+                tournament_routes,
+                "resolve_cached_tournament_profile",
+                AsyncMock(side_effect=lambda db, cached, **kwargs: cached),
+            ) as resolve,
         ):
             response = await tournament_routes.get_tournament_scoped_profile(
                 "night-veil",
@@ -375,7 +401,8 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual([entry[0] for entry in redis.set_calls], [lock_key, lock_key])
         self.assertEqual(get.await_args_list, [call(key), call(key)])
         self.assertNotIn(lock_key, redis.store)
-        build.assert_awaited_once_with("target-1")
+        build.assert_awaited_once_with("target-1", "tournament-1")
+        resolve.assert_awaited_once()
 
     async def test_full_cold_route_uses_only_access_and_profile_db_builds(self) -> None:
         payload = b'{"profile":{"user_id":"target-1"},"deadlock_profile":null}'
@@ -420,7 +447,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             patch.object(
                 tournament_routes,
                 "get_or_build_profile_read_model",
-                AsyncMock(return_value=payload),
+                AsyncMock(return_value=profile_read_models.TournamentProfileCard(payload)),
             ) as get_or_build,
         ):
             response = await tournament_routes.get_tournament_scoped_profile(
@@ -433,7 +460,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.body, payload)
         self.assertEqual(sessions.call_count, 1)
         refresh_access.assert_awaited_once()
-        get_or_build.assert_awaited_once_with("target-1", pipeline_miss=False, tournament_id=None)
+        get_or_build.assert_awaited_once_with("target-1", pipeline_miss=False, tournament_id="tournament-1")
 
     async def test_access_semantics_are_checked_before_profile_build(self) -> None:
         cases = (
@@ -561,6 +588,9 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             region="EU",
             steam_id="76561198000000000",
             discord_account="player#1",
+            telegram_account="hidden",
+            show_discord=True,
+            show_telegram=False,
             captain_team_name=None,
             updated_at=updated_at,
         )
@@ -575,9 +605,10 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             updated_at=updated_at,
         )
         row = _Row(
-            (profile, deadlock, None, None, [], []),
+            (profile, deadlock, None, None, None, [], [], []),
             avatar_variants=[],
             banner_variants=[],
+            team_avatar_variants=[],
         )
         session = SimpleNamespace(
             execute=AsyncMock(return_value=SimpleNamespace(one_or_none=lambda: row))
@@ -591,6 +622,8 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         payload = json.loads(model.payload)
         self.assertEqual(set(payload), {"profile", "deadlock_profile"})
         self.assertEqual(payload["profile"]["user_id"], "user-1")
+        self.assertIsNone(payload["profile"]["discord_account"])
+        self.assertIsNone(payload["profile"]["telegram_account"])
         self.assertEqual(payload["deadlock_profile"]["rank"], "Oracle")
         self.assertNotIn("dream_slots", payload)
         self.assertNotIn("stats", payload)
@@ -637,7 +670,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         frozen = {**vars(row[1]), "rank": "Phantom", "dream_slots": ["private"]}
         other = {**frozen, "rank": "Ascendant"}
         scoped_row = _Row(
-            (*row, frozen), avatar_variants=[], banner_variants=[], frozen_profile=frozen,
+            (*row, frozen), avatar_variants=[], banner_variants=[], team_avatar_variants=[], frozen_profile=frozen,
         )
         builder = AsyncMock()
         builder.__aenter__.return_value = builder
@@ -672,8 +705,15 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
 
         builder.execute.side_effect = execute
         owner, waiter, warm = AsyncMock(), AsyncMock(), AsyncMock()
-        waiter.scalar.return_value = other
-        warm.scalar.return_value = None
+        waiter.execute.return_value = SimpleNamespace(
+            one_or_none=lambda: SimpleNamespace(**vars(row[0]), frozen_profile=other)
+        )
+        warm.execute.return_value = SimpleNamespace(
+            one_or_none=lambda: SimpleNamespace(
+                show_discord=False, discord_account=None, show_telegram=True,
+                telegram_account="new-value", captain_team_name=None, frozen_profile=None,
+            )
+        )
         with (
             patch.object(tournament_routes, "read_tournament_profile_pipeline", pipeline),
             patch.object(profile_read_models, "redis_client", return_value=redis),
@@ -696,19 +736,25 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             "profile_user_id": "user-1", "tournament_id": "cup-a",
             "snapshot_key": "user-1", "user_id": "user-1",
         })
-        owner.scalar.assert_not_awaited()
+        owner.execute.assert_not_awaited()
         for session, cup in ((waiter, "cup-b"), (warm, "cup-c")):
-            session.scalar.assert_awaited_once_with(
-                deadlock_ready_profiles.READY_USER_PROFILE_STATEMENT,
+            session.execute.assert_awaited_once_with(
+                profile_read_models._TOURNAMENT_LIVE_FIELDS,
                 {"tournament_id": cup, "snapshot_key": "user-1", "user_id": "user-1"},
             )
             session.close.assert_awaited_once()
         for response, snapshot in ((first, frozen), (second, other)):
-            self.assertEqual(response.body, profile_read_models.tournament_profile_payload(
-                model.payload, user_id="user-1", frozen=snapshot,
-            ))
+            card = json.loads(response.body)
+            self.assertEqual(card["deadlock_profile"]["rank"], snapshot["rank"])
+            self.assertTrue(card["gameplay_frozen"])
+            self.assertEqual(card["profile"]["discord_account"], "player#1")
+            self.assertIsNone(card["profile"]["telegram_account"])
             self.assertNotIn(b"dream_slots", response.body)
-        self.assertEqual(third.body, model.payload)
+        legacy = json.loads(third.body)
+        self.assertNotIn("gameplay_frozen", legacy)
+        self.assertEqual(legacy["deadlock_profile"]["rank"], "Oracle")
+        self.assertIsNone(legacy["profile"]["discord_account"])
+        self.assertEqual(legacy["profile"]["telegram_account"], "new-value")
         self.assertEqual(rechecked, model.payload)
         self.assertEqual(profile_read_models.profile_read_model_payload(redis.store[key]), model.payload)
 
@@ -719,7 +765,9 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         redis = _SingleflightRedis()
         builder = AsyncMock()
         builder.__aenter__.return_value = builder
-        live = _Row((*row, None), avatar_variants=[], banner_variants=[], frozen_profile=None)
+        live = _Row(
+            (*row, None), avatar_variants=[], banner_variants=[], team_avatar_variants=[], frozen_profile=None
+        )
         newer = profile_read_models._encode_envelope(revision=model.revision + 1, payload=b"newer")
 
         async def concurrent_fill(*_):
@@ -736,7 +784,9 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             with patch.object(redis, "get", wraps=redis.get) as get:
                 result = await read("user-1", tournament_id="cup-a")
                 self.assertEqual(get.await_args_list, [call(key), call(key)])
-            self.assertEqual(result, profile_read_models.TournamentProfileCard(model.payload))
+            self.assertIsInstance(result, profile_read_models.TournamentProfileCard)
+            self.assertEqual(json.loads(result.payload)["profile"]["discord_account"], "player#1")
+            self.assertNotIn(b"hidden", result.payload)
             self.assertEqual(redis.store[key], newer)
             builder.execute.assert_awaited_once()
 
@@ -1053,6 +1103,11 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
                 "session_factory",
                 return_value=lambda: _SessionContext(),
             ),
+            patch.object(
+                tournament_routes,
+                "resolve_cached_tournament_profile",
+                AsyncMock(return_value=b"{}"),
+            ),
         ):
             response = await tournament_routes.get_tournament_scoped_profile(
                 "night-veil",
@@ -1078,29 +1133,36 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             tournament_profile_access.PROFILE_VIEWERS_KEY_PREFIX,
             tournament_profile_access.PROFILE_ROSTER_KEY_PREFIX,
         )
+        shared = profile_read_models.profile_read_model_key("target-1").encode()
+        self.assertEqual(shared, b"platform:profile:read-model:v1:target-1")
+        protected = {
+            b"platform:tournament:profile-access:v10:must-remain",
+            b"platform:profile:read-model:v10:must-remain",
+            b"platform:profile:read-model:v2:must-remain",
+            profile_read_models.profile_read_model_lock_key("target-1").encode(),
+        }
         keys = {
             f"{prefix}:night-veil".encode()
             for prefix in (*prefixes_v1, *prefixes_v2)
         }
-        keys.add(b"platform:tournament:profile-access:v10:must-remain")
-        redis = _ProfileAccessPurgeRedis(keys, page_size=1)
+        redis = _ProfileAccessPurgeRedis(keys | protected | {shared}, page_size=1)
 
         with patch.object(tournament_profile_access, "redis_client", return_value=redis):
             removed_legacy = (
                 await tournament_profile_access.purge_legacy_profile_access_cache()
             )
 
-        self.assertEqual(removed_legacy, 3)
+        self.assertEqual(removed_legacy, 4)
         self.assertEqual(
             redis.keys,
             {
                 *(f"{prefix}:night-veil".encode() for prefix in prefixes_v2),
-                b"platform:tournament:profile-access:v10:must-remain",
+                *protected,
             },
         )
         self.assertEqual(
             {match for _cursor, match, _count in redis.scan_calls},
-            {f"{prefix}:*" for prefix in prefixes_v1},
+            {f"{prefix}:*" for prefix in prefixes_v1} | {"platform:profile:read-model:v1:*"},
         )
         self.assertTrue(all(
             count == tournament_profile_access.PROFILE_ACCESS_PURGE_SCAN_COUNT
@@ -1108,20 +1170,26 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         ))
         self.assertTrue(redis.closed)
 
-        redis = _ProfileAccessPurgeRedis(redis.keys, page_size=1)
+        redis = _ProfileAccessPurgeRedis(keys | protected | {shared}, page_size=1)
         with patch.object(tournament_profile_access, "redis_client", return_value=redis):
             removed_all = (
                 await tournament_profile_access.purge_all_tournament_profile_access_cache()
             )
-        self.assertEqual(removed_all, 3)
-        self.assertEqual(
-            redis.keys,
-            {b"platform:tournament:profile-access:v10:must-remain"},
-        )
+        self.assertEqual(removed_all, 7)
+        self.assertEqual(redis.keys, protected)
         self.assertEqual(
             {match for _cursor, match, _count in redis.scan_calls},
-            {f"{prefix}:*" for prefix in (*prefixes_v1, *prefixes_v2)},
+            {f"{prefix}:*" for prefix in (*prefixes_v1, *prefixes_v2)} | {"platform:profile:read-model:v1:*"},
         )
+        self.assertTrue(redis.closed)
+
+        redis = _ProfileAccessPurgeRedis({shared})
+        with (
+            patch.object(tournament_profile_access, "redis_client", return_value=redis),
+            patch.object(redis, "unlink", AsyncMock(return_value=0)),
+            self.assertRaisesRegex(RuntimeError, "could not prove empty namespaces"),
+        ):
+            await tournament_profile_access.purge_legacy_profile_access_cache()
         self.assertTrue(redis.closed)
 
         class _UnexpectedKeyRedis(_ProfileAccessPurgeRedis):

@@ -2413,7 +2413,7 @@ async function emitCandidateProfileSelectionDiagnostic(
         if (counts[index] !== 1) return "unavailable" as const;
         return locator.evaluate((node) => node.classList.contains("selected"));
       })) as CandidateProfileSelectedFlags;
-      const badge = page.locator(".tournament-profile-heroes .selected-badge");
+      const badge = page.locator(".tournament-profile-heroes .selected-badge, [data-testid=profile-selected]");
       if (await badge.count() === 1) {
         const text = await badge.innerText();
         const match = /^Выбрано: ([0-3])\/3$/u.exec(text);
@@ -4558,24 +4558,29 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       mimeType: "image/png",
       buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lq2ZAAAAAElFTkSuQmCC", "base64"),
     });
-    await expect(coverPage.locator(".cover-box .cover-preview-image")).toHaveAttribute("src", /^blob:/u);
+    await expect(coverPage.locator(".cover-box .cover-preview-image, .creation-upload img")).toHaveAttribute("src", /^blob:/u);
     await withCandidatePageDeparture(coverPage, "page_close", () => coverPage.close(), "cover_upload");
 
     workflowCheckpoint = "profile_edit";
     const playerPage = await player.newPage();
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/profile/me"), "profile_edit");
+    const legacyEditor = process.env.PLATFORM_CANDIDATE_ROLE === "baseline"
+      && await playerPage.getByTestId("profile-save-settings-button").count() === 1;
     await playerPage.getByTestId("profile-pill-phantom").click();
     await playerPage.getByTestId("profile-pill-vi").click();
+    if (!legacyEditor) await playerPage.getByTestId("profile-hours").click();
     await playerPage.getByTestId("profile-pill-1501-2000").click();
     const carryRole = playerPage.getByTestId("profile-pill-carry");
     await expect(carryRole).toHaveClass(/(?:^|\s)active(?:\s|$)/u);
-    await playerPage.getByTestId("profile-pill-support").click();
+    if (!legacyEditor) await playerPage.getByRole("tab", { name: "Мои герои" }).click();
+    const activeHeroes = playerPage.locator("#panel-heroes:not([hidden])");
     const seededHeroes = candidateProfileHeroOrder.map((name) => (
-      playerPage.locator(
+      legacyEditor ? playerPage.locator(
         `.tournament-profile-heroes .heroes-grid > button.hero-card:has(> span:text-is("${name}"))`,
-      )
+      ) : activeHeroes.locator(".profile-portraits").getByTestId("profile-hero-" + name.toLowerCase().replaceAll(" ", "-"))
     ));
-    const heroSelection = playerPage.locator(".tournament-profile-heroes .selected-badge");
+    const heroSelection = legacyEditor ? playerPage.locator(".tournament-profile-heroes .selected-badge")
+      : activeHeroes.getByTestId("profile-selected");
     try {
       await expect(heroSelection).toHaveText("Выбрано: 3/3");
       for (const hero of seededHeroes) {
@@ -4593,11 +4598,13 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       await emitCandidateProfileSelectionDiagnostic(player, playerPage, testInfo, seededHeroes);
       throw error;
     }
+    if (!legacyEditor) await playerPage.getByRole("tab", { name: "Игровые данные" }).click();
     workflowCheckpoint = "profile_save";
     const profileSave = playerPage.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/v1/profiles/me/deadlock");
-    await playerPage.getByTestId("profile-save-settings-button").click();
+    await playerPage.getByTestId("profile-pill-support").click();
+    if (legacyEditor) await playerPage.getByTestId("profile-save-settings-button").click();
     expect((await profileSave).status()).toBe(200);
-    await expect(playerPage.getByTestId("profile-save-settings-button")).toHaveText(/Сохранено/u);
+    await expect(playerPage.getByTestId(legacyEditor ? "profile-save-settings-button" : "profile-save-status")).toHaveText(/Сохранено/u);
 
     workflowCheckpoint = "tournament_create";
     const tournament = await apiJson<{ slug: string }>(organizer, "POST", "/tournaments", {

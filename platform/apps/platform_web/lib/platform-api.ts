@@ -201,6 +201,10 @@ type ApiPlayerProfile = {
   region?: string | null;
   steam_id?: string | null;
   discord_account?: string | null;
+  telegram_account?: string | null;
+  show_discord?: boolean;
+  show_telegram?: boolean;
+  team_avatar_media?: PlatformMediaDescriptor | null;
   captain_team_name?: string | null;
 };
 
@@ -247,6 +251,9 @@ export type AccountProfileUpdatePayload = {
   contact_email?: string | null;
   region?: string | null;
   discord_account?: string | null;
+  telegram_account?: string | null;
+  show_discord?: boolean;
+  show_telegram?: boolean;
   captain_team_name?: string | null;
 };
 
@@ -1151,25 +1158,47 @@ export async function updateCurrentPlayerProfile(
   return getCurrentPlayerProfile();
 }
 
-export async function updateCurrentAccountProfile(payload: AccountProfileUpdatePayload): Promise<PlayerProfile> {
+export function profileMutationHeaders(ownerId: string) {
+  return { "X-Profile-Owner": ownerId };
+}
+
+export function profileMutationMessage(error: unknown, fallbackKey: string): string {
+  if (error instanceof PlatformApiError) {
+    if (error.status === 409 && error.message === "Profile owner changed. Reload the page before saving.") {
+      return translate("profile.ownerChanged");
+    }
+    if (error.status === 429) return translate("profile.saveRateLimited");
+    if (error.status === 422) return translate("profile.invalidData");
+    if (/[а-яё]/iu.test(error.message)) return error.message;
+  }
+  return translate(fallbackKey);
+}
+
+export async function updateCurrentAccountProfile(ownerId: string, payload: AccountProfileUpdatePayload): Promise<PlayerProfile> {
   const profile = await platformApiRequest<ApiPlayerProfile>("/profiles/me", {
     method: "PUT",
+    headers: profileMutationHeaders(ownerId),
+    keepalive: true,
     body: JSON.stringify(payload),
   });
   return mapPlayerProfile(profile);
 }
 
-export async function uploadCurrentProfileAvatar(file: File): Promise<PlatformMediaAccepted> {
+export type ProfileMediaKind = "avatar" | "banner" | "team-avatar";
+
+export async function uploadCurrentProfileMedia(ownerId: string, kind: ProfileMediaKind, file: File): Promise<PlatformMediaAccepted> {
   const body = new FormData();
   body.append("file", file);
-  return platformApiRequest<PlatformMediaAccepted>("/profiles/me/avatar", {
+  return platformApiRequest<PlatformMediaAccepted>(`/profiles/me/${kind}`, {
+    headers: profileMutationHeaders(ownerId),
     method: "POST",
     body,
   });
 }
 
-export async function deleteCurrentProfileAvatar(): Promise<PlatformMediaDeleteAccepted> {
-  return platformApiRequest<PlatformMediaDeleteAccepted>("/profiles/me/avatar", {
+export async function deleteCurrentProfileMedia(ownerId: string, kind: ProfileMediaKind): Promise<PlatformMediaDeleteAccepted> {
+  return platformApiRequest<PlatformMediaDeleteAccepted>(`/profiles/me/${kind}`, {
+    headers: profileMutationHeaders(ownerId),
     method: "DELETE"
   });
 }
@@ -1575,10 +1604,14 @@ function mapPlayerProfile(
     heroPool: availableHeroNames.map((hero) => ({ name: hero, theme: "h-blue" })),
     completionPercent,
     teamName: item.captain_team_name ?? "",
+    teamAvatarMedia: item.team_avatar_media ?? null,
+    showDiscord: item.show_discord ?? true,
+    showTelegram: item.show_telegram ?? true,
     teammatePreferences: [],
     contacts: [
       ...(scope === "personal" ? [{ label: "Почта", value: item.contact_email ?? item.account_email ?? "" }] : []),
       { label: "Discord", value: item.discord_account ?? "" },
+      { label: "Telegram", value: item.telegram_account ?? "" },
       ...(scope === "public" ? [] : [{ label: "Steam ID", value: item.steam_id ?? "" }]),
       { label: "Регион", value: item.region ?? "" }
     ]

@@ -1891,19 +1891,11 @@ body {
 .description-meta-item,
 .team-panel,
 .team-unassigned-panel,
-.mate-card,
-.dream-hero-picker-panel,
-.account-settings-card,
-.tournament-profile-panel,
 .stats-card,
 .stats-rank-row {
   background: rgba(9, 15, 28, .76);
   border-color: var(--ui-border);
   border-radius: var(--ui-radius-sm);
-}
-
-.tournament-profile-heroes {
-  border-color: var(--ui-border);
 }
 
 .steps-panel .step.done .primary-action,
@@ -2625,267 +2617,9 @@ body {
   }
 }
 
-.profile-rank-grid {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, calc((100% - 48px) / 7)));
-  gap: 8px;
-}
-
-.tournament-profile-heroes .heroes-grid {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.profile-rank-card {
-  position: relative;
-  min-width: 0;
-  height: 76px;
-  display: grid;
-  grid-template-rows: 46px minmax(0, 1fr);
-  justify-items: center;
-  align-items: center;
-  gap: 2px;
-  padding: 4px 3px 6px;
-  overflow: hidden;
-  color: var(--ui-text-soft);
-  background: rgba(9, 15, 28, .86);
-  border: 1px solid var(--ui-border-strong);
-  border-radius: var(--ui-radius-sm);
-  cursor: pointer;
-  transition: color .16s ease, background-color .16s ease, border-color .16s ease, box-shadow .16s ease;
-}
-
-.profile-rank-card img {
-  width: 44px;
-  height: 44px;
-}
-
-.profile-rank-card > span {
-  font-size: 11px;
-}
-
-.profile-rank-card:hover,
-.profile-rank-card:focus-visible,
-.profile-rank-card.active {
-  color: #e3dcff;
-  background: var(--ui-primary-soft);
-  border-color: rgba(167, 139, 250, .64);
-  box-shadow: 0 0 0 2px rgba(139, 92, 246, .13);
-}
-
-.profile-rank-card.active::after {
-  content: "✓";
-  position: absolute;
-  z-index: 2;
-  top: 6px;
-  right: 6px;
-  width: 18px;
-  height: 18px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: var(--ui-primary);
-  box-shadow: 0 0 12px rgba(139, 92, 246, .38);
-  font-size: 12px;
-  font-weight: 900;
-}
-
-.profile-rank-card img {
-  width: 44px;
-  height: 44px;
-  object-fit: contain;
-}
-
-.profile-rank-card span {
-  width: 100%;
-  min-width: 0;
-  overflow: hidden;
-  font-size: 9px;
-  font-weight: 720;
-  line-height: 1;
-  text-align: center;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tournament-profile-heroes .hero-card {
-  width: 100%;
-  min-width: 0;
-  height: 76px;
-}
-
 .bracket-open-link {
   gap: 8px;
   text-decoration: none;
-}
-
-.profile-summary,
-.captain-banner {
-  background:
-    radial-gradient(circle at top right, rgba(139, 92, 246, .13), transparent 34%),
-    linear-gradient(145deg, rgba(16, 23, 40, .97), rgba(8, 13, 25, .97));
-}
-
-.profile-summary {
-  border-color: rgba(167, 139, 250, .34);
-  box-shadow:
-    0 18px 46px rgba(0, 0, 0, .28),
-    0 0 30px rgba(139, 92, 246, .12),
-    inset 0 1px 0 rgba(255, 255, 255, .05);
-}
-
-.profile-summary .avatar,
-.profile-avatar {
-  color: var(--ui-primary-bright);
-  background: radial-gradient(circle at 50% 42%, rgba(45, 212, 191, .2), rgba(18, 25, 43, .94) 58%, #070c17 100%);
-  border-color: var(--ui-primary-bright);
-  box-shadow: 0 0 24px rgba(139, 92, 246, .2), inset 0 0 28px rgba(139, 92, 246, .08);
-}
-
-.completion .progress-track {
-  overflow: hidden;
-  height: 8px;
-  background: rgba(148, 163, 184, .16);
-  border: 0;
-}
-
-.tabs {
-  gap: 4px;
-  padding: 4px;
-  background: rgba(8, 13, 25, .9);
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-md);
-  box-shadow: var(--ui-shadow-soft);
-}
-
-.tab-button {
-  color: var(--ui-text-muted);
-  background: transparent;
-  border: 0;
-  border-right: 0;
-  border-radius: var(--ui-radius-sm);
-}
-
-.tab-button:hover,
-.tab-button:focus-visible {
-  color: var(--ui-text);
-  background: var(--ui-surface-soft);
-}
-
-.tab-button.active {
-  color: #e3dcff;
-  background: linear-gradient(135deg, rgba(109, 40, 217, .42), rgba(139, 92, 246, .18));
-  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, .28);
-}
-
-.balance-icon {
-  color: var(--ui-primary-bright);
-  background: var(--ui-primary-soft);
-  border-color: rgba(167, 139, 250, .34);
-}
-
-.captain-banner {
-  grid-template-columns: 76px minmax(0, 1fr);
-  gap: 20px;
-}
-
-.captain-banner .compass {
-  display: none;
-}
-
-.selected-badge {
-  color: #ddd4ff;
-  background: var(--ui-primary-soft);
-  border-color: rgba(167, 139, 250, .42);
-  border-radius: var(--ui-radius-sm);
-}
-
-.hero-card.selected::after {
-  color: #fff;
-  background: var(--ui-primary);
-}
-
-.dream-hero-picker-toggle {
-  color: var(--ui-text-soft);
-  background: rgba(7, 12, 23, .9);
-  border-color: var(--ui-border-strong);
-  border-radius: var(--ui-radius-sm);
-}
-
-.dream-hero-picker-toggle:hover,
-.dream-hero-picker-toggle:focus-visible,
-.dream-hero-picker-toggle.active {
-  color: #e3dcff;
-  background: var(--ui-primary-soft);
-  border-color: rgba(167, 139, 250, .58);
-}
-
-.dream-selected-heroes.empty {
-  background: rgba(7, 12, 23, .55);
-  border: 0;
-  border-radius: var(--ui-radius-sm);
-}
-
-.dream-selected-hero,
-.dream-hero-picker-panel {
-  background: rgba(9, 15, 28, .86);
-  border-color: var(--ui-border);
-  border-radius: var(--ui-radius-sm);
-}
-
-.dream-hero {
-  color: var(--ui-text-soft);
-  background: rgba(7, 12, 23, .9);
-  border-color: var(--ui-border);
-  border-radius: var(--ui-radius-sm);
-}
-
-.dream-hero.selected {
-  color: #e3dcff;
-  border-color: rgba(167, 139, 250, .72);
-  box-shadow: 0 0 0 2px rgba(139, 92, 246, .16);
-}
-
-.dream-hero.selected::after {
-  content: "✓";
-  position: absolute;
-  z-index: 3;
-  top: 6px;
-  right: 6px;
-  width: 18px;
-  height: 18px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: var(--ui-primary);
-  border: 1px solid rgba(255, 255, 255, .74);
-  font-size: 11px;
-  font-weight: 900;
-  line-height: 1;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, .42);
-}
-
-.account-avatar-editor {
-  background: rgba(7, 12, 23, .55);
-  border: 0;
-  border-radius: var(--ui-radius-sm);
-}
-
-.account-settings-card {
-  min-height: 0;
-  gap: 12px;
-  padding: 16px 18px;
-}
-
-.account-settings-grid {
-  grid-template-columns: minmax(0, 1fr) minmax(540px, 1fr);
-  align-items: stretch;
-}
-
-.account-settings-side {
-  grid-template-rows: auto minmax(0, 1fr);
-  align-content: stretch;
 }
 
 .account-security-card {
@@ -2952,16 +2686,6 @@ body {
   color: #f7b5c0;
 }
 
-.account-avatar-editor {
-  padding: 12px 14px;
-}
-
-.account-avatar-preview {
-  width: 96px;
-  height: 96px;
-}
-
-.account-form-grid,
 .account-security-fields {
   gap: 12px;
 }
@@ -2973,10 +2697,6 @@ body {
 .account-card-actions {
   margin-top: auto;
   padding-top: 14px;
-}
-
-.captain-team-name-field {
-  gap: 16px;
 }
 
 .empty-state {
@@ -3085,26 +2805,12 @@ body {
   to { transform: rotate(360deg); }
 }
 
-.account-avatar-preview {
-  color: var(--ui-primary-bright);
-  background: radial-gradient(circle at 50% 42%, rgba(45, 212, 191, .2), rgba(18, 25, 43, .94) 58%, #070c17 100%);
-  border-color: var(--ui-primary-bright);
-  box-shadow: 0 0 24px rgba(139, 92, 246, .2), inset 0 0 28px rgba(139, 92, 246, .08);
-}
-
 .account-input-wrap > svg {
   color: var(--ui-text-muted);
 }
 
-.hero-card,
-.dream-hero {
+.hero-card {
   border-radius: var(--ui-radius-sm);
-}
-
-.hero-card.selected,
-.dream-hero.selected {
-  border-color: rgba(167, 139, 250, .78);
-  box-shadow: 0 0 0 2px rgba(139, 92, 246, .18);
 }
 
 .bracket-shell,
@@ -3450,14 +3156,6 @@ body {
     grid-template-columns: 1fr;
   }
 
-  .account-settings-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .account-settings-side {
-    grid-template-rows: auto auto;
-  }
-
   .account-signoff-card {
     height: auto;
   }
@@ -3551,11 +3249,6 @@ body {
     min-height: 230px;
   }
 
-  .profile-rank-grid,
-  .tournament-profile-heroes .heroes-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
   .tournaments-grid {
     grid-template-columns: 1fr;
   }
@@ -3605,14 +3298,6 @@ body {
   .bracket-panel .outline-button {
     width: auto;
     justify-self: center;
-  }
-
-  .account-settings-grid {
-    align-items: start;
-  }
-
-  .account-settings-side {
-    grid-template-rows: auto;
   }
 
   .account-signoff-card {
@@ -3763,11 +3448,6 @@ body {
     height: 124px;
   }
 
-  .profile-rank-grid,
-  .tournament-profile-heroes .heroes-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .patch-featured-copy {
     padding: 20px;
   }
@@ -3869,19 +3549,6 @@ body {
   text-align: center;
 }
 
-.account-avatar-actions .media-delete-button {
-  color: #f7b5c0;
-  background: rgba(90, 24, 42, .3);
-  border-color: rgba(251, 113, 133, .4);
-}
-
-.account-avatar-actions .media-delete-button:hover,
-.account-avatar-actions .media-delete-button:focus-visible {
-  color: #ffe4e9;
-  background: rgba(125, 32, 55, .45);
-  border-color: rgba(251, 113, 133, .68);
-}
-
 .account-identity-value {
   color: var(--ui-text-soft);
   background: rgba(7, 12, 23, .9);
@@ -3960,41 +3627,6 @@ body {
     padding: 0;
   }
 
-  .captain-banner {
-    grid-template-columns: 48px minmax(0, 1fr);
-    height: auto;
-    min-height: 0;
-    align-items: start;
-    gap: 12px;
-    padding: 16px;
-    overflow: visible;
-  }
-
-  .captain-banner .balance-icon {
-    width: 44px;
-    height: 44px;
-  }
-
-  .captain-banner .balance-icon svg {
-    width: 26px;
-    height: 26px;
-  }
-
-  .captain-banner h3 {
-    margin-bottom: 5px;
-    font-size: 16px;
-    line-height: 1.3;
-  }
-
-  .captain-banner p {
-    max-width: none;
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
-    font-size: 12px;
-    line-height: 1.45;
-  }
-
   .card-meta-row {
     grid-template-columns: minmax(94px, .65fr) minmax(164px, 1.35fr);
     gap: 10px 8px;
@@ -4050,30 +3682,6 @@ body {
     min-height: 40px;
   }
 
-  .dream-selected-heroes:not(.empty) {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .dream-selected-hero {
-    width: 100%;
-  }
-
-  .account-avatar-editor {
-    align-items: center;
-    gap: 12px;
-    padding: 12px;
-  }
-
-  .account-avatar-preview {
-    width: 80px;
-    height: 80px;
-  }
-
-  .account-avatar-copy {
-    gap: 6px;
-  }
-
   .account-identity-value {
     grid-template-columns: minmax(0, 1fr);
     align-content: center;
@@ -4087,30 +3695,6 @@ body {
 }
 
 @media (max-width: 520px) {
-  .account-avatar-editor {
-    flex-direction: column;
-  }
-
-  .account-avatar-copy {
-    align-items: center;
-    text-align: center;
-  }
-
-  .account-avatar-actions {
-    flex-wrap: nowrap;
-    gap: 6px;
-  }
-
-  .account-avatar-actions .secondary-button {
-    min-width: 0;
-    gap: 6px;
-    padding-inline: 8px;
-  }
-
-  .account-avatar-actions .secondary-button > svg {
-    flex: none;
-  }
-
   .site-header .brand-mark {
     width: 36px;
     height: 36px;
@@ -4139,22 +3723,5 @@ body {
     min-width: 36px;
     height: 36px;
     flex-basis: 36px;
-  }
-}
-
-@media (max-width: 360px) {
-  .account-avatar-actions .secondary-button {
-    gap: 4px;
-    padding-inline: 5px;
-    font-size: 12px;
-  }
-
-  .account-avatar-actions .secondary-button:not(.disabled) {
-    white-space: nowrap;
-  }
-
-  .account-avatar-actions .secondary-button > svg {
-    width: 14px;
-    height: 14px;
   }
 }

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readdir } from "node:fs/promises";
 import test from "node:test";
 
 import worker, { DraftRoom } from "../worker.js";
 import { buildRules } from "../public/draft-core.js";
+import { HERO_CDN_BASE } from "../public/heroes.js";
 
 function makeEnvironment() {
   const created = [];
@@ -145,6 +147,27 @@ test("same-origin room creation works without an Origin header", async () => {
   assert.equal(environment.created.length, 1);
 });
 
+test("offline roster preserves room IDs and binds every portrait to its generated WebP", async () => {
+  const response = await worker.fetch(new Request("https://old-sparky.com/draft/api/heroes"), makeEnvironment().env);
+  const { heroes } = await response.json();
+  const files = await readdir(new URL("../../platform_web/public/assets/heroes/", import.meta.url));
+  const portraits = files.filter((file) => file.endsWith(".png")).sort();
+  assert.equal(heroes.length, 44);
+  assert.deepEqual(heroes.map(({ name }) => name.replaceAll(" ", "_") + ".png").sort(), portraits);
+  const roomIds = new Map([
+    ["Deadman Danny", "deadpack"],
+    ["Nurse Harrow", "nurse"],
+    ["Rat King", "ratking"],
+    ["Solomon", "chessmaster"],
+    ["Violet", "artist"]
+  ]);
+  for (const { id, name, image } of heroes) {
+    const slug = name.toLowerCase().replaceAll("&", "and").replaceAll(" ", "-");
+    assert.equal(id, roomIds.get(name) ?? slug);
+    assert.equal(image, `${HERO_CDN_BASE}/${slug}.webp`);
+  }
+});
+
 test("game-assets roster is cached, falls back to the last source, and is pinned to new rooms", async () => {
   const originalFetch = globalThis.fetch;
   const originalNow = Date.now;
@@ -201,6 +224,11 @@ test("game-assets roster is cached, falls back to the last source, and is pinned
     assert.deepEqual(roster.heroes.map(({ id, name }) => ({ id, name })), [
       { id: "baba", name: "Baba" },
       { id: "hero_future", name: "Future Hero" }
+    ]);
+    assert.equal(roster.heroes[0].image, `${HERO_CDN_BASE}/baba.webp`);
+    assert.deepEqual(roster.heroes[0].imageCandidates, [
+      `${HERO_CDN_BASE}/baba.webp`,
+      "/api/v1/content/game-assets/heroes/Baba.png"
     ]);
     assert.deepEqual(roster.heroes[1], {
       id: "hero_future",

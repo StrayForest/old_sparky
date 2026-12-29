@@ -2,7 +2,7 @@
 
 - Status: Active how-to and reference
 - Owner: Production operator
-- Last reviewed: 2026-12-27
+- Last reviewed: 2026-12-29
 
 ## Runtime checks
 
@@ -129,6 +129,10 @@ The preview is dry-run unless `--apply` and takes release then live-QA locks; th
 
 ## Prepared media and R2
 
+- Check the [Nginx upload location](../deploy/nginx/deadlock-platform.conf)
+  for profile avatars, team avatars, profile banners and tournament banners.
+  These routes share a 6 MiB request body limit, a per-IP rate of 10 requests
+  per minute with `burst=10 nodelay` and two concurrent requests per IP.
 - Public bucket `oldsparky` contains decoded/re-encoded immutable variants only.
 - PostgreSQL owns keys, dimensions, MIME type, size and SHA-256.
 - Browser reads use `https://cdn.old-sparky.com`; page/API serialization makes

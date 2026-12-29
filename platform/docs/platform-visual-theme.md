@@ -48,17 +48,30 @@ ranks on one line per card. Expose lifecycle status in the catalog filter.
 Public tournament card covers show the art without a status badge. Keep the
 registration and start countdowns in the card body.
 
-## Tournament creation
+## Player profile and tournament creation
+
+Both editors use [EditorTabs](../apps/platform_web/components/editor/editor-tabs.tsx)
+and the [shared grid](../apps/platform_web/components/editor/editor-workspace.css)
+for keyboard navigation, section summaries, column widths, field labels and
+typography. Keep the center column unboxed. Align its first label with the
+preview heading. Tabs move above the editor below 1080 px and the preview
+follows it below 760 px.
+
+The [profile editor](../apps/platform_web/components/profile/editor/profile-editor.tsx)
+keeps the player card visible on desktop. Crop the card background to 5:1.
+Keep avatar crops circular and the team avatar separate. Place pencil actions
+beside personal values and the team name. Expand teammate rows inline and
+keep the chosen roles and portraits visible when collapsed. The save status
+and retry action cover ordinary edits. Warn before leaving with pending or
+failed changes. Sign-out waits for queued edits and offers an explicit exit
+on failure or timeout. Email and password changes retain explicit confirmation. Contact values are plain text. Use the same
+[copy button](../apps/platform_web/components/editor/copy-button.tsx) as
+invite codes for each visible, nonempty contact.
 
 The [creation form](../apps/platform_web/components/tournaments/create-tournament-form.tsx)
-owns its responsive grid and the
+keeps the preview and submit action persistent on desktop. The
 [ticket](../apps/platform_web/components/tournaments/create-tournament-ticket.tsx)
-owns its container queries. Keep the editor unboxed and the preview and
-submit action persistent on desktop. Show section names only in the tabs,
-which label their panels. Style the preview heading like the tournament
-name label, without an icon. When the columns sit side by side, align the
-labels and the top edges of the ticket and name input. Tabs move above the
-editor below 1080 px and the preview follows it below 760 px.
+owns its container queries. Align its top edge with the name input.
 
 A single clock drives both countdown buttons. Pause and resume apply to
 both. Crop the prepared profile image inside a circular frame and keep

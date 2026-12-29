@@ -12,6 +12,7 @@ class MediaModelTests(unittest.TestCase):
         self.assertIn("banner_url", PlayerProfile.__table__.c)
         self.assertIn("cover_url", Tournament.__table__.c)
         self.assertTrue(PlayerProfile.__table__.c.avatar_asset_id.nullable)
+        self.assertTrue(PlayerProfile.__table__.c.team_avatar_asset_id.nullable)
         self.assertTrue(PlayerProfile.__table__.c.banner_asset_id.nullable)
         self.assertTrue(Tournament.__table__.c.banner_asset_id.nullable)
 
@@ -25,6 +26,8 @@ class MediaModelTests(unittest.TestCase):
         self.assertIn("ck_media_assets_status_allowed", checks)
         self.assertIn("ck_media_assets_ownership_matches_purpose", checks)
         self.assertIn("profile_avatar", checks["ck_media_assets_purpose_allowed"])
+        self.assertIn("profile_team_avatar", checks["ck_media_assets_purpose_allowed"])
+        self.assertIn("profile_team_avatar", checks["ck_media_assets_ownership_matches_purpose"])
         self.assertIn("deleted", checks["ck_media_assets_status_allowed"])
 
     def test_variants_are_unique_immutable_webp_metadata(self) -> None:

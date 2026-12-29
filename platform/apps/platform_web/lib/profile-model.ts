@@ -6,13 +6,8 @@ import type {
 } from "@/lib/platform-types";
 import type { PlayerProfile } from "@/lib/types";
 
-export const profileTabs = [
-  ["tournament", "Турнирный профиль"],
-  ["captain", "Профиль капитана"],
-  ["account", "Аккаунт"],
-] as const;
-
-export type ProfileTabId = (typeof profileTabs)[number][0];
+export const profileTabs = ["tournament", "heroes", "captain", "personal", "account"] as const;
+export type ProfileTabId = (typeof profileTabs)[number];
 export type CaptainPreference = "Повысить" | "Нейтрально" | "Понизить";
 
 export type ProfileWorkspacePayload = {
@@ -28,7 +23,7 @@ export type ProfileWorkspace = {
 };
 
 export function parseProfileTab(value: string | null | undefined): ProfileTabId {
-  return value === "captain" || value === "account" ? value : "tournament";
+  return profileTabs.find((tab) => tab === value) ?? "tournament";
 }
 
 export function captainPreferenceFromApi(
@@ -113,10 +108,14 @@ export function mapProfileWorkspacePayload(
       heroes,
     }),
     teamName: item.captain_team_name ?? "",
+    teamAvatarMedia: item.team_avatar_media ?? null,
+    showDiscord: item.show_discord ?? true,
+    showTelegram: item.show_telegram ?? true,
     teammatePreferences: [],
     contacts: [
       { label: "Почта", value: item.contact_email ?? item.account_email ?? "" },
       { label: "Discord", value: item.discord_account ?? "" },
+      { label: "Telegram", value: item.telegram_account ?? "" },
       { label: "Steam ID", value: item.steam_id ?? "" },
       { label: "Регион", value: item.region ?? "" },
     ],

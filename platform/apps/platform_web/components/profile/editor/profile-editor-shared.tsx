@@ -1,310 +1,164 @@
-"use client";
+import { useState, type ReactNode } from "react";
+import { Check, Pencil, Search, X } from "lucide-react";
+import { useI18n } from "@/components/i18n-provider";
+import { DeadlockHeroImage } from "@/components/media/deadlock-hero-image";
+import { roleOptions } from "@/lib/deadlock";
+import type { HeroOption } from "@/lib/types";
 
-import { type ReactNode, type Ref } from "react";
-import { RotateCcw, Save } from "lucide-react";
-import type {
-  PlatformDeadlockDreamSlot,
-  PlatformMediaDescriptor,
-} from "@/lib/platform-types";
-import type { ContactField, PlayerProfile } from "@/lib/types";
-
-export const subrankOptions = ["I", "II", "III", "IV", "V", "VI"] as const;
-export const hoursOptions = [
-  "0-500",
-  "501-1000",
-  "1001-1500",
-  "1501-2000",
-  "2001-3000",
-  "3000+",
-] as const;
-export const roleOptions = [
-  "Carry",
-  "Semi-Carry",
-  "Support",
-  "Semi-Support",
-] as const;
-export const captainPreferenceOptions = [
-  "Повысить",
-  "Нейтрально",
-  "Понизить",
-] as const;
-
-export type SaveState = "idle" | "saving" | "saved" | "error";
-
-export function ProfileBanner({
-  icon,
-  title,
-  text,
-}: {
+export function EditableField({ label, icon, value, onChange, limit, testId }: {
+  label: string;
   icon: ReactNode;
-  title: string;
-  text: string;
-}) {
-  return (
-    <div className="panel captain-banner">
-      <div className="balance-icon">{icon}</div>
-      <div>
-        <h3>{title}</h3>
-        <p className="description-text">{text}</p>
-      </div>
-      <div className="compass" aria-hidden="true" />
-    </div>
-  );
-}
-
-export function ValidationMessage({
-  message,
-  testId,
-}: {
-  message: string;
+  value: string;
+  onChange: (value: string) => void;
+  limit: number;
   testId: string;
 }) {
-  if (!message) {
-    return null;
-  }
+  const { t } = useI18n();
+  const [editing, setEditing] = useState(false);
   return (
-    <div className="account-help" data-testid={testId}>
-      {message}
+    <div>
+      <div className="creation-caption">{label}{editing && <small>{value.length}/{limit}</small>}</div>
+      <div className="profile-value">
+        {icon}
+        {editing ? (
+          <input autoFocus aria-label={label} data-testid={testId} value={value}
+            maxLength={limit} onChange={(event) => onChange(event.target.value)}
+            onBlur={() => setEditing(false)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
+            }} />
+        ) : <span>{value.trim() || t("profile.empty")}</span>}
+        {!editing && (
+          <button type="button" aria-label={t("profile.edit", { label })} onClick={() => setEditing(true)}>
+            <Pencil size={17} aria-hidden="true" />
+          </button>
+        )}
+      </div>
     </div>
   );
 }
 
-export function ProfileActionButtons({
-  saveState,
-  saveTestId,
-  cancelTestId,
-  hasChanges,
-  onSave,
-  onCancel,
-}: {
-  saveState: SaveState;
-  saveTestId: string;
-  cancelTestId: string;
-  hasChanges: boolean;
-  onSave: () => void;
-  onCancel: () => void;
-}) {
-  const disabled = !hasChanges || saveState === "saving";
-  return (
-    <>
-      <button
-        className="ghost-button"
-        data-testid={cancelTestId}
-        type="button"
-        disabled={disabled}
-        onClick={onCancel}
-      >
-        <RotateCcw size={20} />
-        Отменить
-      </button>
-      <button
-        aria-disabled={disabled}
-        className="primary-button"
-        data-testid={saveTestId}
-        onClick={() => {
-          if (!disabled) {
-            onSave();
-          }
-        }}
-        type="button"
-      >
-        <Save size={18} />
-        {saveState === "saving"
-          ? "Сохранение..."
-          : saveState === "saved"
-            ? "Сохранено"
-            : saveState === "error"
-              ? "Не сохранено"
-              : "Сохранить"}
-      </button>
-    </>
-  );
-}
-
-export function AccountField({
-  autoComplete,
-  disabled = false,
-  icon,
-  inputRef,
-  label,
-  maxLength,
-  name,
-  onChange,
-  placeholder = "Не заполнено",
-  type = "text",
-  value,
-}: {
-  autoComplete?: string;
-  disabled?: boolean;
-  icon: ReactNode;
-  inputRef?: Ref<HTMLInputElement>;
+export function ChoiceGroup({ label, options, selected, onSelect, multi = false }: {
   label: string;
-  maxLength?: number;
-  name?: string;
-  onChange: (value: string) => void;
-  placeholder?: string;
-  type?: "email" | "password" | "text";
-  value: string;
+  options: readonly string[];
+  selected: string[];
+  onSelect: (value: string) => void;
+  multi?: boolean;
 }) {
-  const inputId = name?.replaceAll("_", "-");
-
   return (
-    <label className="field account-field" htmlFor={inputId}>
-      <span className="label">{label}</span>
-      <span className="account-input-wrap">
-        {icon}
-        <input
-          autoComplete={autoComplete}
-          className="input account-input"
-          disabled={disabled}
-          id={inputId}
-          ref={inputRef}
-          maxLength={maxLength}
-          name={name}
-          placeholder={placeholder}
-          type={type}
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-        />
-      </span>
-    </label>
+    <div>
+      <div className="creation-caption">{label}</div>
+      <div className={multi ? "creation-options role-options" : "creation-options"} role="group" aria-label={label}>
+        {options.map((option) => (
+          <button key={option} type="button" aria-pressed={selected.includes(option)}
+            className={selected.includes(option) ? "active" : undefined}
+            data-testid={"profile-pill-" + option.toLowerCase()} onClick={() => onSelect(option)}>
+            {option}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
-export function hasPreparedOrLegacyMedia(
-  descriptor: PlatformMediaDescriptor | null | undefined,
-  legacyUrl: string | null | undefined
-): boolean {
-  return Boolean(
-    legacyUrl ||
-      (descriptor?.status === "ready" && descriptor.variants.length > 0)
+export function Roles({ value, onChange }: { value: string[]; onChange: (roles: string[]) => void }) {
+  const { t } = useI18n();
+  return <ChoiceGroup label={t("profile.roles")} multi options={roleOptions} selected={value}
+    onSelect={(role) => onChange(value.includes(role) ? value.filter((item) => item !== role) : [...value, role])} />;
+}
+
+export type Portrait = Pick<HeroOption, "name" | "imageUrl" | "imageCandidates">;
+
+export function HeroImage({ name, options }: { name: string; options: Portrait[] }) {
+  const option = options.find((hero) => hero.name === name);
+  return <DeadlockHeroImage alt="" heroName={name} imageUrl={option?.imageUrl}
+    imageCandidates={option?.imageCandidates} width={120} height={156} />;
+}
+
+export function HeroGrid({ options, selected, onSelect, limit, prefix }: {
+  options: Portrait[];
+  selected: string[];
+  onSelect: (name: string) => void;
+  limit?: number;
+  prefix: string;
+}) {
+  const { t } = useI18n();
+  const [query, setQuery] = useState("");
+  const filtered = options.filter(({ name }) => name.toLowerCase().includes(query.trim().toLowerCase()));
+  return (
+    <div className="profile-picker">
+      <div className="creation-inline">
+        <Search size={17} aria-hidden="true" />
+        <input type="search" value={query} aria-label={t("profile.search")}
+          placeholder={t("profile.search")} onChange={(event) => setQuery(event.target.value)} />
+      </div>
+      <div className="profile-portraits">
+        {filtered.map(({ name }) => (
+          <button type="button" key={name} aria-label={name} aria-pressed={selected.includes(name)}
+            className={selected.includes(name) ? "selected" : undefined}
+            data-testid={prefix + "-hero-" + name.toLowerCase().replaceAll(" ", "-")}
+            disabled={!!limit && selected.length >= limit && !selected.includes(name)}
+            onClick={() => onSelect(name)}>
+            <HeroImage name={name} options={options} />
+            <span>{name}</span>
+            {selected.includes(name) && <Check size={18} aria-hidden="true" />}
+          </button>
+        ))}
+      </div>
+      {!filtered.length && <small role="status">{t("profile.noHeroes")}</small>}
+    </div>
   );
 }
 
-export function cloneContacts(contacts: ContactField[]): ContactField[] {
-  return contacts.map((contact) => ({ ...contact }));
-}
+export function HeroSlots({ heroes, options, onChange }: {
+  heroes: string[];
+  options: Portrait[];
+  onChange: (heroes: string[]) => void;
+}) {
+  const { t } = useI18n();
+  const [replacement, setReplacement] = useState<number | null>(null);
+  const primary = heroes.slice(0, 3);
 
-export function contactsEqual(
-  left: ContactField[],
-  right: ContactField[]
-): boolean {
+  function choose(name: string) {
+    const current = heroes.indexOf(name);
+    const next = [...heroes];
+    if (replacement !== null && replacement < heroes.length) {
+      if (current >= 0) next[current] = heroes[replacement];
+      next[replacement] = name;
+    } else if (current >= 0) next.splice(current, 1);
+    else if (heroes.length < 3) next.push(name);
+    else return;
+    setReplacement(null);
+    onChange(next);
+  }
+
   return (
-    left.length === right.length &&
-    left.every(
-      (contact, index) =>
-        right[index]?.label === contact.label &&
-        right[index]?.value === contact.value
-    )
-  );
-}
-
-export function cloneTournamentProfile(profile: PlayerProfile): PlayerProfile {
-  return {
-    ...profile,
-    roles: [...profile.roles],
-    heroes: [...profile.heroes],
-    heroPool: profile.heroPool.map((hero) => ({ ...hero })),
-    contacts: cloneContacts(profile.contacts),
-    teammatePreferences: profile.teammatePreferences.map((preference) => ({
-      ...preference,
-      roles: [...preference.roles],
-      heroes: [...preference.heroes],
-    })),
-  };
-}
-
-export function tournamentProfileEqual(
-  current: PlayerProfile,
-  saved: PlayerProfile,
-  captainPreference: string,
-  savedCaptainPreference: string
-): boolean {
-  return (
-    current.rank === saved.rank &&
-    current.subrank === saved.subrank &&
-    current.hoursRange === saved.hoursRange &&
-    stringArraysEqual(current.roles, saved.roles) &&
-    stringArraysEqual(current.heroes, saved.heroes) &&
-    captainPreference === savedCaptainPreference
-  );
-}
-
-export function calculateProfileCompletion(
-  profile: PlayerProfile,
-  dreamSlots: PlatformDeadlockDreamSlot[],
-  contacts: ContactField[]
-): number {
-  const checks = [
-    Boolean(profile.rank),
-    Boolean(profile.subrank),
-    Boolean(profile.hoursRange),
-    profile.roles.length > 0,
-    profile.heroes.length === 3,
-    ...Array.from({ length: 6 }, (_, index) => {
-      const slot = dreamSlots.find((item) => item.slot_number === index + 1);
-      return Boolean(slot && isConfiguredDreamSlot(slot));
-    }),
-    ...contacts.map((contact) => Boolean(contact.value.trim())),
-  ];
-  return Math.round((checks.filter(Boolean).length / checks.length) * 100);
-}
-
-export function isValidDreamSlotDraft(
-  slot: PlatformDeadlockDreamSlot
-): boolean {
-  const hasRoles = slot.allowed_roles.length > 0;
-  const heroCount = slot.desired_heroes.length;
-  const empty = !hasRoles && heroCount === 0;
-  return empty || (hasRoles && heroCount <= 5);
-}
-
-export function isConfiguredDreamSlot(
-  slot: PlatformDeadlockDreamSlot
-): boolean {
-  return slot.allowed_roles.length > 0 && slot.desired_heroes.length <= 5;
-}
-
-export function cloneDreamSlot(
-  slot: PlatformDeadlockDreamSlot
-): PlatformDeadlockDreamSlot {
-  return {
-    ...slot,
-    allowed_roles: [...slot.allowed_roles],
-    desired_heroes: [...slot.desired_heroes],
-  };
-}
-
-export function dreamSlotsEqual(
-  left: PlatformDeadlockDreamSlot[],
-  right: PlatformDeadlockDreamSlot[]
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every(
-      (slot, index) => Boolean(right[index] && dreamSlotEqual(slot, right[index]))
-    )
-  );
-}
-
-export function dreamSlotEqual(
-  left: PlatformDeadlockDreamSlot,
-  right: PlatformDeadlockDreamSlot
-): boolean {
-  return (
-    left.slot_number === right.slot_number &&
-    left.allowed_roles.length === right.allowed_roles.length &&
-    left.allowed_roles.every((role, index) => role === right.allowed_roles[index]) &&
-    left.desired_heroes.length === right.desired_heroes.length &&
-    left.desired_heroes.every(
-      (hero, index) => hero === right.desired_heroes[index]
-    )
-  );
-}
-
-function stringArraysEqual(left: string[], right: string[]): boolean {
-  return (
-    left.length === right.length &&
-    left.every((value, index) => value === right[index])
+    <div className="profile-heroes">
+      <div className="creation-caption">{t("profile.chooseHeroes")}
+        <small data-testid="profile-selected">{t("profile.selected", { count: primary.length })}</small>
+      </div>
+      <div className="profile-slots">
+        {[0, 1, 2].map((index) => {
+          const hero = primary[index];
+          return (
+            <div key={index}>
+              <button type="button" aria-label={t("profile.slot", { number: index + 1 })}
+                aria-pressed={(replacement ?? primary.length) === index}
+                onClick={() => setReplacement(index === replacement ? null : index)}>
+                {hero ? <><HeroImage name={hero} options={options} /><span>{hero}</span></> : index + 1}
+              </button>
+              {hero && <button type="button" aria-label={t("profile.removeHero", { hero })}
+                onClick={() => { setReplacement(null); onChange(heroes.filter((item) => item !== hero)); }}>
+                <X size={15} aria-hidden="true" />
+              </button>}
+            </div>
+          );
+        })}
+      </div>
+      {heroes.length > 3 && <small>{t("profile.legacyHeroes")} · {heroes.slice(3).join(", ")}</small>}
+      {primary.length === 3 && <small>{t("profile.pickSlot")}</small>}
+      <HeroGrid options={options} selected={heroes} onSelect={choose} prefix="profile"
+        limit={replacement === null ? 3 : undefined} />
+    </div>
   );
 }

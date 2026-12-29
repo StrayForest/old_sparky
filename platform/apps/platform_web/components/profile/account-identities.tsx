@@ -37,23 +37,13 @@ function isSimpleValidEmail(value: string) {
 }
 
 export function AccountEmailIdentity({
-  cancelRequestId,
   email,
   hasPassword,
-  onBeforeSave,
-  onBusyChange,
-  onDirtyChange,
   onLinked,
-  saveRequestId
 }: {
-  cancelRequestId: number;
   email: string | null;
   hasPassword: boolean;
-  onBeforeSave: () => Promise<boolean>;
-  onBusyChange: (busy: boolean) => void;
-  onDirtyChange: (dirty: boolean) => void;
   onLinked: (user: PlatformUser) => void;
-  saveRequestId: number;
 }) {
   const { t } = useI18n();
   const [emailStep, setEmailStep] = useState<EmailStep>("idle");
@@ -63,8 +53,6 @@ export function AccountEmailIdentity({
   const [emailTouched, setEmailTouched] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isResending, setIsResending] = useState(false);
-  const lastSaveRequestRef = useRef(saveRequestId);
-  const lastCancelRequestRef = useRef(cancelRequestId);
   const lastEmailRef = useRef(email);
   const resendCooldown = useResendCooldown();
 
@@ -93,22 +81,6 @@ export function AccountEmailIdentity({
     resetEmailDraft();
   }, [email, resetEmailDraft]);
 
-  useEffect(() => {
-    onDirtyChange(emailChanged);
-  }, [emailChanged, onDirtyChange]);
-
-  useEffect(() => {
-    onBusyChange(isSubmitting || isResending);
-  }, [isResending, isSubmitting, onBusyChange]);
-
-  useEffect(() => {
-    if (cancelRequestId === lastCancelRequestRef.current) {
-      return;
-    }
-    lastCancelRequestRef.current = cancelRequestId;
-    resetEmailDraft();
-  }, [cancelRequestId, resetEmailDraft]);
-
   function closeEmailDialog() {
     setEmailStep("idle");
     setCode("");
@@ -128,13 +100,6 @@ export function AccountEmailIdentity({
 
     setIsSubmitting(true);
     setMessage("");
-    const profileSaved = await onBeforeSave();
-    if (!profileSaved) {
-      setMessage("Не удалось сохранить данные профиля.");
-      setIsSubmitting(false);
-      return;
-    }
-
     const endpoint = emailMode === "change" ? "/auth/email-change/request" : "/auth/email-link/request";
     try {
       const response = await platformApiRequest<AcceptedResponse>(endpoint, {
@@ -154,7 +119,7 @@ export function AccountEmailIdentity({
     } finally {
       setIsSubmitting(false);
     }
-  }, [emailIsValid, emailMode, isSubmitting, normalizedCandidateEmail, onBeforeSave, resendCooldown]);
+  }, [emailIsValid, emailMode, isSubmitting, normalizedCandidateEmail, resendCooldown]);
 
   const beginEmailSave = useCallback(async () => {
     if (!emailChanged || isSubmitting) {
@@ -177,14 +142,6 @@ export function AccountEmailIdentity({
     }
     await requestEmailCode();
   }, [emailChanged, emailIsValid, emailMode, hasPassword, isSubmitting, requestEmailCode]);
-
-  useEffect(() => {
-    if (saveRequestId === lastSaveRequestRef.current) {
-      return;
-    }
-    lastSaveRequestRef.current = saveRequestId;
-    void beginEmailSave();
-  }, [beginEmailSave, saveRequestId]);
 
   async function resendEmailCode() {
     if (isResending || resendCooldown.isCoolingDown) {
@@ -266,6 +223,11 @@ export function AccountEmailIdentity({
         ) : null}
         <IdentityStyles />
       </label>
+
+      <button type="button" className="secondary-button" data-testid="profile-confirm-email"
+        disabled={!emailChanged || isSubmitting || isResending} onClick={() => void beginEmailSave()}>
+        {t(emailMode === "change" ? "profile.emailLinkChange" : "profile.emailLinkAction")}
+      </button>
 
       {emailStep === "password" ? (
         <div className="account-confirm-backdrop" role="presentation">

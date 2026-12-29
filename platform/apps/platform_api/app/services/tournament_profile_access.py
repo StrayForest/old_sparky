@@ -31,6 +31,8 @@ PROFILE_ROSTER_KEY_PREFIX = "platform:tournament:profile-roster:v2"
 LEGACY_PROFILE_ACCESS_KEY_PREFIX = "platform:tournament:profile-access:v1"
 LEGACY_PROFILE_VIEWERS_KEY_PREFIX = "platform:tournament:profile-viewers:v1"
 LEGACY_PROFILE_ROSTER_KEY_PREFIX = "platform:tournament:profile-roster:v1"
+# Keep the purge entry point independent of the full API profile serializer.
+PROFILE_READ_MODEL_KEY_PREFIX = "platform:profile:read-model:v1"
 PROFILE_ACCESS_SAFETY_TTL_SECONDS = 7 * 24 * 60 * 60
 PROFILE_ACCESS_PURGE_SCAN_COUNT = 256
 PROFILE_ACCESS_PURGE_MAX_KEYS = 100_000
@@ -486,7 +488,6 @@ async def _purge_profile_access_prefixes(prefixes: tuple[str, ...]) -> int:
     client = redis_client(decode_responses=False)
     started_at = perf_counter()
     scanned_pages = 0
-    discovered: set[bytes] = set()
 
     def remaining_seconds() -> float:
         remaining = PROFILE_ACCESS_PURGE_TIMEOUT_SECONDS - (perf_counter() - started_at)
@@ -530,7 +531,7 @@ async def _purge_profile_access_prefixes(prefixes: tuple[str, ...]) -> int:
                     if not raw_key.startswith(expected_prefix):
                         raise RuntimeError("profile access cache scan returned an unexpected key")
                     found.add(raw_key)
-                    if len(discovered | found) > PROFILE_ACCESS_PURGE_MAX_KEYS:
+                    if len(found) > PROFILE_ACCESS_PURGE_MAX_KEYS:
                         raise RuntimeError(
                             "profile access cache purge exceeded its key bound"
                         )
@@ -539,8 +540,7 @@ async def _purge_profile_access_prefixes(prefixes: tuple[str, ...]) -> int:
         return found
 
     try:
-        discovered = await collect_namespace_keys()
-        keys = tuple(discovered)
+        keys = tuple(await collect_namespace_keys())
         for offset in range(0, len(keys), PROFILE_ACCESS_PURGE_UNLINK_BATCH_SIZE):
             await bounded(
                 client.unlink(
@@ -553,7 +553,7 @@ async def _purge_profile_access_prefixes(prefixes: tuple[str, ...]) -> int:
             raise RuntimeError(
                 "profile access cache purge could not prove empty namespaces"
             )
-        return len(discovered)
+        return len(keys)
     except _REDIS_UNAVAILABLE as exc:
         raise RuntimeError("profile access cache purge failed") from exc
     finally:
@@ -561,16 +561,18 @@ async def _purge_profile_access_prefixes(prefixes: tuple[str, ...]) -> int:
 
 
 async def purge_legacy_profile_access_cache() -> int:
-    """Purge only v1 profile-access keys before restoring the v1 application."""
+    """Drop v1 access and possibly stale contact data before older code restarts."""
 
-    return await _purge_profile_access_prefixes(_V1_PROFILE_ACCESS_PREFIXES)
+    return await _purge_profile_access_prefixes(
+        (*_V1_PROFILE_ACCESS_PREFIXES, PROFILE_READ_MODEL_KEY_PREFIX)
+    )
 
 
 async def purge_all_tournament_profile_access_cache() -> int:
-    """Purge v1 and v2 profile-access keys after restoring the database."""
+    """Drop v1 and v2 access keys and shared profile data after a DB restore."""
 
     return await _purge_profile_access_prefixes(
-        (*_V1_PROFILE_ACCESS_PREFIXES, *_V2_PROFILE_ACCESS_PREFIXES)
+        (*_V1_PROFILE_ACCESS_PREFIXES, *_V2_PROFILE_ACCESS_PREFIXES, PROFILE_READ_MODEL_KEY_PREFIX)
     )
 
 

@@ -12,7 +12,7 @@ async function authenticateTestUser(page: Page, extraCookies: Array<{ name: stri
   ]);
 }
 
-test("account email change uses shared Save, latest typed value, password confirmation, then email code", async ({ page }) => {
+test("account email change uses explicit email confirmation, latest typed value, password confirmation, then email code", async ({ page }) => {
   const requestPayloads: Array<Record<string, unknown>> = [];
 
   await authenticateTestUser(page);
@@ -47,7 +47,7 @@ test("account email change uses shared Save, latest typed value, password confir
   await page.goto("/profile/me?tab=account");
 
   const emailInput = page.getByTestId("profile-account-email");
-  const profileSaveButton = page.getByTestId("profile-save-account-button");
+  const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("player@example.com");
   await expect(emailInput).toBeEditable();
   await expect(profileSaveButton).toBeDisabled();
@@ -95,7 +95,7 @@ test("account email change uses shared Save, latest typed value, password confir
   await expect(profileSaveButton).toBeDisabled();
 });
 
-test("Steam-only account links optional email through shared profile Save", async ({ page }) => {
+test("Steam-only account links optional email through explicit email confirmation", async ({ page }) => {
   const requestPayloads: Array<Record<string, unknown>> = [];
 
   await authenticateTestUser(page, [{ name: "steam-only-smoke", value: "1" }]);
@@ -130,7 +130,7 @@ test("Steam-only account links optional email through shared profile Save", asyn
   await page.goto("/profile/me?tab=account");
 
   const emailInput = page.getByTestId("profile-account-email");
-  const profileSaveButton = page.getByTestId("profile-save-account-button");
+  const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("");
   await expect(profileSaveButton).toBeDisabled();
 
@@ -155,7 +155,7 @@ test("Steam-only account links optional email through shared profile Save", asyn
   await expect(profileSaveButton).toBeDisabled();
 });
 
-test("invalid account email is rejected by shared Save before an API request", async ({ page }) => {
+test("invalid account email is rejected by explicit email confirmation before an API request", async ({ page }) => {
   let requestCount = 0;
 
   await authenticateTestUser(page);
@@ -171,10 +171,10 @@ test("invalid account email is rejected by shared Save before an API request", a
   await page.goto("/profile/me?tab=account");
 
   const emailInput = page.getByTestId("profile-account-email");
-  const profileSaveButton = page.getByTestId("profile-save-account-button");
+  const profileSaveButton = page.getByTestId("profile-confirm-email");
   await emailInput.fill("broken-address@");
   await emailInput.blur();
-  await expect(profileSaveButton).toHaveAttribute("aria-disabled", "false");
+  await expect(profileSaveButton).toBeEnabled();
   await profileSaveButton.click();
 
   await expect(page.getByText("Введите корректную почту.")).toBeVisible();

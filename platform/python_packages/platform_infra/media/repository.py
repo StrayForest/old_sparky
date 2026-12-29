@@ -16,9 +16,12 @@ from python_packages.platform_infra.models import (
 )
 
 
-MEDIA_PURPOSES: Final = frozenset(
-    {"profile_avatar", "profile_banner", "tournament_banner"}
-)
+_PROFILE_FIELDS: Final = {
+    "profile_avatar": ("avatar_asset_id", "avatar_url"),
+    "profile_banner": ("banner_asset_id", "banner_url"),
+    "profile_team_avatar": ("team_avatar_asset_id", None),
+}
+MEDIA_PURPOSES: Final = frozenset((*_PROFILE_FIELDS, "tournament_banner"))
 TERMINAL_MEDIA_STATUSES: Final = frozenset({"ready", "failed", "replaced", "deleted"})
 
 
@@ -82,7 +85,9 @@ class MediaRepository:
     ) -> MediaAsset | None:
         statement = select(MediaAsset).where(MediaAsset.id == asset_id)
         if for_update:
-            statement = statement.with_for_update()
+            # The worker retains the claimed ORM object across its processing
+            # commit. A newer upload or unlink may have superseded it since.
+            statement = statement.with_for_update().execution_options(populate_existing=True)
         return await self.db_session.scalar(statement)
 
     async def claim_for_processing(
@@ -150,7 +155,8 @@ class MediaRepository:
 
         old_asset_id = getattr(target, field_name)
         setattr(target, field_name, asset.id)
-        setattr(target, legacy_field, None)
+        if legacy_field is not None:
+            setattr(target, legacy_field, None)
 
         for variant in variants:
             self.db_session.add(
@@ -196,7 +202,7 @@ class MediaRepository:
             owner_user_id=owner_user_id,
             tournament_id=tournament_id,
         )
-        if purpose in {"profile_avatar", "profile_banner"}:
+        if purpose in _PROFILE_FIELDS:
             target = await self.db_session.scalar(
                 select(PlayerProfile)
                 .where(PlayerProfile.user_id == owner_user_id)
@@ -360,7 +366,7 @@ class MediaRepository:
         now: datetime,
         cleanup_grace: timedelta,
     ) -> str | None:
-        if purpose in {"profile_avatar", "profile_banner"}:
+        if purpose in _PROFILE_FIELDS:
             target = await self.db_session.scalar(
                 select(PlayerProfile)
                 .where(PlayerProfile.user_id == owner_id)
@@ -368,10 +374,7 @@ class MediaRepository:
             )
             if target is None:
                 return None
-            field_name = (
-                "avatar_asset_id" if purpose == "profile_avatar" else "banner_asset_id"
-            )
-            legacy_field = "avatar_url" if purpose == "profile_avatar" else "banner_url"
+            field_name, legacy_field = _PROFILE_FIELDS[purpose]
             owner_filter = MediaAsset.owner_user_id == owner_id
         elif purpose == "tournament_banner":
             target = await self.db_session.scalar(
@@ -387,7 +390,8 @@ class MediaRepository:
 
         asset_id = getattr(target, field_name)
         setattr(target, field_name, None)
-        setattr(target, legacy_field, None)
+        if legacy_field is not None:
+            setattr(target, legacy_field, None)
         if asset_id:
             asset = await self.get_asset(asset_id, for_update=True)
             if asset is not None and asset.status in {"ready", "replaced"}:
@@ -515,8 +519,8 @@ class MediaRepository:
             for asset in assets
         }
 
-    async def _lock_target(self, asset: MediaAsset) -> tuple[object, str, str]:
-        if asset.purpose in {"profile_avatar", "profile_banner"}:
+    async def _lock_target(self, asset: MediaAsset) -> tuple[object, str, str | None]:
+        if asset.purpose in _PROFILE_FIELDS:
             target = await self.db_session.scalar(
                 select(PlayerProfile)
                 .where(PlayerProfile.user_id == asset.owner_user_id)
@@ -524,9 +528,7 @@ class MediaRepository:
             )
             if target is None:
                 raise RuntimeError("Media profile owner no longer exists")
-            if asset.purpose == "profile_avatar":
-                return target, "avatar_asset_id", "avatar_url"
-            return target, "banner_asset_id", "banner_url"
+            return target, *_PROFILE_FIELDS[asset.purpose]
         if asset.purpose == "tournament_banner":
             target = await self.db_session.scalar(
                 select(Tournament)
@@ -547,7 +549,7 @@ class MediaRepository:
     ) -> None:
         if purpose not in MEDIA_PURPOSES:
             raise ValueError(f"Unsupported media purpose: {purpose}")
-        if purpose in {"profile_avatar", "profile_banner"}:
+        if purpose in _PROFILE_FIELDS:
             valid = owner_user_id is not None and tournament_id is None
         else:
             valid = owner_user_id is None and tournament_id is not None

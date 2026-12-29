@@ -9,7 +9,7 @@ import secrets
 import string
 import time
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Any, Iterable, Literal, Sequence, TypeVar
+from typing import Any, Iterable, Literal, Sequence, TypeVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
@@ -148,7 +148,6 @@ from apps.platform_api.app.services.brackets import (
 from apps.platform_api.app.services.deadlock_ready_profiles import (
     freeze_ready_profiles,
     load_ready_profile_snapshot,
-    load_ready_user_profile,
 )
 from apps.platform_api.app.services.player_commitments import (
     PlayerCommitmentConflict,
@@ -225,7 +224,7 @@ from apps.platform_api.app.services.profile_read_models import (
     profile_read_model_cached_revision,
     profile_read_model_key,
     profile_read_model_payload,
-    tournament_profile_payload,
+    resolve_cached_tournament_profile,
 )
 from apps.platform_api.app.services.tournament_profile_access import (
     add_joined_tournament_profile_viewer,
@@ -7670,7 +7669,7 @@ async def get_tournament_scoped_profile(
     user_id: str,
     request: Request,
     auth_session=Depends(get_authenticated_session_for_tournament_read),
-    db_session: Annotated[AsyncSession | None, Depends(get_db_session)] = None,
+    db_session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     current_user_id = auth_session.user.id
     pipeline = await read_tournament_profile_pipeline(
@@ -7742,7 +7741,7 @@ async def get_tournament_scoped_profile(
         profile_payload = await get_or_build_profile_read_model(
             user_id,
             pipeline_miss=pipeline.redis_available and pipeline.profile_raw is None,
-            tournament_id=state.tournament_id if db_session is not None else None,
+            tournament_id=state.tournament_id,
         )
     else:
         record_profile_read_model_event(
@@ -7754,12 +7753,12 @@ async def get_tournament_scoped_profile(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
     if isinstance(profile_payload, TournamentProfileCard):
         profile_payload = profile_payload.payload
-    elif db_session is not None:
-        frozen = await load_ready_user_profile(
-            db_session, tournament_id=state.tournament_id, user_id=user_id
+    else:
+        profile_payload = await resolve_cached_tournament_profile(
+            db_session, profile_payload, tournament_id=state.tournament_id, user_id=user_id
         )
-        await release_db_connection(db_session)
-        profile_payload = tournament_profile_payload(profile_payload, user_id=user_id, frozen=frozen)
+        if profile_payload is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found.")
     return Response(content=profile_payload, media_type="application/json")
 
 
