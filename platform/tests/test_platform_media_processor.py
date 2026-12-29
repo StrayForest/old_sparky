@@ -397,19 +397,6 @@ class PillowImageProcessorTests(unittest.TestCase):
                 asset_id=asset_id,
                 owner_id=owner_id,
             )
-            team_variants = processor.process(
-                source_path,
-                purpose="profile_team_avatar",
-                asset_id=str(uuid4()),
-                owner_id=owner_id,
-            )
-            self.assertEqual(
-                [item.variant_name for item in team_variants],
-                [item.variant_name for item in variants],
-            )
-            self.assertTrue(
-                {item.object_key for item in variants}.isdisjoint(item.object_key for item in team_variants)
-            )
 
             self.assertEqual(
                 [(variant.variant_name, variant.width, variant.height) for variant in variants],

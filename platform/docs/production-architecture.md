@@ -339,6 +339,7 @@ The profile editor sends `X-Profile-Owner`. A mismatch with the authenticated us
 Personal edits apply only supplied fields under the shared user lock. Contact and gameplay saves skip catalog refreshes. Owner reads share one serializer.
 Migration `20261228_0060` stores hidden Discord values in `hidden_discord_account` and enforces a null legacy column through app rollback.
 Profile audits omit both handles. Schema downgrade refuses to discard contact settings or retained team avatars.
+After a rollback, keep schema `0060`. The `0059` worker cannot clean up replaced team avatars after the grace period. If players uploaded team avatars, restore cleanup through a compatible forward release and verify media reconciliation.
 
 Migration `20261223_0058` groups inserted or deleted roster members by
 tournament using PostgreSQL statement transition tables. Each statement
@@ -499,7 +500,7 @@ The release renderer separately pins the readiness location and the private `127
 
 Uploads stream into bounded private staging. The worker decodes, validates, normalizes and re-encodes WebP variants, writes immutable R2 keys, commits metadata and removes staging. Public R2 contains no new originals. API serialization builds CDN descriptors from committed media rows and makes no render-path S3 read.
 
-The authenticated `/api/v1/profiles/me/team-avatar` upload and delete routes share personal avatar limits and variants. Only `profile_team_avatar` targets `player_profiles.team_avatar_asset_id`. Replacement and deletion lock the profile before its assets. Workers reload the locked processing row so an intervening unlink wins.
+The authenticated `/api/v1/profiles/me/team-avatar` routes share personal avatar limits. Only `profile_team_avatar` targets `player_profiles.team_avatar_asset_id`. The media service uses `profile_avatar` for image preparation, validation and cleanup keys. Asset IDs separate the files. Replacement and deletion lock the profile before its assets. Workers reload the locked processing row so an intervening unlink wins.
 
 FastAPI exposes no `/api/v1/uploads/*` media-serving route and has no uploads `StaticFiles` mount. Normal runtime storage has no object-read API, R2 `get_object()`/`Body.read()` proxy path or R2-to-local-disk read fallback. Historical `avatar_url`, `banner_url` and `cover_url` fields remain only as API/data-migration compatibility fields; runtime resolution ignores their stored values, and only ready `MediaDescriptor` URLs can reach public serialization. Legacy upload-URL parsing and object mutation helpers are migration tooling for existing data only and must not become browser delivery paths. Physical field removal requires a reviewed API/schema migration after data and consumer inventory.
 

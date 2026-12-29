@@ -180,7 +180,7 @@ class MediaServiceIntegrationTests(PlatformIsolatedAsyncioTestCase):
             await cleanup.execute(
                 update(PlayerProfile)
                 .where(PlayerProfile.user_id == self.user_id)
-                .values(avatar_asset_id=None, banner_asset_id=None)
+                .values(avatar_asset_id=None, banner_asset_id=None, team_avatar_asset_id=None)
             )
             await cleanup.execute(
                 delete(MediaAsset).where(MediaAsset.owner_user_id == self.user_id)
@@ -251,6 +251,35 @@ class MediaServiceIntegrationTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(tuple(descriptors), (accepted.asset_id,))
         self.assertEqual(descriptors[accepted.asset_id].status, "ready")
         self.assertEqual(len(descriptors[accepted.asset_id].variants), 3)
+
+        personal_keys = set(self.storage.objects)
+        team = await self.service.accept_upload(
+            chunks=(TINY_PNG,),
+            declared_mime="image/png",
+            purpose="profile_team_avatar",
+            owner_user_id=self.user_id,
+        )
+        team_result = await self.service.process_asset(team.asset_id)
+        self.assertEqual(team_result.status, "ready")
+        self.assertEqual(team_result.variants, 3)
+        profile = await self._profile()
+        self.assertEqual(profile.avatar_asset_id, accepted.asset_id)
+        self.assertEqual(profile.team_avatar_asset_id, team.asset_id)
+        descriptor = await self.service.repository.descriptor(team.asset_id)
+        self.assertEqual(descriptor.purpose, "profile_team_avatar")
+        team_keys = {key.replace(accepted.asset_id, team.asset_id) for key in personal_keys}
+        self.assertTrue(personal_keys.isdisjoint(team_keys))
+        self.assertEqual({variant.object_key for variant in descriptor.variants}, team_keys)
+        self.assertEqual(set(self.storage.objects), personal_keys | team_keys)
+
+        unlinked = await self.service.unlink_active(purpose="profile_team_avatar", owner_id=self.user_id)
+        self.assertEqual(unlinked, team.asset_id)
+        self.assertTrue(await self.service._cleanup_replaced_asset(team.asset_id))
+        self.assertEqual(set(self.storage.deleted_batches[-1]), team_keys)
+        self.assertEqual(set(self.storage.objects), personal_keys)
+        profile = await self._profile()
+        self.assertEqual(profile.avatar_asset_id, accepted.asset_id)
+        self.assertIsNone(profile.team_avatar_asset_id)
 
     async def test_account_read_uses_joined_avatar_without_reloading_asset(self) -> None:
         media_settings = patch.object(

@@ -62,15 +62,12 @@ class ProcessedVariant:
         return len(self.content)
 
 
-_AVATAR_VARIANTS = (
-    VariantSpec("avatar-128", 128, 128),
-    VariantSpec("avatar-256", 256, 256),
-    VariantSpec("avatar-512", 512, 512),
-)
-
 VARIANT_SPECS: dict[str, tuple[VariantSpec, ...]] = {
-    "profile_avatar": _AVATAR_VARIANTS,
-    "profile_team_avatar": _AVATAR_VARIANTS,
+    "profile_avatar": (
+        VariantSpec("avatar-128", 128, 128),
+        VariantSpec("avatar-256", 256, 256),
+        VariantSpec("avatar-512", 512, 512),
+    ),
     "profile_banner": (
         VariantSpec("banner-960", 960, 240),
         VariantSpec("banner-1920", 1920, 480),
@@ -319,7 +316,7 @@ def media_object_key(
 
     canonical_owner_id = validate_asset_id(owner_id)
     canonical_asset_id = validate_asset_id(asset_id)
-    if purpose in {"profile_avatar", "profile_team_avatar"}:
+    if purpose == "profile_avatar":
         prefix = "avatars"
         expected_prefix = "avatar-"
     elif purpose == "profile_banner":

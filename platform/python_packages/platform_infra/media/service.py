@@ -37,6 +37,11 @@ from python_packages.platform_infra.media.source_store import (
 logger = logging.getLogger(__name__)
 
 
+def _image_purpose(asset_purpose: str) -> str:
+    """Team avatars share the avatar variants and key format, but own separate assets."""
+    return "profile_avatar" if asset_purpose == "profile_team_avatar" else asset_purpose
+
+
 @dataclass(frozen=True)
 class MediaServicePolicy:
     max_attempts: int = 3
@@ -244,7 +249,7 @@ class MediaService:
                 tournament_id=existing.tournament_id if existing is not None else None,
             )
 
-        purpose = asset.purpose
+        purpose = _image_purpose(asset.purpose)
         owner_id = asset.owner_user_id or asset.tournament_id
         assert owner_id is not None
         try:
@@ -466,7 +471,7 @@ class MediaService:
             return False
         stored_keys = await self.repository.variant_object_keys(asset_id)
         expected_keys = expected_object_keys(
-            purpose=asset.purpose,
+            purpose=_image_purpose(asset.purpose),
             owner_id=owner_id,
             asset_id=asset.id,
         )
