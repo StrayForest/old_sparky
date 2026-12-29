@@ -35,6 +35,21 @@ compatibility layer while structural CSS still consumes it.
   that those cases are responsive coverage; responsive specs remain owned by
   the full viewport matrix.
 
+## Tournament creation
+
+The [creation form](../apps/platform_web/components/tournaments/create-tournament-form.tsx)
+owns its responsive grid and the
+[ticket](../apps/platform_web/components/tournaments/create-tournament-ticket.tsx)
+owns its container queries. Keep the editor unboxed, with a left tab list
+and a persistent preview and submit action on desktop. Tabs move above
+the editor below 1080 px and the preview follows it below 760 px.
+
+A single clock drives both countdown buttons. Pause and resume apply to
+both. Crop the prepared profile image inside a circular frame and keep
+the decorative seal outside the clip. Align the two edge cutouts with
+the dashed horizontal line above the counters. Catalog cards keep their
+own layout and interaction.
+
 ## Home page geometry
 
 - The home hero uses one responsive `--home-hero-space` for title top offset,

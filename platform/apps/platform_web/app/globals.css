@@ -531,7 +531,6 @@ button {
 
   .filters-panel,
   .tournaments-grid,
-  .create-layout,
   .top-detail-grid,
   .info-grid,
   .team-grid,
@@ -994,17 +993,6 @@ button {
     text-align: right;
   }
 
-  .create-layout {
-    grid-template-columns: minmax(0, 1fr) 410px;
-    align-items: start;
-  }
-
-  .form-stack,
-  .side-stack {
-    display: grid;
-    gap: 18px;
-  }
-
   .field-grid {
     display: grid;
     gap: 16px;
@@ -1046,13 +1034,6 @@ button {
     padding: 0 14px;
   }
 
-  .inline-group,
-  .number-row,
-  .segmented {
-    display: flex;
-    gap: 8px;
-  }
-
   .field-state {
     min-height: 16px;
     color: #9f9789;
@@ -1073,8 +1054,6 @@ button {
     gap: 6px;
   }
 
-  .segment,
-  .rank-pill,
   .pill {
     min-height: 40px;
     padding: 0 14px;
@@ -1084,41 +1063,18 @@ button {
     font-weight: 700;
   }
 
-  .segment.active,
-  .rank-pill.active,
   .pill.active {
     color: var(--gold-bright);
     background: rgba(214,154,45,.09);
     border-color: rgba(242,182,50,.75);
   }
 
-  .segment.locked {
-    opacity: .55;
-  }
-
-  .rank-grid,
   .pill-row,
   .heroes-grid,
   .teammate-grid {
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
-  }
-
-  .rank-pill {
-    display: grid;
-    justify-items: center;
-    align-content: center;
-    gap: 8px;
-    min-height: 76px;
-    min-width: 116px;
-    padding: 10px 12px;
-    text-align: center;
-  }
-
-  .rank-pill .rank-icon {
-    width: 40px;
-    height: 40px;
   }
 
   .hero-card,
@@ -1488,7 +1444,6 @@ button {
     .nav-link { padding: 0 12px; }
     .filters-panel,
     .tournaments-grid,
-    .create-layout,
     .top-detail-grid,
     .info-grid,
     .team-grid,
@@ -1496,9 +1451,6 @@ button {
     .profile-grid,
     .profile-summary {
       grid-template-columns: 1fr;
-    }
-    .side-stack {
-      grid-row: auto;
     }
     .grid-4,
     .grid-3 {
@@ -1642,15 +1594,9 @@ body {
 .textarea,
 .select,
 .button-like,
-.segmented,
-.segment,
 .icon-button,
-.number-control .input,
-.arrows,
 .secondary-button,
 .primary-button,
-.upload-button,
-.limit-button,
 .outline-button,
 .primary-action,
 .disabled-action,
@@ -2177,21 +2123,6 @@ img.rank-icon,
   border-color: rgba(235,89,75,.5);
 }
 
-.create-layout {
-  grid-template-columns: minmax(0, 1fr) 608px;
-  gap: 14px;
-}
-
-.create-preview-panel {
-  padding-left: 24px;
-  padding-right: 24px;
-}
-
-.create-preview-panel .tournament-card {
-  width: var(--preview-card-w);
-  max-width: var(--preview-card-w);
-}
-
 .auth-layout {
   display: flex;
   justify-content: center;
@@ -2350,85 +2281,12 @@ img.rank-icon,
   color: #fff0c9;
 }
 
-.cover-upload-frame {
-  width: var(--preview-card-w);
-  max-width: var(--preview-card-w);
-}
-
-.cover-box {
-  width: var(--preview-card-w);
-  max-width: var(--preview-card-w);
-  height: var(--card-banner-h);
-  aspect-ratio: 4 / 1;
-  overflow: hidden;
-  background:
-    radial-gradient(circle at 20% 20%, rgba(217,144,49,.38), transparent 30%),
-    linear-gradient(110deg, #071014 0%, #111b17 45%, #332111 100%);
-  border: 1px solid rgba(159,96,23,.42);
-}
-
-.cover-upload-footer {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.cover-upload-hint {
-  display: grid;
-  gap: 3px;
-}
-
-.cover-choice-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.cover-template-button {
-  min-height: 40px;
-  padding: 0 14px;
-  color: #bdb5a7;
-  background: rgba(8, 10, 10, .74);
-  border: 1px solid rgba(145, 92, 31, .46);
-  font-size: 12px;
-  font-weight: 760;
-  cursor: pointer;
-}
-
-.cover-template-button:hover,
-.cover-template-button.active {
-  color: #ffe0a1;
-  background: rgba(111, 66, 18, .28);
-  border-color: rgba(231, 165, 61, .86);
-}
-
 .hint,
 .account-hint {
   color: #9f9789;
   font-size: 12px;
 }
 
-.upload-button,
-.limit-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 0 14px;
-  color: #d8cdbb;
-  background: rgba(7,7,5,.82);
-  border: 1px solid rgba(214,154,45,.55);
-  font-weight: 760;
-}
-
-.panel-title-with-info {
-  justify-content: space-between;
-}
-
-.visibility-title-text,
 .visibility-info-wrap {
   display: inline-flex;
   align-items: center;
@@ -2471,129 +2329,9 @@ img.rank-icon,
   display: grid;
 }
 
-.segment.locked {
-  position: relative;
-  color: #8f877b;
-  background: rgba(6,7,6,.55);
-  box-shadow: none;
-  cursor: not-allowed;
-  white-space: nowrap;
-}
-
-.segment.locked svg {
-  position: absolute;
-  top: 5px;
-  left: 6px;
-  color: var(--gold-bright);
-}
-
-.visibility-segment {
-  position: relative;
-  flex: 0 0 112px;
-  width: 112px;
-}
-
-.number-control {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.number-control .input {
-  min-width: 0;
-}
-
-.number-control .input[type="number"] {
-  appearance: textfield;
-  -moz-appearance: textfield;
-}
-
-.number-control .input[type="number"]::-webkit-outer-spin-button,
-.number-control .input[type="number"]::-webkit-inner-spin-button {
-  margin: 0;
-  appearance: none;
-}
-
-.create-title-field,
-.create-organizer-field {
-  width: 100%;
-}
-
-.create-main-grid {
-  align-items: start;
-}
-
-.create-layout > *,
-.form-stack,
-.side-stack,
 .panel,
 .field-grid {
   min-width: 0;
-}
-
-.create-title-field,
-.create-organizer-field {
-  grid-template-rows: 18px 46px 16px;
-}
-
-.create-title-field .label,
-.create-organizer-field .label {
-  min-height: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.create-organizer-field .account-hint {
-  min-height: 16px;
-}
-
-.invite-code-field .inline-group {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 46px 46px;
-}
-
-.participation-grid {
-  align-items: start;
-}
-
-.participation-grid .segment,
-.invite-code-field .icon-button {
-  min-height: 46px;
-  height: 46px;
-}
-
-.create-select-control {
-  position: relative;
-  padding: 0;
-}
-
-.create-select-control .filter-select {
-  position: absolute;
-  inset: 0;
-  height: 100%;
-  padding: 0 42px 0 14px;
-}
-
-.schedule-panel {
-  container: schedule-panel / inline-size;
-}
-
-.schedule-grid {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-}
-
-@container schedule-panel (min-width: 520px) {
-  .schedule-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container schedule-panel (min-width: 740px) {
-  .schedule-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 .schedule-field {
@@ -2705,20 +2443,6 @@ img.rank-icon,
   padding: 12px;
 }
 
-@container schedule-panel (520px <= width < 740px) {
-  .schedule-field:nth-child(2n) .schedule-calendar {
-    right: 0;
-    left: auto;
-  }
-}
-
-@container schedule-panel (min-width: 740px) {
-  .schedule-field:nth-child(3n) .schedule-calendar {
-    right: 0;
-    left: auto;
-  }
-}
-
 .schedule-calendar-head {
   display: grid;
   grid-template-columns: 34px 1fr 34px;
@@ -2810,128 +2534,10 @@ img.rank-icon,
   text-align: center;
 }
 
-.arrows {
-  display: grid;
-  width: 30px;
-  color: #9f9789;
-  background: rgba(3,4,4,.82);
-  border: 1px solid rgba(120,76,26,.52);
-  border-left: 0;
-  font-size: 10px;
-  line-height: 1;
-}
-
-.arrows span,
-.arrows button {
-  display: grid;
-  place-items: center;
-}
-
-.arrows button {
-  width: 30px;
-  min-width: 30px;
-  min-height: 18px;
-  padding: 0;
-  color: inherit;
-  background: transparent;
-  border: 0;
-  font: inherit;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.arrows button + button {
-  border-top: 1px solid rgba(120,76,26,.32);
-}
-
-.arrows button:focus-visible {
-  outline: 1px solid rgba(242,182,50,.85);
-  outline-offset: -1px;
-}
-
-.limit-button.active,
 .secondary-button.active {
   color: var(--gold-bright);
   background: rgba(214,154,45,.09);
   border-color: rgba(242,182,50,.75);
-}
-
-.rank-select-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 220px;
-  gap: 18px;
-  align-items: stretch;
-}
-
-.rank-select-layout .rank-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  justify-content: center;
-}
-
-.rank-select-layout .rank-pill {
-  min-width: 0;
-  width: 100%;
-}
-
-.rank-actions {
-  display: grid;
-  grid-template-rows: 1fr 1fr;
-  gap: 12px;
-  min-height: 164px;
-}
-
-.rank-actions .secondary-button {
-  width: 100%;
-  min-height: 76px;
-  font-size: 14px;
-}
-
-.info-strip {
-  min-height: 72px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  padding: 0 26px;
-}
-
-.info-note {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: #d1c8ba;
-}
-
-.organizer-checklist,
-.checklist-body {
-  display: grid;
-  gap: 12px;
-}
-
-.checklist-body .check-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 42px;
-  color: #c7c0b3;
-}
-
-.checklist-body .check-item.done svg {
-  color: var(--gold-bright);
-}
-
-.checklist-body .check-item.pending {
-  color: #8f877b;
-}
-
-.checklist-body .check-item.pending svg {
-  color: #5f584e;
-}
-
-.check-title {
-  font-size: 13px;
-  font-weight: 740;
 }
 
 .top-detail-grid {
@@ -4144,17 +3750,6 @@ img.rank-icon,
     height: auto;
   }
 
-  .create-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .create-preview-panel .tournament-card,
-  .cover-upload-frame,
-  .cover-box {
-    width: 100%;
-    max-width: var(--preview-card-w);
-  }
-
   .stats-card-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -4170,8 +3765,7 @@ img.rank-icon,
   }
 
   .top-detail-grid,
-  .steps-panel,
-  .create-layout {
+  .steps-panel {
     grid-template-columns: 1fr;
   }
 
@@ -4389,18 +3983,7 @@ img.rank-icon,
     height: auto;
   }
 
-  .info-strip {
-    flex-direction: column;
-    align-items: stretch;
-    padding: 18px 20px;
-  }
-
-  .create-layout,
-  .form-stack,
-  .side-stack,
-  .field-grid,
-  .rank-select-layout,
-  .checklist-body {
+  .field-grid {
     gap: 12px;
   }
 
@@ -4444,59 +4027,6 @@ img.rank-icon,
     flex-wrap: nowrap;
     gap: 10px;
     padding-top: 14px;
-  }
-
-  .inline-group,
-  .number-row,
-  .segmented,
-  .rank-actions {
-    flex-wrap: wrap;
-  }
-
-  .rank-select-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .rank-select-layout .rank-grid {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .rank-select-layout .rank-pill {
-    width: 100%;
-    min-width: 0;
-    max-width: none;
-  }
-
-  .rank-actions {
-    grid-template-rows: none;
-    min-height: 0;
-  }
-
-  .rank-actions .secondary-button,
-  .limit-button {
-    width: 100%;
-    min-height: 46px;
-  }
-
-  .number-control {
-    flex: 1 1 154px;
-  }
-
-  .limit-button {
-    flex: 1 1 150px;
-  }
-
-  .create-preview-panel {
-    padding-left: 16px;
-    padding-right: 16px;
-  }
-
-  .create-preview-panel .tournament-card,
-  .cover-upload-frame,
-  .cover-box {
-    width: 100%;
-    max-width: 100%;
   }
 
   .stats-toolbar,

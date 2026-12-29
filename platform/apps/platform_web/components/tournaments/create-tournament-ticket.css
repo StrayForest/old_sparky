@@ -1,0 +1,444 @@
+
+/* Straight, repeating teeth sit outside the separately masked tear line. */
+.tk-preview {
+  --banner-height: 100px;
+  --ticket-accent: var(--ui-primary-bright);
+  --muted: #aab6cb;
+  --ticket-rule: #a78bfa70;
+  --ticket-time: #c4a4fd;
+  --tile: 8px 6px;
+  width: min(100%, 520px);
+  margin-inline: auto;
+  container-type: inline-size;
+  mask:
+    conic-gradient(at 50% 0, transparent 140deg, black 142deg 218deg, transparent 220deg) top / var(--tile) round no-repeat,
+    conic-gradient(at 50% 100%, black 38deg, transparent 40deg 320deg, black 322deg) bottom / var(--tile) round no-repeat,
+    linear-gradient(black, black) center / 100% calc(100% - 10px) no-repeat;
+}
+
+.tk-card {
+  --stub: 60px;
+  --inset: 23px;
+  --notch: 11px;
+  --ticket-edge: #5f5a7b;
+  --split: calc(100% - var(--stub) - 1px);
+  mask:
+    radial-gradient(circle at 0 var(--split), transparent calc(var(--notch) - .55px), black calc(var(--notch) + .4px)),
+    radial-gradient(circle at 100% var(--split), transparent calc(var(--notch) - .55px), black calc(var(--notch) + .4px));
+  mask-composite: intersect;
+  border: 1px solid var(--ticket-edge);
+  border-block-color: transparent;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg-card);
+  color: var(--ui-text);
+  isolation: isolate;
+  font-size: 14px;
+  letter-spacing: -.012em;
+  font-variant-numeric: tabular-nums;
+}
+
+.tk-card::before,
+.tk-card::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: 4;
+  inset-inline: -1px;
+  height: 6px;
+  background: conic-gradient(at 50% 1.5px, var(--ticket-edge) 140deg, transparent 142deg 218deg, var(--ticket-edge) 220deg) top / var(--tile) round no-repeat;
+}
+
+.tk-face {
+  display: grid;
+  place-items: center;
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+}
+
+.tk-face img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
+
+.tk-cover > img {
+  object-fit: cover;
+  z-index: -1;
+}
+
+.tk-card svg { flex: none; }
+.tk-timer svg, .tk-teams svg { stroke-width: 1.75; }
+.tk-registration progress::-webkit-progress-bar { background: #434864; }
+
+.tk-card::before { top: -1px; }
+.tk-card::after { bottom: -1px; transform: scaleY(-1); }
+.tk-card :where(h3,b) { margin: 0; font-weight: 700; }
+.tk-card .tk-cover {
+  height: var(--banner-height);
+  display: grid;
+  grid-template-rows: minmax(0,1fr) 28px;
+  grid-template-columns: minmax(0,1fr);
+  justify-items: center;
+  align-items: center;
+  text-align: center;
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  max-width: none;
+  aspect-ratio: auto;
+  border: none;
+}
+.tk-name {
+  font-size: clamp(21px,5cqw,26px);
+  font-weight: 700;
+  letter-spacing: -.037em;
+  line-height: 1.14;
+  color: #fff;
+  max-width: 100%;
+  padding: 0 8px;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  text-shadow: 0 1px 2px #010613,0 1px 6px #010516,0 1px 10px #020510;
+  -webkit-text-stroke: .9px #060e20a3;
+  paint-order: stroke fill;
+}
+.tk-date { justify-self: end; }
+.tk-start { justify-self: start; }
+.tk-when {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) 5px minmax(0,1fr);
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  gap: 13px;
+  padding: 0 12px 1px;
+  background: linear-gradient(90deg,rgba(5,8,19, .96),rgba(16,12,34, .9) 50%,rgba(5,8,19, .96));
+  border-top: 1px solid var(--ticket-rule);
+  box-shadow: inset 0 2px 0 #06071680;
+  color: var(--ui-text);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 18px;
+  letter-spacing: .012em;
+  white-space: nowrap;
+}
+.tk-when i {
+  width: 5px;
+  height: 5px;
+  justify-self: center;
+  transform: rotate(45deg);
+  background: var(--ticket-accent);
+}
+.tk-inner { position: relative; isolation: isolate; padding-inline: var(--inset); }
+.tk-inner::before, .tk-inner::after { content: ""; position: absolute; pointer-events: none; z-index: -1; }
+.tk-inner::before {
+  inset: 0;
+  background: repeating-linear-gradient(45deg,transparent 0 2px,#ffffff40 2px 3px);
+  opacity: .039;
+}
+.tk-inner:not(.tk-stub) {
+  min-height: 142px;
+  padding-block: 16px 13px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 11px;
+  background: linear-gradient(100deg,#8b5cf610,transparent 38% 72%,#8b5cf608),linear-gradient(var(--bg-card-soft),var(--bg-card));
+  box-shadow: inset 0 1px var(--ui-border-strong);
+}
+.tk-ticket, .tk-totals {
+  display: grid;
+  grid-template-columns: 42.25% minmax(0,1fr);
+  align-items: center;
+  gap: 13px;
+}
+.tk-owner, .tk-timer, .tk-rt, .tk-badges { display: flex; align-items: center; }
+.tk-owner { gap: 15px; min-width: 0; }
+.tk-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 35px;
+  height: 35px;
+  flex: none;
+  margin-inline: 4px 0;
+  background: linear-gradient(142deg,var(--ui-primary),var(--ui-primary-deep));
+  color: var(--ui-text);
+  border-radius: 50%;
+  font-weight: 700;
+  font-size: 17px;
+}
+.tk-seal {
+  position: absolute;
+  color: var(--ticket-accent);
+  inset: 50% auto auto 50%;
+  transform: translate(-50%,-50%);
+  pointer-events: none;
+}
+.tk-owner>div { display: grid; gap: 4px; min-width: 0; }
+.tk-lbl, .tk-rt {
+  font-size: 10.5px;
+  line-height: 14px;
+  letter-spacing: .105em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--muted);
+}
+.tk-handle {
+  font-size: 16px;
+  line-height: 20px;
+  letter-spacing: -.022em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tk-timers, .tk-registration { position: relative; padding-left: 19px; }
+.tk-timers { display: grid; gap: 7px; align-content: center; min-width: 0; }
+.tk-timer {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  line-height: 18px;
+  gap: 7px;
+  min-width: 0;
+  text-align: left;
+  font-size: 13px;
+  letter-spacing: -.012em;
+  white-space: nowrap;
+}
+.tk-timer:focus-visible { outline: 2px solid var(--ticket-accent); outline-offset: 3px; border-radius: 3px; }
+.tk-timer:hover span { text-decoration: underline; text-underline-offset: 3px; }
+.tk-timer b { margin-left: auto; font-size: 14px; line-height: 19px; letter-spacing: .005em; }
+.tk-timer:first-child { color: var(--ticket-time); }
+.tk-timer:last-child { color: var(--ui-secondary); }
+.tk-rt {
+  color: var(--ui-text);
+  gap: 12px;
+  letter-spacing: .16em;
+  font-size: 11px;
+  text-align: center;
+  line-height: 15px;
+}
+.tk-rt i { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; color: var(--ticket-accent); }
+.tk-rt i:last-child { transform: rotate(180deg); }
+.tk-rt i::before {
+  content: "";
+  flex: 1;
+  height: 4px;
+  background: linear-gradient(to right,var(--ui-border),#a78bfaab) left center/100% 1px no-repeat;
+}
+.tk-badges { width: 100%; margin-top: 7px; gap: 3px; justify-content: space-between; }
+.tk-gem {
+  display: block;
+  position: relative;
+  flex: 0 1 36px;
+  min-width: 0;
+  height: 32px;
+  object-fit: contain;
+  transition: transform .15s ease;
+}
+.tk-gem:hover { z-index: 2; transform: translateY(-2px) scale(1.14); }
+.tk-tear {
+  position: absolute;
+  bottom: var(--stub);
+  height: 1px;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: repeating-linear-gradient(90deg,#a78bfa91 0 5px,transparent 5px 10px) center/10px 1px repeat-x;
+}
+.tk-tear::before, .tk-tear::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  box-sizing: content-box;
+  width: calc(2 * var(--notch));
+  height: calc(2 * var(--notch));
+  border: 1px solid var(--ticket-edge);
+  border-radius: 50%;
+}
+.tk-tear::before { left: -1px; transform: translate(-50%,-50%); }
+.tk-tear::after { right: -1px; transform: translate(50%,-50%); }
+.tk-stub {
+  background: linear-gradient(100deg,#151b30,#111628 60%,#1b1633);
+  display: grid;
+  align-items: center;
+  height: var(--stub);
+}
+.tk-stub::after { inset: 0; background: repeating-linear-gradient(125deg,#b8a1fa07 0 1px,transparent 1px 4px); }
+
+@container (max-width:470px) {
+  .tk-card { --inset: 17px; }
+  .tk-owner { gap: 11px; }
+  .tk-handle { font-size: 14px; }
+  .tk-ticket, .tk-totals { grid-template-columns: 38.75% minmax(0,1fr); gap: 10px; }
+  .tk-timers, .tk-registration { padding-left: 12px; }
+  .tk-timer { gap: 5px; font-size: 12px; }
+  .tk-timer b { font-size: 13px; }
+  .tk-lbl { font-size: 10px; letter-spacing: .075em; }
+  .tk-badges { gap: 1px; }
+}
+
+@container (max-width:409px) {
+  .tk-card { --inset: 15px; --notch: 9px; }
+  .tk-ticket, .tk-totals { grid-template-columns: minmax(0,47fr) minmax(0,53fr); gap: 10px; }
+  .tk-owner { gap: 12px; }
+  .tk-avatar { width: 28px; height: 28px; font-size: 14px; }
+  .tk-seal { width: 39px; height: 39px; }
+  .tk-timer { display: grid; grid-template-columns: 15px minmax(0,1fr); gap: 1px 7px; line-height: 16px; }
+  .tk-timer b { grid-column: 2; margin-left: 0; line-height: 16px; }
+  .tk-timer svg { width: 15px; height: 15px; }
+  .tk-timers, .tk-registration { padding-left: 16px; }
+  .tk-inner:not(.tk-stub) { padding-block: 15px 12px; gap: 10px; }
+  .tk-rt { gap: 7px; letter-spacing: .115em; font-size: 10px; }
+  .tk-gem { height: 27px; }
+  .tk-when { gap: 9px; font-size: 12px; padding-inline: 12px; letter-spacing: 0; }
+}
+
+@container (max-width:354px) {
+  .tk-owner { align-items: flex-start; flex-direction: column; gap: 7px; }
+  .tk-when { gap: 6px; padding-inline: 3px; }
+  .tk-card { --inset: 13px; }
+  .tk-rt { font-size: 10px; gap: 5px; }
+  .tk-rt svg { width: 13px; }
+}
+
+@container (max-width:290px) {
+  .tk-when { font-size: 11px; gap: 5px; }
+}
+
+@media (prefers-reduced-motion:reduce) {
+  .tk-gem { transition: none; }
+}
+.tk-badges.subset { justify-content: center; gap: clamp(2px,2cqw,10px); }
+.tk-empty { height: 32px; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
+.tk-when.range { grid-template-columns: auto 5px auto; justify-content: center; }
+.tk-timer.long-timer b { font-size: 12px; letter-spacing: -.03em; }
+.tk-timer { flex-wrap: wrap; row-gap: 0; }
+.tk-timer b { max-width: 100%; }
+.tk-owner>div { overflow: hidden; }
+.tk-avatar .tk-seal { max-width: none; }
+
+@container (max-width:386px) {
+  .tk-timer.long-timer b { font-size: 11px; }
+}
+
+@container (max-width:310px) {
+  .tk-timers, .tk-registration { padding-left: 4px; }
+  .tk-timer { column-gap: 4px; }
+  .tk-timer b { font-size: 11px; }
+}
+
+@container (max-width:470px) {
+  .tk-timer.long-timer b { font-size: 11.5px; }
+}
+
+@container (max-width:400px) {
+  .tk-when.range { font-size: 11px; gap: 7px; }
+}
+
+@container (max-width:354px) {
+  .tk-when.range { font-size: 10px; gap: 6px; }
+  .tk-name { font-size: min(5.5cqw, 19px); }
+  .tk-empty { height: 27px; }
+}
+
+@container (max-width:300px) {
+  .tk-when.range { font-size: 9px; }
+}
+.tk-totals { align-items: stretch; }
+.tk-teams, .tk-registration { min-width: 0; display: grid; row-gap: 3px; }
+.tk-teams { grid-template-rows: 16px 1fr; justify-items: start; align-items: center; }
+.tk-totals .tk-lbl { font-size: 10px; line-height: 16px; letter-spacing: .085em; white-space: nowrap; }
+.tk-teams b {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 15px;
+  line-height: 18px;
+  white-space: nowrap;
+  letter-spacing: 0;
+}
+.tk-teams b.no-cap { font-size: 13px; }
+.tk-teams svg { color: var(--ticket-accent); width: 16px; height: 16px; }
+.tk-registration {
+  grid-template-rows: auto minmax(5px,1fr);
+  max-height: calc(var(--stub) - 12px);
+  align-content: center;
+}
+.tk-regText {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 4px;
+  line-height: 16px;
+}
+.tk-regText b {
+  margin-left: auto;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+.tk-regText em { font-weight: 400; font-style: normal; color: var(--muted); }
+.tk-registration progress {
+  align-self: center;
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 0;
+  background: #434864;
+}
+
+@container (max-width:470px) {
+  .tk-totals .tk-lbl { font-size: 9.5px; letter-spacing: .065em; }
+  .tk-regText b { font-size: 13px; }
+}
+
+@container (max-width:409px) {
+  .tk-regText b { font-size: 12px; letter-spacing: -.012em; }
+  .tk-totals .tk-lbl { letter-spacing: .045em; }
+  .tk-teams b.no-cap { font-size: 12.5px; }
+  .tk-registration progress { height: 5px; }
+}
+
+@container (max-width:386px) {
+  .tk-regText b { letter-spacing: -.02em; }
+  .tk-regText { column-gap: 4px; }
+  .tk-teams b { gap: 4px; }
+  .tk-totals .tk-lbl { letter-spacing: .025em; }
+}
+
+@container (max-width:373px) {
+  .tk-preview .tk-card { --stub: 64px; }
+}
+
+@container (max-width:309px) {
+  .tk-teams svg { display: none; }
+  .tk-totals .tk-lbl { font-size: 9px; letter-spacing: .025em; }
+  .tk-teams b.no-cap { font-size: 12px; }
+}
+
+@media (min-width:1080px) and (max-height:800px) {
+  .tk-preview { --banner-height: 92px; }
+  .tk-inner:not(.tk-stub) { padding-block: 12px 10px; gap: 8px; min-height: 134px; }
+}
+
+@media (min-width:1080px) and (max-height:748px) {
+  .tk-preview { --banner-height: 88px; }
+  .tk-card { --stub: 54px; }
+  .tk-name { font-size: min(5.5cqw, 21px); }
+  .tk-inner:not(.tk-stub) { gap: 6px; min-height: 128px; padding-block: 10px 8px; }
+}

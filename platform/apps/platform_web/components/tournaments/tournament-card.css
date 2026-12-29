@@ -66,19 +66,4 @@
     height: 22px;
     flex: 0 1 22px;
   }
-
-  /* The preview must not make TournamentCard narrower than the same card on
-   * the tournaments page. On mobile the surrounding panel is only decoration,
-   * so remove that shell and give the shared card the full available width. */
-  .create-preview-panel {
-    padding: 0;
-    background: transparent;
-    border: 0;
-    box-shadow: none;
-  }
-
-  .create-preview-panel .tournament-card {
-    width: 100%;
-    max-width: none;
-  }
 }

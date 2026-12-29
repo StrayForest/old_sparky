@@ -2899,6 +2899,8 @@ test("registration action panel has balanced top and bottom spacing", async ({ p
 
 test("create tournament form posts to API and navigates to detail", async ({ page }) => {
   let requestBody: unknown;
+  let createRequests = 0;
+  let uploadAttempts = 0;
   let bannerUploadPath = "";
 
   await authenticateTestUser(page);
@@ -2927,6 +2929,7 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
     }
 
     if (url.pathname.endsWith("/api/v1/tournaments") && request.method() === "POST") {
+      createRequests++;
       requestBody = JSON.parse(request.postData() ?? "{}");
       await route.fulfill({
         status: 200,
@@ -2938,6 +2941,10 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
 
     if (url.pathname.endsWith("/night-veil-open-5/banner") && request.method() === "POST") {
       bannerUploadPath = url.pathname;
+      if (++uploadAttempts === 1) {
+        await route.fulfill({ status: 500, json: { detail: "Upload failed" } });
+        return;
+      }
       await route.fulfill({
         status: 202,
         contentType: "application/json",
@@ -2975,7 +2982,9 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
   await page.goto("/tournaments/new");
   await page.getByRole("main").locator('form[aria-label="Форма создания турнира"]').getByLabel(/Название турнира/).fill("Old Sparky Cup #1");
   await page.getByLabel(/Краткое описание/).fill("Smoke tournament");
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
   await page.getByLabel("Макс. команд").fill("128");
+  await page.getByRole("tab", { name: "Расписание" }).click();
   const endPicker = page.locator(".schedule-end .schedule-picker");
   await endPicker.click();
   const calendar = page.getByRole("dialog", { name: "Выбор даты" });
@@ -2983,11 +2992,13 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
   await calendar.getByRole("button", { name: /^15\./ }).click();
   const lastDay = await endPicker.getAttribute("data-picker-value");
   expect(lastDay).toMatch(/^\d{4}-\d{2}-15$/);
-  await expect(page.locator(".side-stack .card-date")).toContainText(lastDay!.split("-").reverse().join("."));
+  await expect(page.locator(".tk-date")).toContainText(lastDay!.split("-").reverse().join("."));
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
   const inviteCodeInput = page.getByLabel(/Код приглашения/);
   await inviteCodeInput.clear();
   await inviteCodeInput.fill("SMOKE2026X");
   await expect(inviteCodeInput).toHaveValue("SMOKE2026X");
+  await page.getByRole("tab", { name: "Основное" }).click();
   await page.getByLabel("Загрузить обложку турнира").setInputFiles({
     name: "banner.webp",
     mimeType: "image/webp",
@@ -2995,7 +3006,12 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
   });
   await page.getByRole("button", { name: "Создать турнир" }).click();
 
+  await expect(page.getByRole("link", { name: "Открыть турнир" })).toHaveAttribute("href", "/tournaments/night-veil-open-5");
+  await expect(page.getByRole("button", { name: "Шаблон 1" })).toBeDisabled();
+  await page.getByRole("button", { name: "Повторить загрузку обложки" }).click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5$/);
+  expect(createRequests).toBe(1);
+  expect(uploadAttempts).toBe(2);
   expect(requestBody).toMatchObject({
     name: "Old Sparky Cup #1",
     description: "Smoke tournament",
@@ -3016,6 +3032,7 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
 test("tournament end follows shifted starts and limits Ready Check to one day", async ({ page }) => {
   await authenticateTestUser(page);
   await page.goto("/tournaments/new");
+  await page.getByRole("tab", { name: "Расписание" }).click();
   const scheduleDateInputs = page.locator('.schedule-picker[data-picker-type="date"]');
   const calendar = page.getByRole("dialog", { name: "Выбор даты" });
   await scheduleDateInputs.nth(3).click();
@@ -3049,18 +3066,19 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   await authenticateTestUser(page);
   await page.goto("/tournaments/new");
 
-  const serverNowIso = await page.locator(".create-layout").getAttribute("data-server-now");
+  const serverNowIso = await page.locator(".create-workspace").getAttribute("data-server-now");
   expect(serverNowIso).toBeTruthy();
   const expectedDate = new Date(Date.parse(serverNowIso!) + 27 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
+  await page.getByRole("tab", { name: "Расписание" }).click();
   const scheduleDateInputs = page.locator('.schedule-picker[data-picker-type="date"]');
   await expect(scheduleDateInputs).toHaveCount(5);
   await expect(page.locator('.schedule-picker[data-picker-type="time"]')).toHaveCount(4);
   for (let index = 0; index < 5; index += 1) {
     await expect(scheduleDateInputs.nth(index)).toHaveAttribute("data-picker-value", expectedDate);
   }
-  const schedulePanel = page.locator(".schedule-panel");
+  const schedulePanel = page.locator(".creation-schedule");
   const timeLabels = schedulePanel.locator(".schedule-input > span");
   await expect(timeLabels.filter({ hasText: "Время по МСК" })).toHaveCount(4);
   await expect(schedulePanel.getByText("МСК", { exact: true })).toHaveCount(0);
@@ -3073,46 +3091,15 @@ test("create tournament form uses organizer defaults and tournament limits", asy
     await expect(dateIcons.filter({ visible: true })).toHaveCount(5);
     await expect(timeIcons.filter({ visible: true })).toHaveCount(4);
   }
-  const previewCard = page.locator(".create-preview-panel");
-  await expectTournamentCardMetadata(previewCard);
-  await expect(previewCard.locator(".card-date > span").nth(0).locator("svg.lucide-calendar")).toBeVisible();
-  const previewStart = previewCard.locator(".card-date > span").nth(1);
-  await expect(previewStart.locator("svg.lucide-clock")).toBeVisible();
-  await expect(previewStart).toHaveText(/^Старт в \d{2}:\d{2} МСК$/);
-  const panelWidth = await schedulePanel.locator(".schedule-grid").evaluate((grid) => grid.clientWidth);
-  const columns = panelWidth >= 740 ? 3 : panelWidth >= 520 ? 2 : 1;
-  if (testInfo.project.name === "desktop" || testInfo.project.name === "wide-1300") {
-    expect(columns).toBe(3);
-  } else if (testInfo.project.name === "mobile-layout") {
-    expect(columns).toBe(1);
-  }
-  const fieldRows = await page.locator(".schedule-field").evaluateAll((fields) => fields.map((field) => {
-    const date = field.querySelector('[data-picker-type="date"]')!.getBoundingClientRect();
-    const time = field.querySelector('[data-picker-type="time"]')?.getBoundingClientRect();
-    const section = field.getBoundingClientRect();
-    return {
-      x: section.x, y: section.y, width: section.width,
-      dateWidth: date.width, dateHeight: date.height,
-      time: time ? { height: time.height, gap: time.left - date.right, offset: time.top - date.top } : null,
-    };
-  }));
-  for (const [index, row] of fieldRows.entries()) {
-    expect(Math.abs(row.width - fieldRows[0].width)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.dateWidth - fieldRows[0].dateWidth)).toBeLessThanOrEqual(1);
-    expect(Math.abs(row.x - fieldRows[index % columns].x)).toBeLessThanOrEqual(1);
-    if (index < columns) {
-      expect(Math.abs(row.y - fieldRows[0].y)).toBeLessThanOrEqual(1);
-      if (index > 0) {
-        expect(row.x).toBeGreaterThan(fieldRows[index - 1].x);
-      }
-    } else {
-      expect(row.y).toBeGreaterThan(fieldRows[index - columns].y);
-    }
-    expect(row.dateHeight).toBeLessThanOrEqual(46);
-    if (row.time) {
-      expect(row.time.gap).toBeGreaterThan(0);
-      expect(Math.abs(row.time.offset)).toBeLessThanOrEqual(1);
-      expect(Math.abs(row.time.height - row.dateHeight)).toBeLessThanOrEqual(1);
+  await expect(page.locator(".tk-start")).toHaveText(/^Старт в \d{2}:\d{2} МСК$/);
+  for (const [index, row] of (await page.locator(".schedule-field").all()).entries()) {
+    const date = await row.locator('[data-picker-type="date"]').boundingBox();
+    expect(date!.height).toBeLessThanOrEqual(46);
+    if (index < 4) {
+      const time = await row.locator('[data-picker-type="time"]').boundingBox();
+      expect(time!.x).toBeGreaterThan(date!.x + date!.width);
+      expect(Math.abs(time!.y - date!.y)).toBeLessThanOrEqual(1);
+      expect(time!.height).toBe(date!.height);
     }
   }
   const firstDateMinimum = await scheduleDateInputs.first().getAttribute("data-picker-min");
@@ -3151,15 +3138,31 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   expect(optionLabels[0] >= firstTimeMinimum!).toBe(true);
   await page.keyboard.press("Escape");
 
+  await page.getByRole("tab", { name: "Основное" }).click();
   const titleInput = page.getByRole("main").locator('form[aria-label="Форма создания турнира"]').getByLabel(/Название турнира/);
   await expect(titleInput).toHaveValue("");
   await expect(titleInput).toHaveAttribute("maxlength", "25");
   await expect(titleInput).toHaveAttribute("placeholder", "Например, Old Sparky Cup");
   await titleInput.fill("Кубок Deadlock Cup #1");
   await expect(titleInput).toHaveValue("Deadlock Cup #1");
+  await titleInput.fill("ABCD");
+  await titleInput.evaluate((input: HTMLInputElement) => input.setSelectionRange(1, 3));
+  await page.keyboard.insertText("Ж");
+  await expect(titleInput).toHaveValue("ABCD");
+  await titleInput.evaluate((input: HTMLInputElement) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", "Я".repeat(26) + "B#1/C");
+    input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+  });
+  await expect(titleInput).toHaveValue("AB#1/CD");
+  expect(await titleInput.evaluate((input: HTMLInputElement) => input.selectionStart)).toBe(6);
+  await titleInput.dispatchEvent("compositionstart");
+  await page.keyboard.insertText("字");
+  await titleInput.dispatchEvent("compositionend");
+  await expect(titleInput).toHaveValue("AB#1/CD");
   await titleInput.fill("Deadlock Championship #1");
 
-  const previewTitle = page.locator(".side-stack .card-title");
+  const previewTitle = page.locator(".tk-name");
   await expect(previewTitle).toHaveText("Deadlock Championship #1");
   await expect(previewTitle).toHaveCSS("overflow", "visible");
   await expect(previewTitle).toHaveCSS("text-overflow", "clip");
@@ -3176,7 +3179,17 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   const elevenLines = Array.from({ length: 11 }, (_, index) => `Строка ${index + 1}`).join("\n");
   await descriptionInput.fill(elevenLines);
   await expect(descriptionInput).toHaveValue(Array.from({ length: 10 }, (_, index) => `Строка ${index + 1}`).join("\n"));
-  await expect(page.getByRole("combobox", { name: "Формат матчей до финала", exact: true })).toHaveValue("bo1");
+  await descriptionInput.fill("x".repeat(200));
+  await expect(descriptionInput).toHaveValue(`${"x".repeat(70)}\n${"x".repeat(70)}\n${"x".repeat(58)}`);
+  await expect(page.getByText("200/200 · 3/10")).toBeVisible();
+  await descriptionInput.fill("a\n\n" + "b\n".repeat(10));
+  await expect(page.getByText(/10\/10/)).toBeVisible();
+  await page.getByRole("tab", { name: "Формат матчей" }).click();
+  const match = page.getByRole("group", { name: "Матчи до финала" });
+  await expect(match.getByRole("button", { name: "BO1" })).toHaveAttribute("aria-pressed", "true");
+  await match.getByRole("button", { name: "BO5" }).click();
+  await expect(page.locator("#summary-format")).toHaveText("BO5 · Финал BO3");
+  await page.getByRole("tab", { name: "Расписание" }).click();
   await expect(page.getByText("1. Закрытие регистрации")).toBeVisible();
   await expect(page.getByText("2. Подтверждение участия")).toBeVisible();
   await expect(page.getByText("3. Формирование команд")).toBeVisible();
@@ -3184,15 +3197,18 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   await expect(page.getByText("5. Окончание турнира")).toBeVisible();
   await expect(page.getByText("Проверяем...")).toHaveCount(0);
 
-  const maxParticipantsInput = page.getByLabel(/Макс. регистраций/);
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
+  const maxParticipantsInput = page.getByLabel("Максимум регистраций");
   await expect(maxParticipantsInput).toHaveAttribute("max", "99999");
+  await maxParticipantsInput.fill("1.5");
+  await expect(maxParticipantsInput).toHaveValue("1");
   await maxParticipantsInput.fill("1000000000");
   await expect(maxParticipantsInput).toHaveValue("99999");
   await page.getByRole("button", { name: "Без ограничений" }).click();
   await expect(maxParticipantsInput).toHaveValue("");
   const maxTeamsInput = page.getByLabel("Макс. команд");
   await expect(maxTeamsInput).toHaveValue("");
-  await expect(page.getByRole("button", { name: "Максимум команд" })).toHaveClass(/active/);
+  await expect(page.getByRole("button", { name: "Максимум команд" })).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "Увеличить количество команд" }).click();
   await expect(maxTeamsInput).toHaveValue("2");
   await maxTeamsInput.fill("129");
@@ -3202,15 +3218,16 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   await expect(maxTeamsInput).toHaveValue("128");
   await page.getByRole("button", { name: "Максимум команд" }).click();
   await expect(maxTeamsInput).toHaveValue("");
-  await expect(page.getByRole("button", { name: "Максимум команд" })).toHaveClass(/active/);
+  await expect(page.getByRole("button", { name: "Максимум команд" })).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "Увеличить количество команд" }).click();
   await expect(maxTeamsInput).toHaveValue("2");
-  await expect(page.getByRole("button", { name: "Максимум команд" })).not.toHaveClass(/active/);
+  await expect(page.getByRole("button", { name: "Максимум команд" })).not.toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "Максимум команд" }).click();
   await expect(maxTeamsInput).toHaveValue("");
-  await expect(page.locator(".side-stack").getByTestId("team-limit-value")).toContainText("8192");
-  await expect(page.getByText("Рекомендуемый размер: 1200x240 - JPG, PNG или WebP до 5 МБ")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Шаблон 1" })).toHaveClass(/active/);
+  await expect(page.getByTestId("team-limit-value")).toHaveText("Без лимита");
+  await page.getByRole("tab", { name: "Основное" }).click();
+  await expect(page.getByText("1200 × 240 · до 5 МБ")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Шаблон 1" })).toHaveAttribute("aria-pressed", "true");
   const coverPreview = page.locator(".cover-box .cover-preview-image");
   await expect(coverPreview).toHaveAttribute(
     "src",
@@ -3224,17 +3241,13 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   });
   await expect(page.getByText("Исходный файл обложки должен быть не больше 5 МБ.")).toBeVisible();
   await page.getByRole("button", { name: "Шаблон 1" }).click();
-  await expect(page.getByRole("button", { name: "Шаблон 1" })).toHaveClass(/active/);
-  await expect(page.getByText("Рекомендуемый размер: 1200x240 - JPG, PNG или WebP до 5 МБ")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Шаблон 1" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("1200 × 240 · до 5 МБ")).toBeVisible();
   await expect(page.getByText("Выбран готовый шаблон")).toHaveCount(0);
   await expect(page.getByText(/^Выбрано:/)).toHaveCount(0);
 
-  const inviteCodeControl = page.locator(".invite-code-field .inline-group");
-  await expect(inviteCodeControl).toHaveCSS("height", "46px");
-  await expect(inviteCodeControl).toHaveCSS("gap", "0px");
-  await expect(inviteCodeControl).toHaveCSS("border-top-width", "1px");
-  await expect(page.locator(".invite-code-actions")).toHaveCSS("grid-template-columns", "46px 46px");
-  const inviteCopyButton = page.locator(".invite-code-actions .icon-button").nth(1);
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
+  const inviteCopyButton = page.locator("#panel-access .creation-inline").first().getByRole("button").last();
   await expect(inviteCopyButton).toHaveAttribute("aria-label", "Скопировать");
   await inviteCopyButton.click();
   await expect(inviteCopyButton).toHaveAttribute("aria-label", "Скопировано");
@@ -3244,157 +3257,176 @@ test("create tournament form uses organizer defaults and tournament limits", asy
     await expect(inviteCopyButton).toHaveAttribute("aria-label", "Скопировать", { timeout: 3500 });
     await expect(inviteCopyButton.locator(".lucide-copy")).toHaveCount(1);
   }
-  await expect(page.locator(".visibility-segmented")).toHaveCSS("gap", "0px");
-  await expect(page.locator(".visibility-segmented")).toHaveCSS("padding", "0px");
-  await expect(page.locator(".visibility-segmented")).toHaveCSS("border-top-width", "1px");
-  await expect(page.locator(".visibility-segmented .visibility-segment").first()).toHaveCSS("height", "46px");
   await expect(page.locator(".visibility-tooltip")).toContainText("Доступно приватных турниров в этом месяце: 1/1.");
-  const teamLimitControl = page.locator(".team-count-field .number-row");
-  const registrationLimitControl = page.getByLabel(/Макс. регистраций/).locator("../..");
-  await expect(teamLimitControl).toHaveCSS("height", "46px");
-  await expect(teamLimitControl).toHaveCSS("gap", "0px");
-  await expect(registrationLimitControl).toHaveCSS("height", "46px");
-  const infinityAlignment = await teamLimitControl.locator(".infinity-limit-button").evaluate((button) => {
-    const buttonBox = button.getBoundingClientRect();
-    const contentBox = button.querySelector(".infinity-symbol")!.getBoundingClientRect();
-    return {
-      horizontal: Math.abs((buttonBox.left + buttonBox.width / 2) - (contentBox.left + contentBox.width / 2)),
-      vertical: Math.abs((buttonBox.top + buttonBox.height / 2) - (contentBox.top + contentBox.height / 2))
-    };
-  });
-  expect(infinityAlignment.horizontal).toBeLessThanOrEqual(1);
-  expect(infinityAlignment.vertical).toBeLessThanOrEqual(1);
-  await maxTeamsInput.focus();
-  await expect(maxTeamsInput).toHaveCSS("border-top-width", "1px");
-  await expect(maxTeamsInput).toHaveCSS("outline-width", "0px");
-  expect(await maxTeamsInput.evaluate((input) => getComputedStyle(input).borderTopColor)).not.toBe("rgba(0, 0, 0, 0)");
-  await maxParticipantsInput.focus();
-  await expect(maxParticipantsInput).toHaveCSS("border-top-width", "1px");
-  await expect(maxParticipantsInput).toHaveCSS("outline-width", "0px");
-  const selectedVisibility = page.locator(".visibility-segmented .visibility-segment.active");
-  await expect(selectedVisibility).toHaveCount(1);
-  const visibilityDivider = page.locator(".visibility-segmented");
-  const privateDivider = await visibilityDivider.evaluate((control) => ({
-    color: getComputedStyle(control, "::after").backgroundColor,
-    width: getComputedStyle(control, "::after").width,
-  }));
   await page.getByRole("button", { name: "Публичный турнир" }).click();
-  const publicDivider = await visibilityDivider.evaluate((control) => ({
-    color: getComputedStyle(control, "::after").backgroundColor,
-    width: getComputedStyle(control, "::after").width,
-  }));
-  expect(publicDivider).toEqual(privateDivider);
-  expect(publicDivider.width).toBe("1px");
+  await expect(page.locator("#summary-access")).toHaveText("Публичный · Без лимита");
   await page.getByRole("button", { name: "Приватный", exact: true }).click();
-  const selectedControlColors = await page.locator(".cover-template-button.active, .infinity-limit-button.active, .visibility-segment.active").evaluateAll(
-    (controls) => controls.map((control) => getComputedStyle(control).backgroundColor)
-  );
-  expect(new Set(selectedControlColors).size).toBe(1);
-
-  if ((page.viewportSize()?.width ?? 0) > 1660) {
-    const mainPanel = await page.locator(".create-main-panel").boundingBox();
-    const previewPanel = await page.locator(".create-preview-panel").boundingBox();
-    const descriptionBox = await descriptionInput.boundingBox();
-    expect(mainPanel).not.toBeNull();
-    expect(previewPanel).not.toBeNull();
-    expect(descriptionBox).not.toBeNull();
-    expect(Math.abs(mainPanel!.y + mainPanel!.height - (previewPanel!.y + previewPanel!.height))).toBeLessThanOrEqual(1);
-    expect(descriptionBox!.height).toBeGreaterThan(96);
-    const participationPanel = await page.locator(".create-participation-panel").boundingBox();
-    const coverPanelBox = await page.locator(".form-stack > article").nth(1).boundingBox();
-    const checklistPanel = await page.locator(".organizer-checklist").boundingBox();
-    expect(coverPanelBox).not.toBeNull();
-    expect(participationPanel).not.toBeNull();
-    expect(checklistPanel).not.toBeNull();
-    expect(Math.abs(checklistPanel!.y - coverPanelBox!.y)).toBeLessThanOrEqual(1);
-    expect(Math.abs(Math.round(
-      participationPanel!.y - (coverPanelBox!.y + coverPanelBox!.height)
-    ))).toBe(18);
-    expect(Math.abs(Math.round(
-      checklistPanel!.height
-      - (participationPanel!.y + participationPanel!.height - coverPanelBox!.y)
-    ))).toBeLessThanOrEqual(2);
-    expect(Math.abs(Math.round(
-      participationPanel!.y + participationPanel!.height
-      - (checklistPanel!.y + checklistPanel!.height)
-    ))).toBeLessThanOrEqual(2);
-
-    for (const width of [1680, 1920]) {
-      await page.setViewportSize({ width, height: 1080 });
-      const resizedParticipationPanel = await page.locator(".create-participation-panel").boundingBox();
-      const resizedChecklistPanel = await page.locator(".organizer-checklist").boundingBox();
-      expect(Math.abs(Math.round(
-        resizedParticipationPanel!.y + resizedParticipationPanel!.height
-        - (resizedChecklistPanel!.y + resizedChecklistPanel!.height)
-      ))).toBeLessThanOrEqual(2);
-    }
-  }
-
-  if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("create-tournament-1920-loaded.png")
-    });
-  }
-
-  const allRanksButton = page.getByRole("button", { name: "Все ранги" });
-  await expect(allRanksButton).toHaveClass(/active/);
+  await page.getByRole("tab", { name: "Допустимые ранги" }).click();
   await page.getByRole("button", { name: "Eternus" }).click();
-  await expect(allRanksButton).not.toHaveClass(/active/);
+  await expect(page.locator(".tk-gem")).toHaveCount(10);
+  await page.getByRole("button", { name: "Снять все" }).click();
+  await expect(page.locator(".tk-empty")).toBeVisible();
+  await page.getByRole("button", { name: "Выбрать все" }).click();
+  await expect(page.locator(".tk-gem")).toHaveCount(11);
+  await expectNoHorizontalOverflow(page);
 });
 
-test("mobile tournament creation ends with checklist, preview, and submit panel", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== "mobile-layout", "Mobile creation order and compact schedule are covered once.");
+test("create tournament directs server conflicts to the relevant field", async ({ page }) => {
   await authenticateTestUser(page);
-  await page.goto("/tournaments/new");
-
-  const checklist = page.locator(".organizer-checklist");
-  const preview = page.locator(".create-preview-panel");
-  const submitPanel = page.locator(".create-submit-panel");
-  const order = await page.locator(".create-layout").evaluate((layout) => {
-    const checklistNode = layout.querySelector(".organizer-checklist")!;
-    const previewNode = layout.querySelector(".create-preview-panel")!;
-    const submitNode = layout.querySelector(".create-submit-panel")!;
-    return {
-      checklistBeforePreview: Boolean(checklistNode.compareDocumentPosition(previewNode) & Node.DOCUMENT_POSITION_FOLLOWING),
-      previewBeforeSubmit: Boolean(previewNode.compareDocumentPosition(submitNode) & Node.DOCUMENT_POSITION_FOLLOWING)
-    };
+  const duplicate = "Турнир с таким публичным названием уже существует.";
+  let attempts = 0;
+  let checks = 0;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/tournaments/invites/code-status?*", async (route) => {
+    checks++;
+    await held;
+    await route.fulfill({ json: { available: true, code: "TESTACCESS" } });
   });
-  expect(order).toEqual({ checklistBeforePreview: true, previewBeforeSubmit: true });
+  await page.route("**/api/v1/tournaments", async (route) => {
+    attempts++;
+    await route.fulfill(attempts === 1
+      ? { status: 409, json: { detail: duplicate } }
+      : { status: 403, json: { detail: "This account has no public tournament credits." } });
+  });
+  await page.goto("/tournaments/new");
+  const main = page.getByRole("tab", { name: "Основное" });
+  const access = page.getByRole("tab", { name: "Доступ и участники" });
+  const submit = page.locator('button[form="create-tournament-form"]');
+  const code = page.getByLabel(/Код приглашения/);
+  await page.getByLabel(/Название турнира/).fill("Duplicate Cup");
+  await access.click();
+  await page.getByRole("button", { name: "Публичный турнир" }).click();
+  await code.fill("TESTACCESS");
+  await submit.click();
+  await expect(submit).toBeDisabled();
+  release();
+  await expect(main).toBeFocused();
+  await expect(page.locator(".create-workspace").getByRole("alert")).toHaveText(duplicate);
+  expect(checks).toBe(1);
+  await access.click();
+  await expect(code).toHaveValue("TESTACCESS");
+  await expect(code).toHaveAttribute("aria-invalid", "false");
+  await main.click();
+  await page.getByLabel(/Название турнира/).fill("Another Cup");
+  await submit.click();
+  await expect(access).toBeFocused();
+  await expect(page.locator(".create-workspace").getByRole("alert")).toHaveText("Лимит публичных турниров исчерпан.");
+  expect(attempts).toBe(2);
+});
 
-  const checklistBox = await checklist.boundingBox();
-  const previewBox = await preview.boundingBox();
-  const submitBox = await submitPanel.boundingBox();
-  expect(checklistBox).not.toBeNull();
-  expect(previewBox).not.toBeNull();
-  expect(submitBox).not.toBeNull();
-  expect(checklistBox!.y + checklistBox!.height).toBeLessThan(previewBox!.y);
-  expect(previewBox!.y + previewBox!.height).toBeLessThan(submitBox!.y);
-  await expect(submitPanel.getByRole("button", { name: "Создать турнир" })).toHaveAttribute("form", "create-tournament-form");
-
+test("creation ticket stays aligned at narrow and wide boundaries", async ({ page }, testInfo) => {
+  await authenticateTestUser(page);
+  let profileReads = 0;
+  let tournamentReads = 0;
+  await page.route("**/api/v1/profiles/me", async (route) => {
+    profileReads++;
+    await route.fulfill({ json: { avatar_url: "/assets/tournament-covers/tournament-cover-template-1-v1.webp" } });
+  });
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/v1/tournaments/")) tournamentReads++;
+  });
+  await page.goto("/tournaments/new");
+  const ticket = page.locator(".tk-preview");
+  const preview = page.locator(".create-workspace aside");
+  const tabs = page.getByRole("tab");
+  const submit = preview.getByRole("button", { name: "Создать турнир" });
+  await expect(tabs).toHaveCount(5);
+  await expect(page.getByRole("tabpanel")).toHaveCount(1);
+  await expect(page.locator(".organizer-checklist")).toHaveCount(0);
+  await expect(submit).toHaveAttribute("form", "create-tournament-form");
+  await expect(ticket.locator(".tk-gem")).toHaveCount(11);
+  await expect(ticket.locator(".tk-face img")).toHaveCSS("object-fit", "cover");
+  await expect(ticket.locator(".tk-regText b")).toHaveText("0 / ∞");
+  await expect(ticket.locator(".tk-handle")).not.toHaveText("");
+  await expect(ticket.locator(".tk-face img")).toHaveJSProperty("complete", true);
+  await expect.poll(() => tournamentReads).toBe(1);
+  await page.getByLabel(/Название турнира/).fill("Midnight Cup #1");
+  await page.getByLabel(/Краткое описание/).fill("Финал в прямом эфире");
+  if (["desktop", "mobile-layout"].includes(testInfo.project.name)) {
+    await page.screenshot({ fullPage: true, path: testInfo.outputPath("creation-ticket.png") });
+  }
+  await page.getByLabel(/Название турнира/).fill("W".repeat(25));
+  await tabs.nth(0).press("End");
+  await expect(tabs.nth(4)).toHaveAttribute("aria-selected", "true");
+  await tabs.nth(4).press("ArrowRight");
+  await expect(page.getByLabel(/Название турнира/)).toHaveValue("W".repeat(25));
+  await tabs.nth(1).click();
+  await page.getByLabel("Максимум регистраций").fill("99999");
+  await expect(ticket.locator(".tk-regText b")).toHaveText("0 / 99 999");
+  await tabs.nth(2).click();
   const firstSchedule = page.locator(".schedule-field").first();
-  const timePicker = firstSchedule.getByRole("button", { name: "Время по МСК" });
-  await timePicker.click();
+  await firstSchedule.getByRole("button", { name: "Время по МСК" }).click();
   await expect(firstSchedule.getByRole("listbox", { name: "Выбор времени" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(firstSchedule.getByRole("listbox")).toHaveCount(0);
-
-  await page.getByLabel(/Макс\. регистраций/).fill("99999");
-  await page.getByRole("button", { name: "Максимум команд" }).click();
-  await expect(preview.getByTestId("team-limit-value")).toContainText("8192");
-  await expect(preview.locator(".participants-value")).toHaveText("0 / 99999");
-  await expectTournamentCardMetadata(preview);
+  await page.locator(".schedule-field").nth(3).locator('[data-picker-type="date"]').click();
+  const calendar = page.getByRole("dialog", { name: "Выбор даты" });
+  await calendar.getByRole("button", { name: "Следующий месяц" }).click();
+  await calendar.getByRole("button", { name: /^27\./ }).click();
+  await expect(ticket.locator(".tk-timer").last()).toContainText(/\d{2} д\./);
+  await ticket.locator(".tk-timer").first().click();
+  await expect(ticket.locator('.tk-timer[aria-pressed="false"]')).toHaveCount(2);
+  await ticket.locator(".tk-timer").last().click();
+  await expect(ticket.locator('.tk-timer[aria-pressed="true"]')).toHaveCount(2);
+  await tabs.nth(0).click();
+  const editorBox = await page.locator(".creation-stage").boundingBox();
+  const previewBox = await preview.boundingBox();
+  const submitBox = await submit.boundingBox();
+  expect(submitBox!.y).toBeGreaterThan((await ticket.boundingBox())!.y);
+  if (testInfo.project.name === "mobile-layout") {
+    expect(previewBox!.y).toBeGreaterThan(editorBox!.y + editorBox!.height);
+  } else {
+    expect(previewBox!.x).toBeGreaterThan(editorBox!.x + editorBox!.width);
+  }
+  expect(profileReads).toBe(1);
+  expect(tournamentReads).toBe(1);
   await expectNoHorizontalOverflow(page);
+
+  if (testInfo.project.name === "desktop") {
+    await page.setViewportSize({ width: 1440, height: 720 });
+    await ticket.locator(".tk-handle").evaluate((node) => { node.textContent = "W".repeat(64); });
+    for (const width of [288, 320, 374, 409, 410, 470, 471, 520]) {
+      const layout = await ticket.evaluate((node, size) => {
+        node.style.width = `${size}px`;
+        const rect = (selector: string) => node.querySelector(selector)!.getBoundingClientRect();
+        const face = rect(".tk-face");
+        const image = rect(".tk-face img");
+        return {
+          width: node.getBoundingClientRect().width,
+          stub: rect(".tk-stub").height,
+          avatarGap: Math.abs(face.width - image.width) + Math.abs(face.height - image.height),
+          seal: rect(".tk-seal").width - face.width,
+          ownerGap: rect(".tk-timers").left - rect(".tk-handle").right,
+          titleGap: rect(".tk-when").top - rect(".tk-name").bottom,
+          counterGap: rect(".tk-regText").top - rect(".tk-tear").bottom,
+          counterEnd: rect(".tk-stub").bottom - rect("progress").bottom,
+          overflow: Array.from(node.querySelectorAll(".tk-timer, .tk-regText, .tk-badges, .tk-when"))
+            .some((element) => element.scrollWidth > element.clientWidth + 1)
+        };
+      }, width);
+      expect(layout.width).toBe(width);
+      if (width === 374) expect(layout.stub).toBe(54);
+      expect(layout.avatarGap).toBe(0);
+      expect(layout.seal).toBeGreaterThan(0);
+      expect(layout.ownerGap).toBeGreaterThan(0);
+      expect(layout.titleGap).toBeGreaterThanOrEqual(0);
+      expect(layout.counterGap).toBeGreaterThan(1);
+      expect(layout.counterEnd).toBeGreaterThan(4);
+      expect(layout.overflow).toBe(false);
+    }
+  }
 });
 
 test("locked public visibility keeps both tournament visibility buttons aligned", async ({ page }) => {
   await authenticateTestUser(page, [{ name: "limited-creator-smoke", value: "1" }]);
   await page.goto("/tournaments/new");
 
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
   const publicButton = page.getByRole("button", { name: "Публичный турнир заблокирован" });
   const privateButton = page.getByRole("button", { name: "Приватный", exact: true });
   await expect(publicButton).toBeDisabled();
-  await expect(publicButton.locator("svg")).toHaveCSS("position", "absolute");
+  await expect(publicButton.locator("svg")).toBeVisible();
   const publicBox = await publicButton.boundingBox();
   const privateBox = await privateButton.boundingBox();
   expect(publicBox).not.toBeNull();
@@ -3407,6 +3439,7 @@ test("private tournament creation is disabled when the allowance is exhausted", 
   await authenticateTestUser(page, [{ name: "private-allowance-exhausted-smoke", value: "1" }]);
   await page.goto("/tournaments/new");
 
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
   const privateButton = page.getByRole("button", { name: "Приватный турнир недоступен" });
   await expect(privateButton).toBeDisabled();
   await expect(page.getByRole("button", { name: "Создать турнир" })).toBeDisabled();
@@ -3425,6 +3458,7 @@ test("create tournament rejects an invite code shorter than the API contract bef
   await page.goto("/tournaments/new");
   await page.getByRole("main").locator('form[aria-label="Форма создания турнира"]').getByLabel(/Название турнира/).fill("Invite Contract Test");
   await page.getByLabel(/Краткое описание/).fill("Contract validation");
+  await page.getByRole("tab", { name: "Доступ и участники" }).click();
   await page.getByLabel("Макс. команд").fill("128");
   await page.getByLabel(/Код приглашения/).fill("SHORT1234");
   await page.getByRole("button", { name: "Создать турнир" }).click();

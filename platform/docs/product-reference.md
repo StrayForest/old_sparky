@@ -106,8 +106,20 @@ exceptions live in the [security audit](application-security-audit.md).
 
 ## Tournament contract
 
-- Players create private tournaments within the monthly allowance. Public
-  creation requires an explicit permission or admin role.
+- Signed-in players create private tournaments within the monthly allowance
+  or with private credits. Public creation requires explicit permission,
+  public credits or an admin role.
+- `/tournaments/new` keeps a single draft across five sections. The title
+  starts with an ASCII letter or digit and contains 3–25 characters. Typing
+  and pasting preserve the API's allowed punctuation and spaces. The optional
+  description uses the existing 200-character budget, including newlines.
+  The editor normalizes CRLF, splits lines after 70 characters and keeps
+  at most 10 lines, counting blank lines. Submission trims outer whitespace.
+- Manual registration limits are integers from 1 to 99,999. Unlimited
+  registrations use 999,999,999. Team counts round up to powers of two
+  from 2 through 8,192, shown as “Без лимита” at the upper bound. The form
+  submits once, then uploads a custom cover. Retrying an unsuccessful
+  upload uses the created tournament and the same file.
 - A tournament occupies whole calendar days in `Europe/Moscow`, from the
   local date of the timezone-aware `starts_at` through `ends_on` inclusive.
   Supply the end as `YYYY-MM-DD`. It requires a start and cannot precede
