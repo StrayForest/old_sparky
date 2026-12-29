@@ -1923,10 +1923,11 @@ class PlatformVerificationContractTests(unittest.TestCase):
             step for step in privileged_steps
             if step.get("name") == "Run synthetic restore diagnostic first on feature dispatches"
         )
-        self.assertIn("matrix.shard == 'recovery-boundaries'", focused_step["if"])
+        self.assertIn("matrix.shard == 'rollback-restore'", focused_step["if"])
+        self.assertIn("--shard rollback-restore", focused_step["run"])
         self.assertEqual(
             workflow_data["jobs"]["backend-privileged"]["strategy"]["matrix"]["shard"],
-            ["recovery-boundaries", "remaining"],
+            list(BACKEND_PRIVILEGED_SHARDS),
         )
         self.assertIn(
             "--focused tests.test_platform_backup_restore_drill.PlatformBackupRestoreDrillTests.test_synthetic_pg16_restore_diagnostic_under_root",
@@ -1967,6 +1968,7 @@ class PlatformVerificationContractTests(unittest.TestCase):
             step for step in privileged_steps
             if step.get("name") == "Remove only the focused synthetic reports before its full shard"
         )
+        self.assertEqual(focused_cleanup["if"], "${{ steps.synthetic_restore_first.outcome == 'success' }}")
         self.assertIn(
             "synthetic-restore-diagnostic.json",
             focused_cleanup["run"],
@@ -5600,7 +5602,7 @@ except lock.VerificationLockError as exc:
                         and case.method_name == "test_isolated_restore_signal_cleanup_under_root"
                     )
                     summary_path = (
-                        component_dir / "backend-privileged-remaining" / "summary.json"
+                        component_dir / "backend-privileged-rollback-restore" / "summary.json"
                     )
                     summary = json.loads(summary_path.read_text(encoding="utf-8"))
                     self.assertIn(restore_id, summary["expected_ids"])
@@ -5652,14 +5654,13 @@ except lock.VerificationLockError as exc:
                 "remaining", discover_test_cases()
             )
         }
-        recovery_ids = {
+        other_ids = {
             case.test_id
-            for case in cases_for_backend_privileged_shard(
-                "recovery-boundaries", discover_test_cases()
-            )
+            for shard in BACKEND_PRIVILEGED_SHARDS if shard != "remaining"
+            for case in cases_for_backend_privileged_shard(shard, discover_test_cases())
         }
         self.assertTrue(runtime_ids <= remaining_ids)
-        self.assertFalse(runtime_ids & recovery_ids)
+        self.assertFalse(runtime_ids & other_ids)
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("PLATFORM_RUNTIME_DUPLICATE_OWNER", None)
@@ -5682,8 +5683,10 @@ except lock.VerificationLockError as exc:
             split_remaining = _select_cases(
                 "backend-privileged", (), "remaining"
             )
-            with self.assertRaises(SystemExit):
-                _select_cases("backend-privileged", (), "recovery-boundaries")
+            for shard in BACKEND_PRIVILEGED_SHARDS:
+                if shard != "remaining":
+                    with self.subTest(shard=shard), self.assertRaises(SystemExit):
+                        _select_cases("backend-privileged", (), shard)
         self.assertEqual(
             {case.test_id for case in full_remaining}
             - {case.test_id for case in split_remaining},
@@ -5697,6 +5700,7 @@ except lock.VerificationLockError as exc:
             if step.get("name") == "Run serial privileged catalog shard exactly once as root"
         )
         owner_predicate = shard_env["PLATFORM_RUNTIME_DUPLICATE_OWNER"]
+        self.assertIn("matrix.shard == 'remaining'", owner_predicate)
         required_predicate = workflow["jobs"]["backend"]["env"]["PLATFORM_BACKEND_RUNTIME_REQUIRED"]
         for expression in (
             "needs.classifier.outputs.runtime_sensitive == 'true'",
@@ -5724,6 +5728,24 @@ except lock.VerificationLockError as exc:
                 full_aggregate["tests_run"],
                 int(EXPECTED_SNAPSHOT["backend_test_count"]),
             )
+            privileged_components = {f"backend-privileged:{name}" for name in BACKEND_PRIVILEGED_SHARDS}
+            self.assertTrue(privileged_components <= set(full_aggregate["components"]))
+            shard_manifest = component_dir / "backend-privileged-recovery-first" / "manifest.json"
+            original = shard_manifest.read_bytes()
+            shard_manifest.unlink()
+            with self.assertRaisesRegex(ValueError, "missing backend component manifests"):
+                verify_backend_components(component_dir)
+            shard_manifest.write_bytes(original)
+            extra = component_dir / "extra"
+            extra.mkdir()
+            extra_manifest = extra / "manifest.json"
+            extra_manifest.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "duplicate backend component manifest"):
+                verify_backend_components(component_dir)
+            extra_manifest.write_text(json.dumps({**json.loads(original), "shard": "unknown"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unexpected backend component manifest"):
+                verify_backend_components(component_dir)
+            extra_manifest.unlink()
             remaining_root = component_dir / "backend-privileged-remaining"
             remaining_manifest_path = remaining_root / "manifest.json"
             remaining_summary_path = remaining_root / "summary.json"
@@ -5815,6 +5837,8 @@ except lock.VerificationLockError as exc:
             self.assertEqual(aggregate["tests_selected"], int(EXPECTED_SNAPSHOT["backend_test_count"]))
             self.assertEqual(aggregate["tests_run"], aggregate["tests_selected"])
             self.assertEqual(aggregate["components"][-1], "release-runtime")
+            self.assertEqual(aggregate["executed_ids"], full_aggregate["executed_ids"])
+            self.assertEqual(aggregate["expected_ids"], full_aggregate["expected_ids"])
             self.assertEqual(len(aggregate["timings"]), aggregate["tests_selected"])
             (runtime_root / "manifest.json").unlink()
             with patch.dict(os.environ, {"GITHUB_SHA": source_sha}):

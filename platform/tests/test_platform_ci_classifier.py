@@ -2907,13 +2907,21 @@ class PlatformCiClassifierTests(unittest.TestCase):
         }
         source_jobs = [
             {"name": name, **success} for name in (
+                "CI route classifier", "status-start", "Exact-source host-tools pin preflight",
+                "Web hermetic build", "Web hermetic core",
+                "Web hermetic smoke (desktop-mobile)", "Web hermetic smoke (wide-tablet)",
                 "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (recovery-first)",
+                "Backend privileged ephemeral contour (recovery-second)",
+                "Backend privileged ephemeral contour (rollback-restore)",
                 "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                 "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                 "Migration scenarios", "Verification contract", "status-final",
                 "Conditional release runtime fixture", "Trusted dev immutable release runtime",
             )
+        ] + [
+            {"name": name, "status": "completed", "conclusion": "skipped"}
+            for name in ("Authenticate internal baseline runtime proof", "Dispatch exact baseline proof finalizer")
         ]
         step = {"name": dispatch, "number": 2, **success}
         job = {"name": dispatch, "id": 431, "steps": [step], **success}
@@ -3105,7 +3113,9 @@ class PlatformCiClassifierTests(unittest.TestCase):
         self.assertEqual(
             inventory_assignments.get("required_privileged_shards"),
             {
-                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (recovery-first)",
+                "Backend privileged ephemeral contour (recovery-second)",
+                "Backend privileged ephemeral contour (rollback-restore)",
                 "Backend privileged ephemeral contour (remaining)",
             },
         )

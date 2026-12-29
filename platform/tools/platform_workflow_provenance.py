@@ -57,11 +57,27 @@ SECURITY_STATUS_CONTEXT = "platform-security-build"
 DEPLOY_STATUS_CONTEXT = "platform-production-deploy"
 DEPLOY_SUCCESS_DESCRIPTION = "Production deployment and live smoke passed"
 DEPLOY_FAILURE_DESCRIPTION = "Production deployment failed"
-RECOVERY_REQUIRED_SECURITY_JOBS = frozenset(
+# Only the fixed incident proofs consume historical Security inventories.
+# Bind each to its immutable source, run and attempt, never to the row count.
+FROZEN_SECURITY_ATTEMPTS = frozenset({
+    ("3d318f1f52e6f8b8bc0134d33690259881d620fe", 50392475877, 1),
+    ("f39fc992c2b7279b4debf162111f9e2db16dad27", 50442532009, 1),
+    ("1e61fea42e5dc92bae6f8b101ec3bfa0eef654a8", 50465751540, 1),
+    ("4ed8305f2ac9cbb49a105ba18439971bf7450a9c", 50897835023, 1),
+    ("c7ecad385add59c2fcad73e4f60d3a9904c072d7", 52038948425, 1),
+    ("a8b599d7ce5c342b7433d5d9e35b3835e6631f9f", 52415998278, 1),
+})
+RECOVERY_SKIPPED_SECURITY_JOBS = frozenset({
+    "Authenticate internal baseline runtime proof",
+    "Dispatch exact baseline proof finalizer",
+})
+_COMMON_RECOVERY_SECURITY_JOBS = frozenset(
     {
         "Backend DB-free contours",
         "Backend PostgreSQL and Redis integration",
-        "Backend privileged ephemeral contour (recovery-boundaries)",
+        "CI route classifier",
+        "status-start",
+        "Exact-source host-tools pin preflight",
         "Backend privileged ephemeral contour (remaining)",
         "Backend aggregate",
         "Python quality",
@@ -80,6 +96,14 @@ RECOVERY_REQUIRED_SECURITY_JOBS = frozenset(
         "status-final",
     }
 )
+FROZEN_REQUIRED_SECURITY_JOBS = _COMMON_RECOVERY_SECURITY_JOBS | {
+    "Backend privileged ephemeral contour (recovery-boundaries)",
+}
+RECOVERY_REQUIRED_SECURITY_JOBS = _COMMON_RECOVERY_SECURITY_JOBS | {
+    "Backend privileged ephemeral contour (recovery-first)",
+    "Backend privileged ephemeral contour (recovery-second)",
+    "Backend privileged ephemeral contour (rollback-restore)",
+}
 SECURITY_SUCCESS_DESCRIPTION = "Platform security and build passed"
 ACTIONS_BOT_LOGIN = "github-actions[bot]"
 ACTIONS_BOT_TYPE = "Bot"
@@ -1133,41 +1157,33 @@ def validate_recovery_source_security_gates(
         "Conditional release runtime fixture",
         "Trusted dev immutable release runtime",
     }
-    for name in RECOVERY_REQUIRED_SECURITY_JOBS:
-        matching = [job for job in jobs if job.get("name") == name]
-        if len(matching) != 1:
-            raise _fail("recovery source security gate is missing or ambiguous")
-        job = matching[0]
-        job_contract_failed = (
+    attempt = (expected_target_sha, expected_run_id, expected_attempt)
+    frozen = attempt in FROZEN_SECURITY_ATTEMPTS
+    required = FROZEN_REQUIRED_SECURITY_JOBS if frozen else RECOVERY_REQUIRED_SECURITY_JOBS
+    if frozen and not deployable_nonruntime_push_route:
+        raise _fail("historical Security evidence requires its exact non-runtime push route")
+    expected = required | RECOVERY_SKIPPED_SECURITY_JOBS
+    if len(jobs) != len(expected) or {job["name"] for job in jobs} != expected:
+        raise _fail("recovery source security gate is missing or ambiguous")
+    for job in jobs:
+        name = job["name"]
+        skip = name in RECOVERY_SKIPPED_SECURITY_JOBS or (frozen and name == "Trusted dev immutable release runtime")
+        expected_conclusion = "skipped" if skip else "success"
+        allowed_conditional_skip = job.get("conclusion") == "skipped" and (
+            (recovery_bootstrap_route and name in conditional_runtime_jobs)
+            or (deployable_nonruntime_push_route and name == "Trusted dev immutable release runtime")
+        )
+        if (
             job.get("status") != "completed"
-            or job.get("conclusion") != "success"
+            or (job.get("conclusion") != expected_conclusion and not allowed_conditional_skip)
+            or type(job.get("run_id")) is not int
             or job.get("run_id") != expected_run_id
             or ("run_attempt" in job and (
                 type(job.get("run_attempt")) is not int
                 or job.get("run_attempt") != expected_attempt
             ))
             or job.get("head_sha") != expected_target_sha
-        )
-        allowed_conditional_skip = (
-            (
-                recovery_bootstrap_route
-                and name in conditional_runtime_jobs
-            )
-            or (
-                deployable_nonruntime_push_route
-                and name == "Trusted dev immutable release runtime"
-            )
-        ) and (
-            job.get("status") == "completed"
-            and job.get("conclusion") == "skipped"
-            and job.get("run_id") == expected_run_id
-            and ("run_attempt" not in job or (
-                type(job.get("run_attempt")) is int
-                and job.get("run_attempt") == expected_attempt
-            ))
-            and job.get("head_sha") == expected_target_sha
-        )
-        if job_contract_failed and not allowed_conditional_skip:
+        ):
             raise _fail("recovery source security gate did not pass for the exact attempt")
     return attempt_url
 

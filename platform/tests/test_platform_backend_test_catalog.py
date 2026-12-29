@@ -460,33 +460,32 @@ class PlatformBackendTestCatalogTests(unittest.TestCase):
                 self.assertTrue(current.isdisjoint(other))
 
     def test_privileged_ci_shards_are_dynamic_disjoint_and_complete(self) -> None:
-        shard_ids = [
-            {
-                case.test_id
-                for case in catalog.cases_for_backend_privileged_shard(shard, self.cases)
-            }
-            for shard in catalog.BACKEND_PRIVILEGED_SHARDS
-        ]
-        privileged_ids = {
-            case.test_id
-            for case in catalog.cases_for_contour("backend-privileged", self.cases)
+        shards = {
+            name: catalog.cases_for_backend_privileged_shard(name, self.cases)
+            for name in catalog.BACKEND_PRIVILEGED_SHARDS
         }
-        self.assertEqual(len(shard_ids), 2)
-        self.assertTrue(shard_ids[0])
-        self.assertTrue(shard_ids[0].isdisjoint(shard_ids[1]))
-        self.assertEqual(set().union(*shard_ids), privileged_ids)
-        self.assertEqual(
-            {
-                case.module
-                for case in catalog.cases_for_backend_privileged_shard(
-                    "recovery-boundaries", self.cases
-                )
-            },
-            {catalog.BACKEND_PRIVILEGED_RECOVERY_MODULE},
+        self.assertEqual(tuple(shards), ("recovery-first", "recovery-second", "rollback-restore", "remaining"))
+        privileged = catalog.cases_for_contour("backend-privileged", self.cases)
+        self.assertCountEqual(
+            [case.test_id for cases in shards.values() for case in cases],
+            [case.test_id for case in privileged],
         )
-        for shard in catalog.BACKEND_PRIVILEGED_SHARDS:
-            with self.subTest(shard=shard), self.assertRaises(ValueError):
-                catalog.cases_for_backend_privileged_shard(shard, ())
+        recovery = [case for case in privileged if case.module == catalog.BACKEND_PRIVILEGED_RECOVERY_MODULE]
+        cutoff = "test_immutable_recovery_wrapper_rejects_partial_quiesce_snapshot_before_systemd"
+        self.assertEqual(max(case.method_name for case in shards["recovery-first"]), cutoff)
+        self.assertEqual(list(shards["recovery-first"]), [case for case in recovery if case.method_name <= cutoff])
+        self.assertEqual(list(shards["recovery-second"]), [case for case in recovery if case.method_name > cutoff])
+        rollback_modules = {"test_platform_candidate_rollback_lifecycle", "test_platform_backup_restore_drill"}
+        self.assertEqual(
+            list(shards["rollback-restore"]),
+            [case for case in privileged if case.module in rollback_modules],
+        )
+        for name, cases in shards.items():
+            self.assertTrue(cases)
+            with self.subTest(shard=name), self.assertRaises(ValueError):
+                catalog.cases_for_backend_privileged_shard(name, ())
+        with self.assertRaises(ValueError):
+            catalog.cases_for_backend_privileged_shard("recovery-boundaries", self.cases)
 
     def test_external_owners_are_explicit_and_excluded_from_backend(self) -> None:
         external_ids = {

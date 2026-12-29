@@ -258,22 +258,6 @@ jobs:
             --route-artifact-id "$(cat "$RUNNER_TEMP/platform-host-tools-route-id")" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Fetch the Security workflow at the authenticated tested merge
-        if: ${{ steps.disposition.outputs.candidate == 'true' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TESTED_MERGE_SHA: ${{ steps.context.outputs.tested_merge_sha }}
-        run: |
-          set -euo pipefail
-          [[ "$TESTED_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          curl --fail-with-body --silent --show-error --max-time 30 --max-filesize 1048576 \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header "Accept: application/vnd.github+json" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            "$GITHUB_API_URL/repos/$REPOSITORY/contents/.github/workflows/platform-security.yml?ref=$TESTED_MERGE_SHA" \
-            --output "$RUNNER_TEMP/platform-host-tools-security-workflow.json"
-
       - name: Verify allowlisted completed-success jobs and closed final summary
         if: ${{ steps.disposition.outputs.candidate == 'true' }}
         id: security
@@ -283,7 +267,6 @@ jobs:
           /usr/bin/python3 -I -B trusted-dev/platform/tools/platform_host_tools_candidate.py \
             verify-security \
             --context "$RUNNER_TEMP/platform-host-tools-context.json" \
-            --security-workflow "$RUNNER_TEMP/platform-host-tools-security-workflow.json" \
             --jobs "$RUNNER_TEMP/platform-host-tools-security-jobs.json" \
             --summary-metadata "$RUNNER_TEMP/platform-host-tools-summary-metadata.json" \
             --summary-archive "$RUNNER_TEMP/platform-host-tools-summary.zip" \
@@ -371,7 +354,7 @@ jobs:
           {
             echo "### Host-tools candidate not applicable"
             echo
-            echo "The exact successful security attempt authenticated a non-deployable docs-only or out-of-scope route. No candidate checkout, build, attestation, or artifact upload was run."
+            echo "The exact successful security attempt authenticated a docs-only, out-of-scope or web-pr-only route. No candidate checkout, build, attestation, or artifact upload was run."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build and verify deterministic existing host-tools bundle from T
@@ -674,7 +657,6 @@ jobs:
             "$RUNNER_TEMP/platform-host-tools-route-artifacts.json" \
             "$RUNNER_TEMP/platform-host-tools-route-id" \
             "$RUNNER_TEMP/platform-host-tools-security-jobs.json" \
-            "$RUNNER_TEMP/platform-host-tools-security-workflow.json" \
             "$RUNNER_TEMP/platform-host-tools-security-run.json" \
             "$RUNNER_TEMP/platform-host-tools-security-run-latest.json" \
             "$RUNNER_TEMP/platform-host-tools-pr.json" \

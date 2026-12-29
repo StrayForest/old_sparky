@@ -1016,12 +1016,14 @@ def validate_baseline_runtime_proof(
     # have succeeded. Those gate jobs may therefore be skipped in this proof
     # attempt. The two runtime gates remain required in this attempt itself.
     for name, rows in jobs_by_name.items():
+        if name.startswith("Backend privileged ephemeral contour (") and name not in BASELINE_RUNTIME_GATE_NAMES:
+            raise ProvenanceError("runtime proof unexpectedly expanded the skipped privileged matrix")
         if len(rows) != 1 or rows[0].get("status") != "completed":
             raise ProvenanceError("a required baseline runtime proof job is missing or duplicated")
         conclusion = rows[0].get("conclusion")
         if name in BASELINE_RUNTIME_REUSED_SOURCE_GATE_NAMES:
             if name == "Backend privileged ephemeral contour (${{ matrix.shard }})":
-                if conclusion != "skipped":
+                if conclusion != "skipped" or rows[0].get("steps") != []:
                     raise ProvenanceError(
                         "the job-level skipped privileged matrix gate is not skipped"
                     )

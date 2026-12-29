@@ -39,8 +39,17 @@ BACKEND_CONTOURS: tuple[str, ...] = (
 )
 BACKEND_AGGREGATE = "backend"
 VERIFICATION_CONTOUR = "verification-contract"
-BACKEND_PRIVILEGED_SHARDS: tuple[str, ...] = ("recovery-boundaries", "remaining")
+BACKEND_PRIVILEGED_SHARDS: tuple[str, ...] = (
+    "recovery-first", "recovery-second", "rollback-restore", "remaining",
+)
 BACKEND_PRIVILEGED_RECOVERY_MODULE = "test_platform_release_recovery_boundaries"
+# Fixed lexical boundary from the hosted timing distribution. New test IDs
+# still have a single owner without depending on live measurements or order.
+RECOVERY_FIRST_LAST_METHOD = "test_immutable_recovery_wrapper_rejects_partial_quiesce_snapshot_before_systemd"
+ROLLBACK_RESTORE_MODULES = frozenset({
+    "test_platform_candidate_rollback_lifecycle",
+    "test_platform_backup_restore_drill",
+})
 
 # A small number of privileged contracts deliberately mutate real host-owned
 # resources and are executable only on the designated GitHub-hosted runner.
@@ -1079,6 +1088,14 @@ def cases_for_contour(
     raise ValueError(f"unknown backend contour: {contour}")
 
 
+def _privileged_shard(case: TestCase) -> str:
+    if case.module == BACKEND_PRIVILEGED_RECOVERY_MODULE:
+        return "recovery-first" if case.method_name <= RECOVERY_FIRST_LAST_METHOD else "recovery-second"
+    if case.module in ROLLBACK_RESTORE_MODULES:
+        return "rollback-restore"
+    return "remaining"
+
+
 def cases_for_backend_privileged_shard(
     shard: str,
     cases: Iterable[TestCase] | None = None,
@@ -1088,16 +1105,7 @@ def cases_for_backend_privileged_shard(
     if shard not in BACKEND_PRIVILEGED_SHARDS:
         raise ValueError(f"unknown backend privileged shard: {shard}")
     privileged = cases_for_contour("backend-privileged", cases)
-    if shard == "recovery-boundaries":
-        selected = tuple(
-            case for case in privileged
-            if case.module == BACKEND_PRIVILEGED_RECOVERY_MODULE
-        )
-    else:
-        selected = tuple(
-            case for case in privileged
-            if case.module != BACKEND_PRIVILEGED_RECOVERY_MODULE
-        )
+    selected = tuple(case for case in privileged if _privileged_shard(case) == shard)
     if not selected:
         raise ValueError(f"backend privileged {shard} shard is empty")
     return selected

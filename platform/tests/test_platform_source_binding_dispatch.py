@@ -1272,22 +1272,6 @@ assert "_trusted_release_host_tools_candidate" not in sys.modules
         self.assertEqual(matches, [row])
         self.assertNotEqual(row["head_sha"], merge_sha)
         self.assertNotEqual(row["head_sha"], base_sha)
-        workflow = f"repos/{premerge_release.REPOSITORY}/contents/{premerge_release.SECURITY_WORKFLOW_PATH}"
-        endpoint = f"{workflow}?ref={merge_sha}"
-        with patch.object(premerge_compatibility, "_run_bounded_gh", return_value=b"{}") as request:
-            get = premerge_release._github_get_factory(premerge_compatibility)
-            self.assertEqual(get(endpoint), b"{}")
-            args = request.call_args.args[0]
-            self.assertEqual(args[args.index("--method") + 1], "GET")
-            self.assertEqual(args[-1], endpoint)
-            self.assertEqual(request.call_args.kwargs["limit"], 1024 * 1024)
-            for invalid in (
-                workflow, f"{workflow}?ref=dev", f"{endpoint}&extra=1",
-                endpoint.replace("platform-security.yml", "other.yml"),
-            ):
-                with self.subTest(path=invalid), self.assertRaises(premerge_release.PremergeError):
-                    get(invalid)
-            request.assert_called_once()
         changed = {**row, "head_sha": merge_sha}
         with self.assertRaisesRegex(premerge_release.PremergeError, "security_workflow_run_filter_invalid"):
             premerge_release._matching_run_rows(

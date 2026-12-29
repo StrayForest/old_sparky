@@ -38,7 +38,10 @@ from tools.platform_workflow_provenance import (  # noqa: E402
     DEPLOY_STATUS_CONTEXT,
     SECURITY_STATUS_CONTEXT,
     SECURITY_SUCCESS_DESCRIPTION,
+    FROZEN_REQUIRED_SECURITY_JOBS,
+    FROZEN_SECURITY_ATTEMPTS,
     RECOVERY_REQUIRED_SECURITY_JOBS,
+    RECOVERY_SKIPPED_SECURITY_JOBS,
     ProvenanceError,
     decode_classifier_manifest_base64_output,
     _payload_rows,
@@ -268,11 +271,13 @@ class WorkflowProvenanceTests(unittest.TestCase):
                         "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
                         "status": "completed",
                         "conclusion": "skipped",
+                        "steps": [],
                     },
                     {
                         "name": "Web hermetic smoke (${{ matrix.shard }})",
                         "status": "completed",
                         "conclusion": "skipped",
+                        "steps": [],
                     }
                 ]
             jobs_path = root / "jobs.json"
@@ -416,11 +421,13 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "name": "Backend privileged ephemeral contour (${{ matrix.shard }})",
                 "status": "completed",
                 "conclusion": "skipped",
+                "steps": [],
             },
             {
                 "name": "Web hermetic smoke (${{ matrix.shard }})",
                 "status": "completed",
                 "conclusion": "skipped",
+                "steps": [],
             },
         ]
         invalid_rows = {
@@ -454,7 +461,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 if row["name"] != "Backend privileged ephemeral contour (${{ matrix.shard }})"
             ] + [
                 {
-                    "name": "Backend privileged ephemeral contour (recovery-boundaries)",
+                    "name": "Backend privileged ephemeral contour (recovery-first)",
                     "status": "completed",
                     "conclusion": "skipped",
                 }
@@ -469,9 +476,19 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     "conclusion": "skipped",
                 }
                 for name in (
-                    "Backend privileged ephemeral contour (recovery-boundaries)",
+                    "Backend privileged ephemeral contour (recovery-first)",
+                    "Backend privileged ephemeral contour (recovery-second)",
+                    "Backend privileged ephemeral contour (rollback-restore)",
                     "Backend privileged ephemeral contour (remaining)",
                 )
+            ],
+            "legacy-privileged-alongside-disabled": [
+                *valid_rows,
+                {"name": "Backend privileged ephemeral contour (recovery-boundaries)", "status": "completed", "conclusion": "success"},
+            ],
+            "privileged-placeholder-has-steps": [
+                {**row, "steps": [{}]} if row["name"].startswith("Backend privileged ephemeral contour (") else row
+                for row in valid_rows
             ],
             "privileged-shard-wrong-conclusion": [
                 {**row, "conclusion": "success"}
@@ -790,7 +807,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
             job_rows=invalid_jobs,
         )
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("internal baseline skipped gate", rejected.stderr)
+        self.assertIn("internal baseline job inventory is invalid", rejected.stderr)
         self.assertIn("failure_context=platform-baseline-runtime", output)
         self.assertIn("failure_run_id=12345", output)
         self.assertIn("failure_run_attempt=1", output)
@@ -1019,6 +1036,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "id": 10000 + index,
                 "name": name,
                 "status": "completed",
+                "steps": [],
                 "conclusion": (
                     "skipped"
                     if name in BASELINE_RUNTIME_REUSED_SOURCE_GATE_NAMES
@@ -2168,6 +2186,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
             self._validate_baseline_runtime_payload(missing_guard)
 
         privileged_job_name = "Backend privileged ephemeral contour (${{ matrix.shard }})"
+        for steps in (None, [{}]):
+            malformed = copy.deepcopy(reused)
+            next(job for job in malformed[2] if job["name"] == privileged_job_name)["steps"] = steps
+            with self.subTest(steps=steps), self.assertRaises(ProvenanceError):
+                self._validate_baseline_runtime_payload(malformed)
         failed_source_gate = copy.deepcopy(reused)
         next(
             job for job in failed_source_gate[2]
@@ -2206,13 +2229,24 @@ class WorkflowProvenanceTests(unittest.TestCase):
             }
             for index, name in enumerate(
                 (
-                    "Backend privileged ephemeral contour (recovery-boundaries)",
+                    "Backend privileged ephemeral contour (recovery-first)",
+                    "Backend privileged ephemeral contour (recovery-second)",
+                    "Backend privileged ephemeral contour (rollback-restore)",
                     "Backend privileged ephemeral contour (remaining)",
                 )
             )
         )
         with self.assertRaises(ProvenanceError):
             self._validate_baseline_runtime_payload(expanded_privileged_gates)
+
+        for shard in ("recovery-first", "recovery-boundaries", "unknown"):
+            mixed = copy.deepcopy(reused)
+            mixed[2].append({
+                "id": 31001, "status": "completed", "conclusion": "success",
+                "name": f"Backend privileged ephemeral contour ({shard})",
+            })
+            with self.subTest(shard=shard), self.assertRaises(ProvenanceError):
+                self._validate_baseline_runtime_payload(mixed)
 
         skipped_runtime_gate = copy.deepcopy(reused)
         next(
@@ -2602,8 +2636,11 @@ class WorkflowProvenanceTests(unittest.TestCase):
             trusted_conclusion: str | None = None,
         ) -> list[dict[str, object]]:
             required = (
+                "CI route classifier", "status-start", "Exact-source host-tools pin preflight",
                 "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (recovery-first)",
+                "Backend privileged ephemeral contour (recovery-second)",
+                "Backend privileged ephemeral contour (rollback-restore)",
                 "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                 "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                 "Migration scenarios", "Verification contract", "status-final",
@@ -2614,6 +2651,10 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 {"name": name, "status": "completed", "conclusion": "success"}
                 for name in required
             ]
+            result.extend(
+                {"name": name, "status": "completed", "conclusion": "skipped"}
+                for name in RECOVERY_SKIPPED_SECURITY_JOBS
+            )
             runtime_conclusions = {
                 "Conditional release runtime fixture": fixture_conclusion or runtime_conclusion,
                 "Trusted dev immutable release runtime": trusted_conclusion or runtime_conclusion,
@@ -2653,7 +2694,9 @@ class WorkflowProvenanceTests(unittest.TestCase):
         collapsed_source_matrix = [
             item for item in collapsed_source_matrix
             if item["name"] not in {
-                "Backend privileged ephemeral contour (recovery-boundaries)",
+                "Backend privileged ephemeral contour (recovery-first)",
+                "Backend privileged ephemeral contour (recovery-second)",
+                "Backend privileged ephemeral contour (rollback-restore)",
                 "Backend privileged ephemeral contour (remaining)",
             }
         ]
@@ -3153,30 +3196,13 @@ class WorkflowProvenanceTests(unittest.TestCase):
                     ],
                 },
                 f"{api_base}/actions/runs/567/attempts/1/jobs?per_page=100": {
-                    "total_count": 19,
+                    "total_count": 26,
                     "jobs": [
                         {"name": name, "status": "completed", "conclusion": "success"}
-                        for name in (
-                            "Backend DB-free contours",
-                            "Backend PostgreSQL and Redis integration",
-                            "Backend privileged ephemeral contour (recovery-boundaries)",
-                            "Backend privileged ephemeral contour (remaining)",
-                            "Backend aggregate",
-                            "Python quality",
-                            "Security gates",
-                            "web-quality",
-                            "Web hermetic",
-                            "Web hermetic build",
-                            "Web hermetic core",
-                            "Web hermetic smoke (desktop-mobile)",
-                            "Web hermetic smoke (wide-tablet)",
-                            "Documentation consistency",
-                            "Migration scenarios",
-                            "Verification contract",
-                            "Conditional release runtime fixture",
-                            "Trusted dev immutable release runtime",
-                            "status-final",
-                        )
+                        for name in sorted(RECOVERY_REQUIRED_SECURITY_JOBS)
+                    ] + [
+                        {"name": name, "status": "completed", "conclusion": "skipped"}
+                        for name in sorted(RECOVERY_SKIPPED_SECURITY_JOBS)
                     ],
                 },
                 f"{api_base}/actions/runs/678/attempts/1/jobs?per_page=100": {
@@ -3885,6 +3911,40 @@ class WorkflowProvenanceTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ProvenanceError):
                 decode_classifier_manifest_base64_output(invalid)
 
+    def _assert_frozen_security_inventories(self, workflow, run, marker):
+        def validate(sha, run_id, attempt, names, *, real_runtime="skipped"):
+            route = classify(
+                ["platform/apps/platform_web/src/main.py"],
+                event="push", branch="dev", target_sha=sha,
+            )
+            base = f"https://github.com/StrayForest/old_sparky/actions/runs/{run_id}"
+            source = dict(run, id=run_id, run_attempt=attempt, head_sha=sha, html_url=base)
+            rows = [
+                {
+                    "id": index, "name": name, "status": "completed",
+                    "conclusion": "skipped" if name in RECOVERY_SKIPPED_SECURITY_JOBS else "success",
+                    "head_sha": sha, "run_id": run_id, "run_attempt": attempt,
+                }
+                for index, name in enumerate(sorted(names | RECOVERY_SKIPPED_SECURITY_JOBS), 1)
+            ]
+            next(row for row in rows if row["name"] == "Trusted dev immutable release runtime")["conclusion"] = real_runtime
+            return validate_recovery_source_security_gates(
+                workflow, source, rows, [dict(marker, target_url=f"{base}/attempts/{attempt}")],
+                expected_run_id=run_id, expected_attempt=attempt, expected_target_sha=sha, route_manifest=route,
+                now=datetime(2026, 10, 5, 12, tzinfo=timezone.utc),
+            )
+
+        for sha, run_id, attempt in FROZEN_SECURITY_ATTEMPTS:
+            with self.subTest(source=sha):
+                validate(sha, run_id, attempt, FROZEN_REQUIRED_SECURITY_JOBS)
+                with self.assertRaises(ProvenanceError):
+                    validate(sha, run_id, attempt, RECOVERY_REQUIRED_SECURITY_JOBS)
+                with self.assertRaises(ProvenanceError):
+                    validate(sha, run_id, attempt, FROZEN_REQUIRED_SECURITY_JOBS, real_runtime="success")
+                for other in (("0" * 40, run_id, attempt), (sha, run_id + 1, attempt), (sha, run_id, attempt + 1)):
+                    with self.assertRaises(ProvenanceError):
+                        validate(*other, FROZEN_REQUIRED_SECURITY_JOBS)
+
     def test_recovery_security_requires_all_full_gates_and_both_real_runtime_jobs(self) -> None:
         run_id, attempt = 808, 3
         base = f"https://github.com/StrayForest/old_sparky/actions/runs/{run_id}"
@@ -3917,12 +3977,12 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "id": index,
                 "name": name,
                 "status": "completed",
-                "conclusion": "success",
+                "conclusion": "skipped" if name in RECOVERY_SKIPPED_SECURITY_JOBS else "success",
                 "run_id": run_id,
                 "run_attempt": attempt,
                 "head_sha": self.SHA,
             }
-            for index, name in enumerate(sorted(RECOVERY_REQUIRED_SECURITY_JOBS), 1)
+            for index, name in enumerate(sorted(RECOVERY_REQUIRED_SECURITY_JOBS | RECOVERY_SKIPPED_SECURITY_JOBS), 1)
         ]
         statuses = [
             {
@@ -3935,6 +3995,8 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "creator": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
             }
         ]
+        self.assertEqual(len(jobs), 26)
+        self._assert_frozen_security_inventories(workflow, run, statuses[0])
         emitted_route = classify(
             [".github/workflows/platform-production-retained-load-abort.yml"],
             event="push",
@@ -4018,7 +4080,12 @@ class WorkflowProvenanceTests(unittest.TestCase):
             ),
             f"{base}/attempts/{attempt}",
         )
+        privileged = next(job for job in jobs if job["name"].endswith("(recovery-second)"))
         for rejected in (
+            [job for job in jobs if job != privileged],
+            [*jobs, dict(privileged, id=12345)],
+            [dict(job, conclusion="skipped") if job == privileged else job for job in jobs],
+            [dict(job, name="Backend privileged ephemeral contour (recovery-boundaries)") if job == privileged else job for job in jobs],
             [{**job, "conclusion": "skipped"} if job["name"] == "Trusted dev immutable release runtime" else job for job in jobs],
             [job for job in jobs if job["name"] != "Conditional release runtime fixture"],
             [{**job, "run_attempt": 2} if job["name"] == "Backend aggregate" else job for job in jobs],
@@ -4074,7 +4141,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                         "Conditional release runtime fixture",
                         "Trusted dev immutable release runtime",
                     }
-                    else "success"
+                    else job["conclusion"]
                 ),
             }
             for job in jobs
@@ -4137,7 +4204,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "conclusion": (
                     "skipped"
                     if job["name"] == "Trusted dev immutable release runtime"
-                    else "success"
+                    else job["conclusion"]
                 ),
             }
             for job in jobs
@@ -4210,7 +4277,7 @@ class WorkflowProvenanceTests(unittest.TestCase):
                 "conclusion": (
                     "skipped"
                     if job["name"] == "Conditional release runtime fixture"
-                    else "success"
+                    else job["conclusion"]
                 ),
             }
             for job in jobs

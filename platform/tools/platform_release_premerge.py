@@ -43,7 +43,6 @@ PR_LIMIT = 512 * 1024
 JSON_LIMIT = 2 * 1024 * 1024
 JOB_PAGE_LIMIT = 2 * 1024 * 1024
 ARTIFACT_METADATA_LIMIT = 512 * 1024
-WORKFLOW_METADATA_LIMIT = 1024 * 1024
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 MAX_PAGES = 100
 PAGE_SIZE = 100
@@ -284,7 +283,6 @@ def _validate_api_path(path: str) -> tuple[int, bool]:
         (r"repos/StrayForest/old_sparky/actions/artifacts/[1-9][0-9]{0,31}/zip", MAX_ARTIFACT_BYTES, True),
         (r"repos/StrayForest/old_sparky/git/matching-refs/pull/[1-9][0-9]{0,8}/merge", JSON_LIMIT, False),
         (r"repos/StrayForest/old_sparky/commits/[0-9a-f]{40}", JSON_LIMIT, False),
-        (r"repos/StrayForest/old_sparky/contents/\.github/workflows/platform-security\.yml\?ref=[0-9a-f]{40}", WORKFLOW_METADATA_LIMIT, False),
         (r"repos/StrayForest/old_sparky/commits/[0-9a-f]{40}/statuses\?per_page=100&page=[1-9][0-9]{0,2}", JOB_PAGE_LIMIT, False),
         (r"repos/StrayForest/old_sparky/actions/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100&page=[1-9][0-9]{0,2}", JSON_LIMIT, False),
     )
@@ -926,15 +924,7 @@ def _verify_security_evidence(
             raise PremergeError("security_route_not_canonical")
         _validate_summary_payload(candidate, summary, manifest, context)
         if manifest.get("class") == "full":
-            workflow_file = temp_root / "security-workflow.json"
-            _private_write(
-                workflow_file,
-                github_get(
-                    f"repos/{REPOSITORY}/contents/{SECURITY_WORKFLOW_PATH}?ref={context.tested_merge_sha}",
-                    WORKFLOW_METADATA_LIMIT,
-                ),
-            )
-            candidate.verify_jobs(jobs_file, context, summary, workflow_path=workflow_file)
+            candidate.verify_jobs(jobs_file, context, summary)
         else:
             candidate._validate_disposition_jobs(
                 jobs_file,

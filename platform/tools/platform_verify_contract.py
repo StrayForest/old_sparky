@@ -2272,9 +2272,9 @@ def _backend_workflow_issues(security_text: str) -> list[str]:
         issues.append("backend-privileged must not receive production credentials")
     if (
         "fail-fast: false" not in privileged
-        or "shard: [recovery-boundaries, remaining]" not in privileged
+        or "shard: [recovery-first, recovery-second, rollback-restore, remaining]" not in privileged
     ):
-        issues.append("backend-privileged must run both isolated catalog shards")
+        issues.append("backend-privileged must run all four isolated catalog shards")
     if "--shard '$BACKEND_PRIVILEGED_SHARD'" not in privileged:
         issues.append("backend-privileged must bind execution to its matrix shard")
     if "platform/ci-backend/backend-privileged-${{ matrix.shard }}" not in privileged:

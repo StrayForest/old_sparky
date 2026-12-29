@@ -415,11 +415,20 @@ jobs:
 
           def validate_source_security_jobs(source_jobs):
               required_source_jobs = {
+                  "CI route classifier", "status-start", "Exact-source host-tools pin preflight",
+                  "Web hermetic build", "Web hermetic core",
+                  "Web hermetic smoke (desktop-mobile)", "Web hermetic smoke (wide-tablet)",
                   "Backend DB-free contours", "Backend PostgreSQL and Redis integration",
-                  "Backend privileged ephemeral contour (recovery-boundaries)",
+                  "Backend privileged ephemeral contour (recovery-first)",
+                  "Backend privileged ephemeral contour (recovery-second)",
+                  "Backend privileged ephemeral contour (rollback-restore)",
                   "Backend privileged ephemeral contour (remaining)", "Backend aggregate", "Python quality",
                   "Security gates", "web-quality", "Web hermetic", "Documentation consistency",
                   "Migration scenarios", "Verification contract", "status-final",
+              }
+              skipped_source_jobs = {
+                  "Authenticate internal baseline runtime proof",
+                  "Dispatch exact baseline proof finalizer",
               }
               conditional_source_runtime_jobs = (
                   "Conditional release runtime fixture",
@@ -430,6 +439,12 @@ jobs:
                   if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                       raise SystemExit("baseline source job identity is malformed")
                   by_name.setdefault(item["name"], []).append(item)
+              if set(by_name) != required_source_jobs | skipped_source_jobs | set(conditional_source_runtime_jobs):
+                  raise SystemExit("baseline source job inventory is invalid")
+              for name in skipped_source_jobs:
+                  matches = by_name[name]
+                  if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "skipped":
+                      raise SystemExit("baseline source proof-only job was not skipped")
               for name in required_source_jobs:
                   matches = by_name.get(name, [])
                   if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success":
@@ -864,7 +879,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [recovery-boundaries, remaining]
+        shard: [recovery-first, recovery-second, rollback-restore, remaining]
     services:
       redis:
         image: redis:7
@@ -963,7 +978,7 @@ jobs:
           printf 'Verified PostgreSQL 16 binaries in %s and pg_trgm under %s\n' "$bindir" "$sharedir"
       - name: Run synthetic restore diagnostic first on feature dispatches
         id: synthetic_restore_first
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && matrix.shard == 'recovery-boundaries' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && matrix.shard == 'rollback-restore' }}
         env:
           PLATFORM_SCRATCH_BACKEND: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_mode == 'standard' && github.ref != 'refs/heads/dev' && inputs.scratch_backend == 'disk_ext4_image_v1' && 'disk_ext4_image_v1' || 'tmpfs_v1' }}
         run: >-
@@ -980,7 +995,7 @@ jobs:
           PLATFORM_CELERY_RESULT_BACKEND="$PLATFORM_CELERY_RESULT_BACKEND"
           /bin/bash -c "cd '$GITHUB_WORKSPACE/platform' &&
           .venv_platform/bin/python tools/platform_test_runner.py --contour backend-privileged
-          --shard recovery-boundaries
+          --shard rollback-restore
           --focused tests.test_platform_backup_restore_drill.PlatformBackupRestoreDrillTests.test_synthetic_pg16_restore_diagnostic_under_root"
       - name: Remove only the focused synthetic reports before its full shard
         if: ${{ steps.synthetic_restore_first.outcome == 'success' }}

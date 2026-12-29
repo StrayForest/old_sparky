@@ -358,7 +358,9 @@ jobs:
                   "Web hermetic core",
               }
               required_privileged_shards = {
-                  "Backend privileged ephemeral contour (recovery-boundaries)",
+                  "Backend privileged ephemeral contour (recovery-first)",
+                  "Backend privileged ephemeral contour (recovery-second)",
+                  "Backend privileged ephemeral contour (rollback-restore)",
                   "Backend privileged ephemeral contour (remaining)",
               }
               skipped_privileged_matrix_job = "Backend privileged ephemeral contour (" + "$" + "{{ matrix.shard }})"
@@ -372,6 +374,8 @@ jobs:
                   if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                       raise SystemExit("internal baseline job identity is malformed")
                   grouped.setdefault(item["name"], []).append(item)
+              if set(grouped) != required_success | required_skipped | {skipped_privileged_matrix_job, skipped_web_smoke_matrix_job}:
+                  raise SystemExit("internal baseline job inventory is invalid")
               for name in required_success:
                   matches = grouped.get(name, [])
                   if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success":
@@ -388,6 +392,7 @@ jobs:
                   len(literal_shard) != 1
                   or literal_shard[0].get("status") != "completed"
                   or literal_shard[0].get("conclusion") != "skipped"
+                  or literal_shard[0].get("steps") != []
                   or any(expanded_shards.values())
               ):
                   raise SystemExit("internal baseline skipped gate is absent, duplicated, or unexpected")
@@ -399,6 +404,7 @@ jobs:
                   len(literal_web_smoke) != 1
                   or literal_web_smoke[0].get("status") != "completed"
                   or literal_web_smoke[0].get("conclusion") != "skipped"
+                  or literal_web_smoke[0].get("steps") != []
                   or any(expanded_web_smoke.values())
               ):
                   raise SystemExit("internal baseline skipped gate is absent, duplicated, or unexpected")

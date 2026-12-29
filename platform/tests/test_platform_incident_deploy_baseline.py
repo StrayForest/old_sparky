@@ -761,7 +761,9 @@ def _e61_cli_fixture(
     runs[profile.previous_run_id] = previous_run
 
     security_jobs: list[dict[str, object]] = []
-    required_security_jobs = sorted(provenance.RECOVERY_REQUIRED_SECURITY_JOBS)
+    required_security_jobs = sorted(
+        provenance.FROZEN_REQUIRED_SECURITY_JOBS | provenance.RECOVERY_SKIPPED_SECURITY_JOBS
+    )
     for index, name in enumerate(required_security_jobs, start=1):
         security_jobs.append({
             "id": 180000000000 + index,
@@ -770,18 +772,10 @@ def _e61_cli_fixture(
             "run_attempt": int(profile.security_attempt),
             "head_sha": profile.source_sha,
             "status": "completed",
-            "conclusion": "success",
-        })
-    while len(security_jobs) < profile.security_job_count:
-        index = len(security_jobs) + 1
-        security_jobs.append({
-            "id": 180000000000 + index,
-            "name": f"Optional successful Security gate {index}",
-            "run_id": int(profile.security_run_id),
-            "run_attempt": int(profile.security_attempt),
-            "head_sha": profile.source_sha,
-            "status": "completed",
-            "conclusion": "success",
+            "conclusion": (
+                "skipped" if name in provenance.RECOVERY_SKIPPED_SECURITY_JOBS
+                or name == "Trusted dev immutable release runtime" else "success"
+            ),
         })
 
     auto_jobs = [
@@ -1737,6 +1731,14 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             incident._validate_incident_deploy_jobs(rows)
 
     def test_e61_cli_create_and_verify_refuse_invalid_evidence(self) -> None:
+        frozen = {
+            (profile.source_sha, int(profile.security_run_id), int(profile.security_attempt))
+            for profile in incident.FROZEN_PROFILES.values()
+        }
+        frozen.add((incident.INCIDENT_SOURCE_SHA, int(incident.SECURITY_RUN_ID), int(incident.SECURITY_RUN_ATTEMPT)))
+        self.assertEqual(provenance.FROZEN_SECURITY_ATTEMPTS, frozen)
+        self.assertEqual(len(frozen), 6)
+        self.assertEqual(len(provenance.FROZEN_REQUIRED_SECURITY_JOBS | provenance.RECOVERY_SKIPPED_SECURITY_JOBS), 24)
         self.assertEqual(
             incident.E61_C_HOST_TOOLS_SHA,
             "6f0a0b40b5dc2482147ef4ef521dccef0e55ff87",
