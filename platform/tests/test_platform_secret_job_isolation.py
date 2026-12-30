@@ -86,6 +86,8 @@ def _assert_maintenance_boundary(case: unittest.TestCase, sources: dict[str, str
     case.assertIn("on:\n  workflow_call:", callee)
     case.assertIn("group: platform-maintenance-route", callee)
     case.assertIn("    environment: production", callee)
+    case.assertIn("permissions:\n  contents: read\n  actions: read\n", callee)
+    case.assertLessEqual(len(controller.encode()), 65536)
     case.assertNotIn("actions/checkout", callee)
     case.assertNotIn("secrets: inherit", callee)
     for name in ssh:
@@ -93,7 +95,7 @@ def _assert_maintenance_boundary(case: unittest.TestCase, sources: dict[str, str
     # Pin bootstrap, permissions, inputs and handler as a unit. The controller
     # independently checks its source inputs and transport before execution.
     case.assertEqual(hashlib.sha256(callee.encode()).hexdigest(),
-                     "a27f30d61b4a8cb0a26f2bff16ed4f8bb4e14f9383d182bad30de0bb0307703e")
+                     "d4bce3e81978d6248f69dcf4872df4ccedf5ba5669fe2633ad821a6d16ee7c8b")
     case.assertIn('expected = "' + hashlib.sha256(controller.encode()).hexdigest() + '"', callee)
     case.assertIn('digest(raw) == "' + hashlib.sha256(transport.encode()).hexdigest() + '"', controller)
     for guard in (

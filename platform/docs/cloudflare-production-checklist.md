@@ -196,7 +196,11 @@ with `gh api "repos/StrayForest/old_sparky/actions/runs/$RUN/attempts/$ATTEMPT/j
 Repeat with the authorized post-deploy run and attempt. Require all of the
 following evidence for the same source.
 
-1. Before any activation write, require complete same-account Worker and
+1. Require the exact bot run in progress, no conclusion, current `dev`
+   head and passed candidate acceptance. During initial activation only,
+   an exact queued first attempt may receive two more read-only checks
+   two seconds apart. A changed head or unexpected state stops the job.
+   Before any activation write, require complete same-account Worker and
    same-zone route inventories. A detached maintenance script blocks all
    writes except the [exact upload repair](#verify-the-failed-upload).
    An uncovered apex must have only the Draft route
@@ -258,45 +262,63 @@ following evidence for the same source.
 
 #### Verify the failed upload
 
-Only automatic deployment number 1317 on attempt one, for a direct child of
-`c28f154afc0f0eba87099559e3ecc25893629b46`, may remove the detached
-`osa-maint-52798502901-1-8f5e689aaf5b` before starting setup.
-Review the controller and exact source independently before publication.
-The existing production job performs all checks with the configured account.
-Do not invoke it manually.
+Deployment 1317/1 has spent its authorization. Never replay it. Only
+reviewed automatic deployment 1319/1 in `deploy` mode on the direct child of
+`31ea2f6baecd5f2fa357db1570c2958c1757542e` can remove the exact detached
+`osa-maint-52798502901-1-8f5e689aaf5b`. Never invoke the controller manually.
+If that script is absent, skip repair and retain all normal activation checks.
 
-1. Require the exact bot run 52798502901/1, passed acceptance gate,
-   failed cover job 163433519289 with no binding, skipped deploy and QA
-   dispatch with empty steps, and no QA runs. Bind this source
-   `8f5e689aaf5b5a166939a1d7fcce1dfad6960f05` as the sole parent of
-   the skipped-cover source above. Require workflow 339062690 runs 1315,
-   1316 and 1317 in order, without any extra attempt or delivery.
-   Verify both historical 20-job inventories with the command above.
-   For bot run 52806306721/1 require successful target acceptance and
-   only baseline job 163457079751 failing at step 13, with successful cleanup.
-   Check `.jobs[] | select(.conclusion=="skipped") | [.id,.name,.steps]`.
-   The gate (163460304758), cover (163460304753), deploy (163460306722)
-   and QA dispatch (163460306168) must all be skipped with empty step arrays.
-   Require no QA runs for either source. Revalidate the history and caller before removal.
-2. Require the Draft route alone, no other maintenance Worker, and a fresh
-   unmarked visitor HTTP 200. If the script is absent, skip repair.
-   Require creation and modification within the failed step on 2026-12-30
-   from 17:11:56 through 17:12:09 UTC inclusive. The
+1. Verify the four failed bot attempts of workflow 339062690 in sequence
+   with the [jobs command](#verify-and-recover). Compare all 20 jobs per
+   attempt against `repair_history`. Require skipped deployment and QA
+   dispatch with empty steps in each attempt, no QA runs, a single parent
+   at every source transition and no extra attempts or deployments.
+   - 1315, run 52798502901/1, source `8f5e689aaf5b5a166939a1d7fcce1dfad6960f05`.
+     Acceptance passed. Cover job 163433519289 failed before binding.
+   - 1316, run 52806306721/1, source `c28f154afc0f0eba87099559e3ecc25893629b46`.
+     Only baseline job 163457079751 failed at step 13. Cleanup passed.
+     Gate 163460304758 and cover 163460304753 were skipped with no steps.
+   - 1317, run 52813379588/1, source `16a6e8984155a73e09dcc9c985f67d528a565bf2`.
+     Acceptance passed. Verify the reviewed `CF version history refused`
+     failure in cover job 163484125658 at step 2, 18:35:40–18:35:53 UTC
+     on 2026-12-30. Its binding step was skipped. No write was attempted.
+   - 1318, run 52821321176/1, on the audit source above. Gate 163510735343
+     passed. Cover job 163510834026 stopped at step 2 with `obsolete workflow`
+     at 19:21:03–19:21:04 UTC on 2026-12-30 before provider access.
+     Require the binding skipped and no steps in deployment 163510921921
+     or QA dispatch 163510922609.
+2. Require the [reviewed audit](#read-only-evidence-for-the-detached-worker)
+   on the same source as 1318, workflow 350868939, run 52819793983/1,
+   job 163502348285. Compare
+   `gh api repos/StrayForest/old_sparky/actions/runs/52819793983/artifacts --jq '.artifacts[] | [.id,.name,.size_in_bytes,.digest,.expired]'`
+   with sole unexpired artifact 18269995720,
+   `cloudflare-readonly-audit-52819793983-1`, 891 bytes, SHA-256
+   `5fc5e98006ffd30ed36bdbf3a8974edc5fd3ff6f7ec36d4ed4c348a5d80fd88c`.
+   The credential job reads metadata only. The reviewed artifact had
+   17 passing Worker checks and one review for the version-list envelope.
+3. Require a matching active account and zone, the Draft route alone, only
+   the Draft and target Workers, and an unmarked public HTTP 200. Creation
+   and modification must be within 17:11:56–17:12:09 UTC inclusive on
+   2026-12-30. Require HTTP 200, true success, complete results and no
+   duplicate keys for both version reads. Only this exact Worker’s
    [version list](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/list/)
-   must contain only version one. Require its exact ID in the
-   [version detail](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/get/),
-   consistent timestamps and ETag where returned, and exactly the two
-   secret bindings. Reject a conflicting upload source. A missing or
-   unknown source grants no authority. Never record provider bodies
-   or binding values.
-3. Check that the [download](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/get/)
-   contains only the exact rendered module of 65,883 bytes with SHA-256
+   GET may return explicit null errors or an empty array. Require exactly
+   one canonical UUID for version one. Its
+   [detail](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/get/)
+   must return an empty errors array, the same version and UUID, a matching
+   ETag and exactly the two expected secret bindings. Both records must
+   report API source and the same creation instant in the upload window.
+   Never record provider bodies or binding values.
+4. Require disabled subdomain and previews and the exact
+   [module](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/get/)
+   of 65,883 bytes with SHA-256
    `8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae`.
-   Require disabled subdomain and previews. Recheck public availability
-   and unchanged inventories immediately before the single Worker DELETE.
-   Verify only that Worker disappeared and repeat the normal activation
-   prerequisites. Missing permission, a changed identity or uncertainty
-   stops the job. A later delivery cannot retry this repair.
+   Repeat the authenticated history, audit metadata and all provider checks.
+   Require the same UUID, timestamps, account, zone and inventories before
+   one Worker DELETE.
+   Verify only that Worker disappeared and repeat normal activation
+   prerequisites. Missing permission, drift or uncertainty stops the job.
+   A later delivery cannot retry this repair.
 
 #### Confirm public availability
 

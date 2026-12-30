@@ -67,10 +67,6 @@ class Cloud:
                 return list(self.scripts.values())
             if path.endswith("/subdomain"):
                 return self.preview
-            if path.endswith("/versions"):
-                return {"items": self.versions}
-            if "/versions/" in path:
-                return self.detail
         self.writes.append((method, path))
         if path.startswith(scripts + "/"):
             name = path.split("/")[5]
@@ -389,7 +385,10 @@ class MaintenanceTests(unittest.TestCase):
     def _check_failed_upload(self):
         prior = gate.FAILED_UPLOAD
         skipped = gate.SKIPPED_COVER
-        owner = gate.Owner("52806306722", "1", "f" * 40)
+        refused = gate.VERSION_REFUSED
+        audited = gate.AUDIT
+        obsolete = gate.CALLER_REFUSED
+        owner = gate.Owner("53000000000", "1", "f" * 40)
         module, _ = gate.render(FILES, prior)
         self.assertEqual(len(module), 65883)
         self.assertEqual(gate.digest(module), "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae")
@@ -399,8 +398,19 @@ class MaintenanceTests(unittest.TestCase):
                         "baseline", "extra-failure", "target", "cleanup", "foreign", "skipped-qa", "missing-run",
                         "parent", "intervening", "late-run", "active-qa", "caller", "denied", "public", "version",
                         "extra", "wrong-id", "etag", "wrong-time", "version-time", "secret", "extra-binding",
-                        "apex", "other", "preview", "module", "drift", "lost", "delta"):
+                        "apex", "other", "preview", "module", "drift", "lost", "delta", "list-empty-errors",
+                        "refusal-step", "refusal-jobs", "refusal-attempt", "refusal-qa", "refusal-parent",
+                        "audit-workflow", "audit-attempt", "audit-job", "audit-step", "audit-sha", "audit-qa",
+                        "artifact-id", "artifact-name", "artifact-size", "artifact-digest", "artifact-owner",
+                        "artifact-expiry", "artifact-count", "late-expiry", "extra-script", "absent-etag",
+                        "list-errors", "detail-null", "detail-errors", "detail-missing", "list-missing",
+                        "list-page", "detail-page", "list-false", "bad-uuid", "late-version", "no-created",
+                        "duplicate-list", "duplicate-detail", "late-preview", "late-module", "malformed-json",
+                        "inner-pagination", "invalid-number", "detail-false", "bad-detail-version",
+                        "obsolete-id", "obsolete-step", "obsolete-gate", "obsolete-qa", "old-number", "wrong-attempt"):
             cloud = Cloud()
+            if outcome != "extra-script":
+                del cloud.scripts["foreign"]
             cloud.scripts[prior.script] = dict(id=prior.script, etag="test", created_on=CREATED, modified_on=MODIFIED)
             version = dict(id="18f97339-c287-4872-9bdd-e2135c07ec12", number=1,
                            metadata={"created_on": CREATED, "source": "api"})
@@ -422,9 +432,26 @@ class MaintenanceTests(unittest.TestCase):
 
             gate_name = "Candidate acceptance required gate"
             baseline_name = "Exact baseline journeys and migration compatibility"
-            jobs = [historical(name, first, n) for name, first, _, n in gate.SHARED_JOBS]
+            jobs, skipped_jobs, refusal_jobs, obsolete_jobs = [
+                [historical(name, ids[index], n) for name, *ids, n in gate.SHARED_JOBS] for index in range(4)
+            ]
             jobs.extend([cover, historical(gate_name, 163433310362, 3), historical(baseline_name, 163430543793, 21)])
-            skipped_jobs = [historical(name, second, n) for name, _, second, n in gate.SHARED_JOBS]
+            old_cover = deepcopy(cover)
+            old_cover.update(id=163484125658, started_at="2026-12-30T18:35:39Z", completed_at="2026-12-30T18:35:55Z")
+            old_cover["steps"][1].update(started_at="2026-12-30T18:35:40Z", completed_at="2026-12-30T18:35:53Z")
+            refusal_jobs.extend([old_cover, historical(gate_name, 163484025246, 3),
+                                 historical(baseline_name, 163481365481, 21)])
+            last_cover = deepcopy(cover)
+            last_cover.update(id=163510834026, started_at="2026-12-30T19:21:02Z", completed_at="2026-12-30T19:21:05Z")
+            last_cover["steps"][1].update(started_at="2026-12-30T19:21:03Z", completed_at="2026-12-30T19:21:04Z")
+            obsolete_jobs.extend([last_cover, historical(gate_name, 163510735343, 3),
+                                  historical(baseline_name, 163508335025, 21)])
+            audit_job = historical("Query Cloudflare production evidence", 163502348285, 5)
+            for step, name in zip(audit_job["steps"], (
+                "Set up job", "Require Cloudflare audit credentials", "Run read-only Cloudflare audit",
+                "Upload redacted Cloudflare audit evidence", "Complete job",
+            ), strict=True):
+                step["name"] = name
             baseline = historical(baseline_name, 163457079751, 21)
             baseline["conclusion"] = "failure"
             for step in baseline["steps"][16:]:
@@ -438,21 +465,35 @@ class MaintenanceTests(unittest.TestCase):
             baseline["steps"][15]["name"] = "Remove baseline acceptance data"
             skipped_jobs.extend([historical(gate_name, 163460304758, 0), historical("Cover production", 163460304753, 0),
                                  baseline])
-            by_id = {job["id"]: job for job in jobs + skipped_jobs}
+            by_id = {job["id"]: job for job in jobs + skipped_jobs + refusal_jobs + obsolete_jobs}
             target = by_id[163457079784]["steps"][11]
             target["name"] = "Run full journeys against the immutable candidate artifact"
-            for attempt, records in ((prior, jobs), (skipped, skipped_jobs)):
+            history = ((prior, jobs), (skipped, skipped_jobs), (refused, refusal_jobs), (audited, [audit_job]),
+                       (obsolete, obsolete_jobs))
+            for attempt, records in history:
                 for job in records:
                     job.update(run_id=int(attempt.run), run_attempt=1, head_sha=attempt.sha, head_branch="dev")
             run = dict(id=int(prior.run), run_attempt=1, head_sha=prior.sha, head_branch="dev", event="workflow_dispatch",
                        actor={"login": gate.BOT}, triggering_actor={"login": gate.BOT}, path=gate.DEPLOY,
-                       repository={"full_name": gate.REPO}, head_repository={"full_name": gate.REPO},
+                       repository={"full_name": gate.REPO, "id": 1341308177},
+                       head_repository={"full_name": gate.REPO, "id": 1341308177},
                        status="completed", conclusion="failure", workflow_id=339062690, run_number=1315)
             failed = dict(run, id=int(skipped.run), head_sha=skipped.sha, run_number=1316)
-            runs = [run, failed, dict(run, id=int(owner.run), head_sha=owner.sha, run_number=1317,
-                                      status="in_progress", conclusion=None)]
-            commit = {"sha": owner.sha, "parents": [{"sha": skipped.sha}]}
+            refusal = dict(run, id=int(refused.run), head_sha=refused.sha, run_number=1317)
+            previous = dict(run, id=int(obsolete.run), head_sha=audited.sha, run_number=1318)
+            audit = dict(run, id=int(audited.run), head_sha=audited.sha, workflow_id=350868939, run_number=9,
+                         path=".github/workflows/platform-cloudflare-readonly-audit.yml", conclusion="success",
+                         actor={"type": "User", "id": 1}, triggering_actor={"type": "User", "id": 1})
+            archive = dict(id=18269995720, name="cloudflare-readonly-audit-52819793983-1", size_in_bytes=891,
+                           digest="sha256:5fc5e98006ffd30ed36bdbf3a8974edc5fd3ff6f7ec36d4ed4c348a5d80fd88c",
+                           expired=False, workflow_run=dict(id=int(audited.run), head_sha=audited.sha, head_branch="dev",
+                                                            repository_id=1341308177, head_repository_id=1341308177))
+            runs = [run, failed, refusal, previous, dict(run, id=int(owner.run), head_sha=owner.sha, run_number=1319,
+                                                        status="in_progress", conclusion=None)]
+            commit = {"sha": owner.sha, "parents": [{"sha": audited.sha}]}
             predecessor = {"sha": skipped.sha, "parents": [{"sha": prior.sha}]}
+            denied_commit = {"sha": refused.sha, "parents": [{"sha": skipped.sha}]}
+            audit_commit = {"sha": audited.sha, "parents": [{"sha": refused.sha}]}
             if outcome == "optional":
                 del version["metadata"], cloud.detail["metadata"], cloud.detail["resources"]["script"]
             elif outcome == "unknown":
@@ -461,6 +502,48 @@ class MaintenanceTests(unittest.TestCase):
                 cloud.detail["metadata"]["source"] = "dash"
             elif outcome == "metadata":
                 version["metadata"] = []
+            elif outcome == "refusal-step":
+                old_cover["steps"][1]["completed_at"] = gate.FAILED_END
+            elif outcome == "refusal-jobs":
+                by_id[163484383251]["steps"] = [success("Set up job")]
+            elif outcome == "refusal-attempt":
+                refusal["run_attempt"] += 1
+            elif outcome == "refusal-parent":
+                denied_commit["parents"] = []
+            elif outcome == "obsolete-id":
+                last_cover["id"] += 1
+            elif outcome == "obsolete-step":
+                last_cover["steps"][1]["completed_at"] = gate.FAILED_END
+            elif outcome == "obsolete-gate":
+                by_id[163510735343]["conclusion"] = "skipped"
+            elif outcome == "obsolete-qa":
+                by_id[163510922609]["steps"] = [success("Set up job")]
+            elif outcome == "old-number":
+                runs[-1]["run_number"] = 1317
+            elif outcome == "wrong-attempt":
+                runs[-1]["run_attempt"] += 1
+            elif outcome == "audit-workflow":
+                audit["workflow_id"] += 1
+            elif outcome == "audit-attempt":
+                audit["run_attempt"] += 1
+            elif outcome == "audit-job":
+                audit_job["id"] += 1
+            elif outcome == "audit-step":
+                audit_job["steps"][2]["conclusion"] = "skipped"
+            elif outcome == "audit-sha":
+                audit["head_sha"] = prior.sha
+            elif outcome == "artifact-id":
+                archive["id"] += 1
+            elif outcome == "artifact-name":
+                archive["name"] += "-extra"
+            elif outcome == "artifact-size":
+                archive["size_in_bytes"] += 1
+            elif outcome == "artifact-digest":
+                archive["digest"] = "sha256:" + "a" * 64
+            elif outcome == "artifact-owner":
+                archive["workflow_run"]["head_sha"] = prior.sha
+            elif outcome == "artifact-expiry":
+                archive["expired"] = True
             elif outcome == "failed":
                 cover["id"] += 1
             elif outcome == "wrong-step":
@@ -504,9 +587,17 @@ class MaintenanceTests(unittest.TestCase):
             elif outcome == "parent":
                 commit["parents"].append({"sha": "0" * 40})
             elif outcome == "intervening":
-                runs[2]["run_number"] += 1
+                runs[-1]["run_number"] += 1
             elif outcome == "version":
                 version["number"] = 2
+            elif outcome == "bad-uuid":
+                version["id"] = "../path"
+            elif outcome == "bad-detail-version":
+                cloud.detail["number"] = True
+            elif outcome == "absent-etag":
+                del cloud.detail["resources"]["script"]["etag"]
+            elif outcome == "no-created":
+                del cloud.detail["metadata"]["created_on"]
             elif outcome == "extra":
                 cloud.versions.append(version)
             elif outcome == "wrong-id":
@@ -530,21 +621,19 @@ class MaintenanceTests(unittest.TestCase):
             elif outcome == "lost":
                 cloud.after_delete.side_effect = gate.Refusal("response lost")
             elif outcome == "delta":
-                cloud.after_delete.side_effect = lambda _: cloud.scripts.pop("foreign")
+                cloud.after_delete.side_effect = lambda _: cloud.scripts[gate.DRAFT[1]].update(etag="changed")
 
             def github(path):
-                if path == "/actions/runs/" + prior.run:
-                    return run
-                if path == f"/actions/runs/{prior.run}/attempts/1/jobs?per_page=100":
-                    return {"jobs": jobs, "total_count": len(jobs)}
-                if path == "/actions/runs/" + skipped.run:
-                    return failed
-                if path == f"/actions/runs/{skipped.run}/attempts/1/jobs?per_page=100":
-                    return {"jobs": skipped_jobs, "total_count": len(skipped_jobs)}
-                if path == "/git/commits/" + owner.sha:
-                    return commit
-                if path == "/git/commits/" + skipped.sha:
-                    return predecessor
+                for (attempt, records), evidence in zip(history, (run, failed, refusal, audit, previous), strict=True):
+                    if path == "/actions/runs/" + attempt.run:
+                        return evidence
+                    if path == f"/actions/runs/{attempt.run}/attempts/1/jobs?per_page=100":
+                        return {"jobs": records, "total_count": len(records)}
+                if path == f"/actions/runs/{audited.run}/artifacts?per_page=100":
+                    return {"artifacts": [archive], "total_count": 2 if outcome == "artifact-count" else 1}
+                for row in (commit, predecessor, denied_commit, audit_commit):
+                    if path == "/git/commits/" + row["sha"]:
+                        return row
                 if path.startswith("/actions/workflows/platform-production-deploy.yml/runs?"):
                     return {"workflow_runs": runs, "total_count": len(runs)}
                 if path.startswith("/actions/workflows/") and "head_sha=" + prior.sha in path:
@@ -553,7 +642,42 @@ class MaintenanceTests(unittest.TestCase):
                     children = [dict(status="completed", head_sha=skipped.sha,
                                      path=".github/workflows/" + path.split("/")[3])] if outcome == "skipped-qa" else []
                     return {"workflow_runs": children, "total_count": len(children)}
+                for candidate, key in ((refused, "refusal-qa"), (audited, "audit-qa")):
+                    if path.startswith("/actions/workflows/") and "head_sha=" + candidate.sha in path:
+                        return {"workflow_runs": [], "total_count": int(outcome == key)}
                 raise AssertionError("unexpected historical read")
+
+            def version_read(host, url, *, stage, method, headers, status):
+                self.assertEqual((host, method, status), ("api.cloudflare.com", "GET", 200))
+                self.assertEqual(headers, {"Authorization": "Bearer fixture"})
+                listing = url == "/client/v4" + path + "/versions"
+                if not listing:
+                    self.assertEqual(url, "/client/v4" + path + "/versions/" + version["id"])
+                    self.assertNotEqual(outcome, "bad-uuid")
+                name = "list" if listing else "detail"
+                result = {"items": cloud.versions} if listing else cloud.detail
+                errors = None if listing and outcome != "list-empty-errors" else []
+                body = dict(success=True, result=result, errors=errors)
+                if outcome == name + "-errors":
+                    body["errors"] = [{"code": 1}]
+                elif outcome == name + "-missing":
+                    del body["errors"]
+                elif outcome == name + "-page":
+                    body["result_info"] = {"total_pages": 2}
+                elif outcome == name + "-false":
+                    body["success"] = 1
+                elif outcome == name + "-null":
+                    body["errors"] = None
+                elif listing and outcome == "inner-pagination":
+                    body["result"]["cursor"] = "more"
+                raw = gate.encode(body)
+                if outcome == "malformed-json":
+                    raw = b"{"
+                if outcome == "invalid-number":
+                    raw = b'{"value":NaN,' + raw[1:]
+                if outcome == "duplicate-" + name:
+                    raw = raw.replace(b'"number":1', b'"number":2,"number":1')
+                return raw, {}
 
             def public():
                 if outcome == "public":
@@ -561,23 +685,31 @@ class MaintenanceTests(unittest.TestCase):
                 if outcome == "late-run":
                     runs.append(dict(run, id=int(owner.run) + 1))
                 if outcome == "drift":
-                    cloud.scripts["foreign"]["etag"] = "changed"
+                    cloud.scripts[gate.DRAFT[1]]["etag"] = "changed"
+                if outcome == "late-expiry":
+                    archive["expired"] = True
+                if outcome == "late-version":
+                    version["id"] = cloud.detail["id"] = "a" + version["id"][1:]
+                if outcome == "late-preview":
+                    cloud.preview["previews_enabled"] = True
 
             with self.subTest(repair=outcome), mock.patch.object(gate, "cf", cloud), mock.patch.dict(
-                os.environ, {"DEPLOY_MODE": "deploy"}
+                os.environ, {"DEPLOY_MODE": "deploy", "CLOUDFLARE_API_TOKEN": "fixture"}
             ), mock.patch.object(gate, "validate_caller", return_value=NEXT if outcome == "caller" else owner):
                 controller = gate.Maintenance(owner)
                 path = controller.scripts + "/" + prior.script
                 with mock.patch.object(gate, "github", github), mock.patch.object(
                     gate, "verify_public", side_effect=public
-                ), mock.patch.object(gate, "verify_module") as check:
+                ), mock.patch.object(gate, "verify_module") as check, mock.patch.object(gate, "request", version_read):
                     if outcome == "module":
                         check.side_effect = gate.Refusal("module")
                     if outcome == "denied":
                         check.side_effect = gate.Refusal("CF module HTTP 403")
-                    if outcome in ("exact", "optional", "unknown"):
+                    if outcome == "late-module":
+                        check.side_effect = [None, gate.Refusal("changed")]
+                    if outcome in ("exact", "list-empty-errors"):
                         controller.activate()
-                        check.assert_called_once_with(path, module)
+                        self.assertEqual(check.call_args_list, [mock.call(path, module)] * 2)
                         self.assertEqual([method for method, _ in cloud.writes], ["DELETE", "PUT", "POST", "POST"])
                         self.assertEqual(cloud.writes[0], ("DELETE", path))
                         self.assertEqual(cloud.routes[1]["script"], owner.script)
@@ -691,6 +823,32 @@ class MaintenanceTests(unittest.TestCase):
             ):
                 with mock.patch.dict(row, changes), self.assertRaises(gate.Refusal):
                     gate.validate_caller("release")
+        queued = dict(status="queued", conclusion=None)
+        active = dict(status="in_progress", conclusion=None)
+        env.update(GITHUB_WORKFLOW_REF=f"{gate.REPO}/{gate.DEPLOY}@refs/heads/dev", DEPLOY_MODE="deploy")
+        for states, heads, initial, sleeps, error in (
+            ([queued, queued, active], [OWNER.sha] * 3, True, 2, None),
+            ([queued] * 3, [OWNER.sha] * 3, True, 2, "caller not in progress"),
+            ([queued], [OWNER.sha], False, 0, "caller not in progress"),
+            ([queued, active], [OWNER.sha, NEXT.sha], True, 1, "caller dev head changed"),
+            ([dict(active, status="waiting")], [OWNER.sha], True, 0, "caller not in progress"),
+            ([dict(active, conclusion="failure")], [OWNER.sha], True, 0, "caller already concluded"),
+        ):
+            with (
+                self.subTest(states=states, heads=heads),
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(gate, "github", side_effect=[{"object": {"sha": sha}} for sha in heads]),
+                mock.patch.object(gate, "actions_run", side_effect=states),
+                mock.patch.object(gate, "inventory", return_value=[success("Candidate acceptance required gate")]),
+                mock.patch.object(gate.time, "sleep") as pause,
+            ):
+                if error:
+                    with self.assertRaisesRegex(gate.Refusal, error):
+                        gate.validate_caller("activate", initial=initial)
+                else:
+                    self.assertEqual(gate.validate_caller("activate", initial=initial), gate.Owner("101", "1", OWNER.sha))
+                self.assertEqual(pause.call_args_list, [mock.call(2)] * sleeps)
+                self.assertFalse(self.cloud.writes)
 
     def test_isolated_pinned_dual_stack_trace(self):
         def probe(argv, *, timeout, max_output):
@@ -791,6 +949,14 @@ class MaintenanceTests(unittest.TestCase):
             response.read.assert_not_called()
         envelope = {"success": True, "errors": [], "result": [{"id": gate.DRAFT[1]}]}
         with mock.patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fixture"}):
+            exact = f"/accounts/{ACCOUNT}/workers/scripts/{gate.FAILED_UPLOAD.script}"
+            for other in (exact + "/versions", exact + "-extra", exact.replace(ACCOUNT, "f" * 32)):
+                with self.assertRaises(gate.Refusal):
+                    gate.audited_version(other)
+            gate.request.assert_not_called()
+            gate.request.return_value = (b'{"success":true,"errors":null,"result":{"items":[{}]}}', {})
+            with self.assertRaises(gate.Refusal):
+                cloud_request(exact + "/versions")
             gate.request.return_value = (b'{"success":true}', {})
             self.assertIsNone(cloud_request("/accounts/fixture/workers/scripts/owned", "DELETE"))
             self.assertIsNone(cloud_request("/zones/fixture/workers/routes/owned", "DELETE"))

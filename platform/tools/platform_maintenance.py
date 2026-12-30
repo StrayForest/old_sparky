@@ -86,6 +86,14 @@ def github(path, *, raw=False):
     return data if raw else json.loads(data)
 
 
+def require_complete(info, count):
+    if info is not None:
+        expected = {"page": 1, "total_pages": 1, "count": count, "total_count": count}
+        require(isinstance(info, dict) and not info.get("cursor") and not info.get("cursors")
+                and all(key not in info or type(info[key]) is int and info[key] == value
+                        for key, value in expected.items()), "incomplete Cloudflare list")
+
+
 def cf(path, method="GET", data=None, *, boundary=None):
     headers = {"Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"]}
     if boundary:
@@ -118,12 +126,7 @@ def cf(path, method="GET", data=None, *, boundary=None):
             require(isinstance(result, dict), f"{stage} invalid result")
             rows = result.get("items") if path.endswith("/versions") else [result]
         require(isinstance(rows, list), f"{stage} invalid list")
-        info = answer.get("result_info")
-        if info is not None:
-            expected = {"page": 1, "total_pages": 1, "count": len(rows), "total_count": len(rows)}
-            require(isinstance(info, dict) and not info.get("cursor") and not info.get("cursors")
-                    and all(key not in info or type(info[key]) is int and info[key] == value
-                            for key, value in expected.items()), "incomplete Cloudflare list")
+        require_complete(answer.get("result_info"), len(rows))
     return result
 
 
@@ -181,27 +184,30 @@ class Owner:
 
 FAILED_UPLOAD = Owner("52798502901", "1", "8f5e689aaf5b5a166939a1d7fcce1dfad6960f05")
 SKIPPED_COVER = Owner("52806306721", "1", "c28f154afc0f0eba87099559e3ecc25893629b46")
+VERSION_REFUSED = Owner("52813379588", "1", "16a6e8984155a73e09dcc9c985f67d528a565bf2")
+AUDIT = Owner("52819793983", "1", "31ea2f6baecd5f2fa357db1570c2958c1757542e")
+CALLER_REFUSED = Owner("52821321176", "1", AUDIT.sha)
+FAILED_RUNS = (FAILED_UPLOAD, SKIPPED_COVER, VERSION_REFUSED, CALLER_REFUSED)
 DEPLOY_WORKFLOW_ID = 339062690
-# The two authenticated attempts share these jobs. Columns are the job ID
-# in run 1315, job ID in run 1316 and step count (zero means skipped).
+# Exact job IDs in runs 1315 through 1318, then step count (zero means skipped).
 SHARED_JOBS = (
-    ("Validate deployment dispatch", 163429645009, 163456340370, 8),
-    ("Build deterministic host-tools bundle in CI", 163429782914, 163456469607, 12),
-    ("Validate exact classifier artifact before build", 163429782952, 163456469941, 10),
-    ("Build deploy-only immutable release artifact in CI", 163429955480, 163456780180, 6),
-    ("Verify immutable production host capabilities", 163430005386, 163456628296, 38),
-    ("Production preflight", 163430542681, 163457080083, 0),
-    ("Publish exact non-runtime no-op source receipt", 163430543692, 163457080608, 0),
-    ("Authenticate exact report-only failed release and active baseline", 163430543742, 163457080456, 0),
-    ("Exact target artifact acceptance", 163430543762, 163457079784, 19),
-    ("Authenticate active production baseline and cumulative route", 163430543835, 163457079512, 0),
-    ("Dispatch exact-target baseline runtime proof", 163430545040, 163457080968, 0),
-    ("Validate exact-target baseline runtime proof", 163430545857, 163457081948, 0),
-    ("Build immutable release artifact in CI", 163430547221, 163457083066, 0),
-    ("Validate exact security provenance", 163431435270, 163458261282, 6),
-    ("Verify and seal exact target and baseline archives", 163431604821, 163458407828, 21),
-    ("Deploy production", 163433766310, 163460306722, 0),
-    ("Dispatch automatic post-deploy live QA", 163433767603, 163460306168, 0),
+    ("Validate deployment dispatch", 163429645009, 163456340370, 163480601177, 163507548936, 8),
+    ("Build deterministic host-tools bundle in CI", 163429782914, 163456469607, 163480730899, 163507711861, 12),
+    ("Validate exact classifier artifact before build", 163429782952, 163456469941, 163480730886, 163507711721, 10),
+    ("Build deploy-only immutable release artifact in CI", 163429955480, 163456780180, 163480980147, 163507885400, 6),
+    ("Verify immutable production host capabilities", 163430005386, 163456628296, 163480916941, 163507904375, 38),
+    ("Production preflight", 163430542681, 163457080083, 163481365589, 163508334301, 0),
+    ("Publish exact non-runtime no-op source receipt", 163430543692, 163457080608, 163481366704, 163508335120, 0),
+    ("Authenticate exact report-only failed release and active baseline", 163430543742, 163457080456, 163481365832, 163508334590, 0),
+    ("Exact target artifact acceptance", 163430543762, 163457079784, 163481365629, 163508335191, 19),
+    ("Authenticate active production baseline and cumulative route", 163430543835, 163457079512, 163481365717, 163508334534, 0),
+    ("Dispatch exact-target baseline runtime proof", 163430545040, 163457080968, 163481366173, 163508335739, 0),
+    ("Validate exact-target baseline runtime proof", 163430545857, 163457081948, 163481366875, 163508337018, 0),
+    ("Build immutable release artifact in CI", 163430547221, 163457083066, 163481368985, 163508338459, 0),
+    ("Validate exact security provenance", 163431435270, 163458261282, 163482151156, 163509133680, 6),
+    ("Verify and seal exact target and baseline archives", 163431604821, 163458407828, 163482305930, 163509347415, 21),
+    ("Deploy production", 163433766310, 163460306722, 163484383251, 163510921921, 0),
+    ("Dispatch automatic post-deploy live QA", 163433767603, 163460306168, 163484384860, 163510922609, 0),
 )
 FAILED_MODULE_SHA = "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae"
 FAILED_START = "2026-12-30T17:11:56Z"
@@ -236,7 +242,7 @@ def require_pass(rows, name):
     return found[0]
 
 
-def validate_caller(phase):
+def validate_caller(phase, *, initial=False):
     env = os.environ
     source = env["GITHUB_SHA"]
     current = Owner(env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], source)
@@ -246,9 +252,17 @@ def validate_caller(phase):
             and env["GITHUB_WORKFLOW_REF"] == f"{REPO}/{workflow}@refs/heads/dev"
             and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"] == BOT,
             "untrusted workflow context")
-    run = actions_run(current, workflow)
-    require(run["status"] == "in_progress" and run["conclusion"] is None
-            and github("/git/ref/heads/dev")["object"]["sha"] == source, "obsolete workflow")
+    # Only the initial activation may wait for a queued first attempt.
+    # Revalidate the caller and current dev ref on every observation.
+    for observation in range(3):
+        run = actions_run(current, workflow)
+        require(github("/git/ref/heads/dev")["object"]["sha"] == source, "caller dev head changed")
+        require(run["conclusion"] is None, "caller already concluded")
+        if run["status"] == "in_progress":
+            break
+        require(initial and phase == "activate" and current.attempt == "1"
+                and run["status"] == "queued" and observation < 2, "caller not in progress")
+        time.sleep(2)
     jobs = inventory(current)
     if phase == "activate":
         require(env["DEPLOY_MODE"] in ("deploy", "baseline-reconcile"), "operation outside deployment")
@@ -441,21 +455,33 @@ def require_terminal_qa(prior, run, *, expect_empty=False):
 
 
 def repair_history(owner):
-    require(owner in (FAILED_UPLOAD, SKIPPED_COVER), "unknown repair history")
-    first = owner == FAILED_UPLOAD
+    require(owner in FAILED_RUNS, "unknown repair history")
+    index = FAILED_RUNS.index(owner)
     run = actions_run(owner, DEPLOY)
     require(type(run["run_attempt"]) is int and run["status"] == "completed" and run["conclusion"] == "failure"
-            and run["workflow_id"] == DEPLOY_WORKFLOW_ID and run["run_number"] == (1315 if first else 1316),
+            and run["workflow_id"] == DEPLOY_WORKFLOW_ID and run["run_number"] == 1315 + index,
             "wrong historical deployment")
     expected = {
-        name: (upload_id if first else skipped_id, "success" if count else "skipped", count)
-        for name, upload_id, skipped_id, count in SHARED_JOBS
+        name: (ids[index], "success" if count else "skipped", count)
+        for name, *ids, count in SHARED_JOBS
     }
-    if first:
+    if owner == FAILED_UPLOAD:
         expected.update({
             "Exact baseline journeys and migration compatibility": (163430543793, "success", 21),
             "Candidate acceptance required gate": (163433310362, "success", 3),
             "Cover production / Guard maintenance route": (163433519289, "failure", 4),
+        })
+    elif owner == VERSION_REFUSED:
+        expected.update({
+            "Exact baseline journeys and migration compatibility": (163481365481, "success", 21),
+            "Candidate acceptance required gate": (163484025246, "success", 3),
+            "Cover production / Guard maintenance route": (163484125658, "failure", 4),
+        })
+    elif owner == CALLER_REFUSED:
+        expected.update({
+            "Exact baseline journeys and migration compatibility": (163508335025, "success", 21),
+            "Candidate acceptance required gate": (163510735343, "success", 3),
+            "Cover production / Guard maintenance route": (163510834026, "failure", 4),
         })
     else:
         expected.update({
@@ -479,18 +505,24 @@ def repair_history(owner):
     return {row["name"]: row for row in jobs}
 
 
-def require_failed_upload():
-    cover = repair_history(FAILED_UPLOAD)["Cover production / Guard maintenance route"]
-    require(cover["started_at"] == "2026-12-30T17:11:55Z" and cover["completed_at"] == "2026-12-30T17:12:11Z",
-            "wrong failed upload job window")
+def require_failed_cover(owner):
+    cover = repair_history(owner)["Cover production / Guard maintenance route"]
+    start, stop, applied, refused = {
+        FAILED_UPLOAD: ("2026-12-30T17:11:55Z", "2026-12-30T17:12:11Z", FAILED_START, FAILED_END),
+        VERSION_REFUSED: ("2026-12-30T18:35:39Z", "2026-12-30T18:35:55Z",
+                          "2026-12-30T18:35:40Z", "2026-12-30T18:35:53Z"),
+        CALLER_REFUSED: ("2026-12-30T19:21:02Z", "2026-12-30T19:21:05Z",
+                         "2026-12-30T19:21:03Z", "2026-12-30T19:21:04Z"),
+    }[owner]
+    require(cover["started_at"] == start and cover["completed_at"] == stop, "wrong failed cover window")
     steps = cover["steps"]
     require([(s["number"], s["name"], s["status"], s["conclusion"]) for s in steps] == [
         (1, "Set up job", "completed", "success"),
         (2, "Apply exact maintenance policy", "completed", "failure"),
         (3, "Maintenance binding ", "completed", "skipped"),
         (4, "Complete job", "completed", "success"),
-    ] and steps[1]["started_at"] == FAILED_START and steps[1]["completed_at"] == FAILED_END,
-            "wrong failed upload steps")
+    ] and steps[1]["started_at"] == applied and steps[1]["completed_at"] == refused,
+            "wrong failed cover steps")
 
 
 def require_skipped_cover():
@@ -513,14 +545,45 @@ def require_skipped_cover():
             "wrong historical acceptance steps")
 
 
+def require_audit():
+    # Bind the previously verified, value-free audit via authenticated
+    # metadata only. Never fetch artifact bytes or follow storage redirects.
+    run = actions_run(AUDIT, ".github/workflows/platform-cloudflare-readonly-audit.yml", parent=True)
+    require(run["workflow_id"] == 350868939 and run["run_number"] == 9
+            and type(run["run_attempt"]) is int and run["status"] == "completed" and run["conclusion"] == "success"
+            and run["actor"]["type"] == run["triggering_actor"]["type"] == "User"
+            and run["actor"]["id"] == run["triggering_actor"]["id"]
+            and run["repository"]["id"] == run["head_repository"]["id"] == 1341308177, "wrong account audit")
+    jobs = inventory(AUDIT)
+    require(len(jobs) == 1, "wrong audit jobs")
+    job = require_pass(jobs, "Query Cloudflare production evidence")
+    require(job["id"] == 163502348285 and job["head_branch"] == "dev"
+            and type(job["run_attempt"]) is int and len(job["steps"]) == 5
+            and all(require_pass(job["steps"], name)["number"] == number for number, name in enumerate((
+                "Set up job", "Require Cloudflare audit credentials", "Run read-only Cloudflare audit",
+                "Upload redacted Cloudflare audit evidence", "Complete job",
+            ), 1)), "wrong audit job")
+    page = github(f"/actions/runs/{AUDIT.run}/artifacts?per_page=100")
+    require(page["total_count"] == 1 and isinstance(page["artifacts"], list) and len(page["artifacts"]) == 1,
+            "ambiguous audit archive")
+    artifact = page["artifacts"][0]
+    source = artifact["workflow_run"]
+    require(artifact["id"] == 18269995720 and artifact["name"] == "cloudflare-readonly-audit-52819793983-1"
+            and artifact["size_in_bytes"] == 891 and artifact["expired"] is False
+            and artifact["digest"] == "sha256:5fc5e98006ffd30ed36bdbf3a8974edc5fd3ff6f7ec36d4ed4c348a5d80fd88c"
+            and source["id"] == int(AUDIT.run) and source["head_sha"] == AUDIT.sha and source["head_branch"] == "dev"
+            and source["repository_id"] == source["head_repository_id"] == 1341308177, "unverified audit archive")
+
+
 def require_first_successor(owner):
-    # Only the reviewed, never-started cover is accounted for. A later
-    # failure, cancellation or rerun cannot reuse this authorization.
-    require(owner.attempt == "1" and int(owner.run) > int(SKIPPED_COVER.run)
-            and os.environ["DEPLOY_MODE"] == "deploy", "not the first upload successor")
-    for sha, parent in ((owner.sha, SKIPPED_COVER.sha), (SKIPPED_COVER.sha, FAILED_UPLOAD.sha)):
-        commit = github("/git/commits/" + sha)
-        require(commit["sha"] == sha and [item["sha"] for item in commit["parents"]] == [parent],
+    # This authorization expires with the first attempt at the exact
+    # direct child of the independently reviewed account-audit source.
+    require(owner.attempt == "1" and int(owner.run) > int(CALLER_REFUSED.run)
+            and os.environ["DEPLOY_MODE"] == "deploy", "not the first audit successor")
+    chain = (*FAILED_RUNS, owner)
+    for parent, child in zip(chain, chain[1:]):
+        commit = github("/git/commits/" + child.sha)
+        require(commit["sha"] == child.sha and [item["sha"] for item in commit["parents"]] == [parent.sha],
                 "not the direct repair successor")
     page = github("/actions/workflows/platform-production-deploy.yml/runs"
                   "?branch=dev&created=%3E%3D2026-12-30&per_page=100")
@@ -536,7 +599,9 @@ def require_first_successor(owner):
     require(recent == [
         (int(FAILED_UPLOAD.run), 1315, FAILED_UPLOAD.sha, 1, "completed", "failure"),
         (int(SKIPPED_COVER.run), 1316, SKIPPED_COVER.sha, 1, "completed", "failure"),
-        (int(owner.run), 1317, owner.sha, 1, "in_progress", None),
+        (int(VERSION_REFUSED.run), 1317, VERSION_REFUSED.sha, 1, "completed", "failure"),
+        (int(CALLER_REFUSED.run), 1318, AUDIT.sha, 1, "completed", "failure"),
+        (int(owner.run), 1319, owner.sha, 1, "in_progress", None),
     ] and validate_caller("activate") == owner, "intervening or ambiguous deployment")
 
 
@@ -553,44 +618,81 @@ def timestamp(value):
         raise Refusal("invalid Worker timestamp") from None
 
 
+def audited_version(path, version_id=None):
+    # This GET has no generic CF call site. Only the exact version list in
+    # the independently reviewed account audit returned an explicit null.
+    account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+    require(re.fullmatch(HEX_ID, account) and path == f"/accounts/{account}/workers/scripts/{FAILED_UPLOAD.script}",
+            "wrong audited Worker path")
+    suffix = "/versions"
+    if version_id is not None:
+        require(isinstance(version_id, str)
+                and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", version_id),
+                "invalid failed upload version ID")
+        suffix += "/" + version_id
+    stage = "CF audited versions" if version_id is None else "CF audited detail"
+    raw, _ = request("api.cloudflare.com", "/client/v4" + path + suffix, stage=stage, method="GET",
+                     headers={"Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"]}, status=200)
+
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f"{stage} duplicate key")
+        return obj
+
+    def invalid_number(_):
+        raise Refusal(f"{stage} invalid number")
+
+    try:
+        answer = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
+    except (ValueError, RecursionError):
+        raise Refusal(f"{stage} invalid JSON") from None
+    require(isinstance(answer, dict) and answer.get("success") is True and "errors" in answer
+            and (answer["errors"] == [] or (version_id is None and answer["errors"] is None))
+            and isinstance(answer.get("result"), dict), f"{stage} refused")
+    require_complete(answer.get("result_info"), 1)
+    return answer["result"]
+
+
 def require_failed_version(path, script):
     # GitHub records seconds. Include the last second of the failed step.
     start, stop = timestamp(FAILED_START), timestamp(FAILED_END) + 1
     etag, created, modified = script
     require(start <= timestamp(created) <= timestamp(modified) < stop, "Worker outside failed upload window")
-    items = cf(path + "/versions").get("items")
+    listing = audited_version(path)
+    require(set(listing) == {"items"}, "unexpected failed upload history fields")
+    items = listing["items"]
     require(isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict),
             "failed upload version history ambiguous")
     version_id = items[0].get("id")
-    require(isinstance(version_id, str)
-            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", version_id),
-            "invalid failed upload version ID")
-    detail = cf(path + "/versions/" + version_id)
+    require(version_id is not None and type(items[0].get("number")) is int and items[0]["number"] == 1,
+            "invalid failed upload version")
+    detail = audited_version(path, version_id)
     stamps = {}
     for version in (items[0], detail):
         require(isinstance(version, dict) and version.get("id") == version_id
                 and type(version.get("number")) is int and version["number"] == 1,
                 "failed upload is not the sole first version")
-        metadata = version.get("metadata", {})
-        require(isinstance(metadata, dict) and type(metadata.get("hasPreview", False)) is bool,
+        metadata = version.get("metadata")
+        require(isinstance(metadata, dict) and metadata.get("hasPreview", False) is False
+                and metadata.get("source") == "api" and "created_on" in metadata,
                 "invalid failed upload metadata")
-        require(metadata.get("source", "unknown") in ("api", "unknown"), "conflicting failed upload source")
         for field in ("created_on", "modified_on"):
             if field in metadata:
                 stamp = timestamp(metadata[field])
                 require(start <= stamp < stop and stamps.setdefault(field, stamp) == stamp,
                         "failed upload version timestamp mismatch")
-    require(stamps.get("created_on", start) <= stamps.get("modified_on", stop),
+    require(stamps["created_on"] <= stamps.get("modified_on", stop),
             "failed upload version timestamps reversed")
     resources = detail.get("resources")
-    require(isinstance(resources, dict) and isinstance(resources.get("script", {}), dict)
-            and resources.get("script", {}).get("etag", etag) == etag, "failed upload version content changed")
+    require(isinstance(resources, dict) and isinstance(resources.get("script"), dict)
+            and resources["script"].get("etag") == etag, "failed upload version content changed")
     bindings = resources.get("bindings")
     require(isinstance(bindings, list) and len(bindings) == 2
             and all(isinstance(item, dict) and item.get("type") == "secret_text"
                     and isinstance(item.get("name"), str) for item in bindings)
             and {item.get("name") for item in bindings} == {"QA_IPV4", "QA_IPV6"},
             "failed upload binding inventory changed")
+    return version_id, stamps
 
 
 def require_disabled(path):
@@ -606,12 +708,16 @@ class Maintenance:
         self.module, self.html = render(self.files, owner)
         account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
         require(re.fullmatch(HEX_ID, account), "invalid account")
+        self.routes = self.route_path(account)
+        self.scripts = f"/accounts/{account}/workers/scripts"
+        self.draft_id = None
+
+    @staticmethod
+    def route_path(account):
         zones = cf(f"/zones?name={DOMAIN}&account.id={account}")
         require(len(zones) == 1 and zones[0]["account"]["id"] == account and zones[0]["name"] == DOMAIN
                 and zones[0]["status"] == "active" and re.fullmatch(HEX_ID, zones[0]["id"]), "wrong active zone")
-        self.routes = f"/zones/{zones[0]['id']}/workers/routes"
-        self.scripts = f"/accounts/{account}/workers/scripts"
-        self.draft_id = None
+        return f"/zones/{zones[0]['id']}/workers/routes"
 
     def route(self):
         routes = cf(self.routes)
@@ -748,23 +854,28 @@ class Maintenance:
         if FAILED_UPLOAD.script not in scripts:
             self.require_bound(route, scripts)
             return route, scripts
-        require(route is None, "failed upload has a route")
+        require(route is None and set(scripts) == {DRAFT[1], FAILED_UPLOAD.script}, "wrong audited inventory")
         remaining = dict(scripts)
         script = remaining.pop(FAILED_UPLOAD.script)
-        self.require_bound(None, remaining)
-        require_failed_upload()
-        require_skipped_cover()
-        require_first_successor(self.owner)
         module, _ = render(self.files, FAILED_UPLOAD)
         require(len(module) == 65883 and digest(module) == FAILED_MODULE_SHA, "failed upload source differs")
         path = self.scripts + "/" + FAILED_UPLOAD.script
-        verify_public()
-        require_failed_version(path, script)
-        verify_module(path, module)
-        require_disabled(path)
-        require(self.snapshot() == (None, scripts), "failed upload inventory changed")
-        require_first_successor(self.owner)
-        verify_public()
+        version = None
+        for _ in range(2):
+            require_failed_cover(FAILED_UPLOAD)
+            require_skipped_cover()
+            require_failed_cover(VERSION_REFUSED)
+            require_failed_cover(CALLER_REFUSED)
+            require_audit()
+            require_first_successor(self.owner)
+            require(self.route_path(os.environ["CLOUDFLARE_ACCOUNT_ID"]) == self.routes, "audited zone changed")
+            observed = require_failed_version(path, script)
+            require(version is None or observed == version, "audited version changed")
+            version = observed
+            verify_module(path, module)
+            require_disabled(path)
+            verify_public()
+            require(self.snapshot() == (None, scripts), "failed upload inventory changed")
         # remove_script checks both inventories immediately before the only
         # DELETE and verifies the exact delta. No route operation is allowed.
         self.remove_script(FAILED_UPLOAD, scripts, None)
@@ -870,7 +981,7 @@ def main():
     deadline = time.monotonic() + 360
     phase = os.environ["PHASE"]
     try:
-        owner = validate_caller(phase)
+        owner = validate_caller(phase, initial=True)
         if owner is None:
             print("Manual deployment outside automatic maintenance scope")
             return 0
