@@ -21,7 +21,45 @@ const SOLO_KEY = "oldsparky:draft:solo";
 const SEAT_KEY_PREFIX = "oldsparky:draft:seat:";
 const INVITE_KEY_PREFIX = "oldsparky:draft:invite:";
 const COPY_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9.5A2.5 2.5 0 0 1 11.5 7h6A2.5 2.5 0 0 1 20 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-6A2.5 2.5 0 0 1 9 17.5z"/><path d="M15 7V6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v8A2.5 2.5 0 0 0 6.5 17H9"/></svg>`;
-const teamLabel = (side) => side === "A" ? "А" : "Б";
+const TEAM_NAMES = Object.freeze({ A: "Frost", B: "Rain" });
+const SIDES = ["A", "B"];
+const ICONS = {
+  A: "M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7M9 4l3 3 3-3M9 20l3-3 3 3M3.5 10.5 7.6 9.4 6.5 5.3M17.5 18.7l-1.1-4.1 4.1-1.1M6.5 18.7l1.1-4.1-4.1-1.1M20.5 10.5l-4.1-1.1 1.1-4.1",
+  B: "M2 13a10 10 0 0 1 20 0c-1.6-1.8-4.4-1.8-6 0-2-2-6-2-8 0-1.6-1.8-4.4-1.8-6 0ZM12 3V1m0 11v7a2.5 2.5 0 0 1-5 0",
+  pick: "m5 12 4 4L19 6",
+  ban: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM6 6l12 12",
+  solo: "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM5 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2",
+  team: "M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M17 4a4 4 0 0 1 0 8m1 3a5 5 0 0 1 4 5v1",
+  timer: "M20 14a8 8 0 1 1-16 0 8 8 0 1 1 16 0ZM10 2h4m-2 0v4m0 8 3-3m3-3 2-2",
+  first: "M5 22V4c6-5 9 5 16 0v10c-7 5-10-5-16 0",
+  order: "m2 7 10-5 10 5-10 5L2 7Zm0 5 10 5 10-5M2 17l10 5 10-5",
+  edit: "M4 16 17 3l4 4L8 20l-5 1 1-5Zm10-10 4 4",
+  reset: "M3 11a9 9 0 1 1 2 7M3 5v6h6",
+  next: "M3 12h18m-7-7 7 7-7 7",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
+  plus: "M5 12h14M12 5v14",
+  random: "M3 6h3c6 0 6 12 12 12h3m-3-3 3 3-3 3M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3"
+};
+
+function icon(name) {
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
+}
+
+function teamBadge(side) {
+  return `<span class="badge team-${side}">${icon(side)}</span>`;
+}
+
+function teamName(side) {
+  return escapeHtml(room?.teamNames[side] || TEAM_NAMES[side]);
+}
+
+let editorOpen = false;
+let swapIndex = null;
+let pendingBan = null;
+let query = "";
+let nameDraft = null;
+let renameInFlight = false;
+let readyAfterRename = false;
 
 let createMode = "online";
 let selectedTeamSize = DEFAULT_CUSTOM_RULES.teamSize;
@@ -53,6 +91,10 @@ function route() {
   stopTimer();
   closeSocket();
   selectedHeroId = null;
+  query = "";
+  nameDraft = null;
+  readyAfterRename = false;
+  renameInFlight = false;
   lastError = "";
 
   const path = normalizePath(location.pathname);
@@ -99,18 +141,6 @@ function route() {
   renderNotFound();
 }
 
-function renderBrand() {
-  return `
-    <div class="draft-brand">
-      <div class="draft-brand__identity">
-        <span class="draft-brand__name">OLD SPARKY</span>
-        <span class="draft-brand__section">DRAFT</span>
-      </div>
-      <a class="draft-brand__back" href="/">← На Old Sparky</a>
-    </div>
-  `;
-}
-
 function currentCustomRules() {
   return {
     teamSize: selectedTeamSize,
@@ -132,145 +162,155 @@ function compactCreateSequence() {
   return customSequence.filter(Boolean).map(({ action, side }) => ({ action, side }));
 }
 
+function turnStrip(sequence, current = -1) {
+  const turns = sequence.map((step, index) => {
+    if (!step) return '<span class="gap" title="Пропуск">–</span>';
+    const label = `${index + 1}. ${teamName(step.side)} · ${step.action === "pick" ? "Пик" : "Бан"}`;
+    return `<span class="team-${step.side} ${index < current ? "past" : ""}" title="${label}" role="img"
+      aria-label="${label}" ${index === current ? 'aria-current="step"' : ""}>${icon(step.action)}<small>${index + 1}</small></span>`;
+  }).join("");
+  return `<div class="turn-strip" aria-label="Порядок ходов">${turns}</div>`;
+}
+
 function renderSequenceEditor() {
-  return `
-    <div class="sequence-editor" aria-label="Настройка порядка банов и пиков">
-      <div class="sequence-editor__header"><span>Последовательность пиков и банов</span><span class="sequence-editor__hint">Нажмите ячейку: пик → бан → пусто</span></div>
-      <div class="sequence-editor__scroll">
-        <div class="sequence-editor__grid" style="--sequence-length:${customSequence.length}">
-          <div class="sequence-track sequence-track--numbers sequence-track--editable">${customSequence.map((_, index) => `<span>${index + 1}</span>`).join("")}<span></span><span></span></div>
-          ${renderSequenceTrack("A")}
-          ${renderSequenceTrack("B")}
-        </div>
-      </div>
-    </div>
-  `;
+  const numbers = customSequence.map((_, index) => `<button type="button" class="order-number" data-swap="${index}"
+    aria-pressed="${swapIndex === index}" aria-label="Поменять ход ${index + 1}">${index + 1}</button>`).join("");
+  const rows = SIDES.map((side) => {
+    const counts = countSequenceActions(customSequence, side);
+    const cells = customSequence.map((step, index) => {
+      const action = step?.side === side ? step.action : null;
+      const label = action ? (action === "pick" ? "Пик" : "Бан") : "Пусто";
+      return `<button type="button" class="cell team-${side} ${action || ""} ${swapIndex === index ? "swapping" : ""}"
+        data-sequence-index="${index}" data-sequence-side="${side}" aria-label="${teamName(side)}, ход ${index + 1}, ${label}">
+        ${action ? icon(action) : "<i></i>"}</button>`;
+    }).join("");
+    return `<div class="row-count team-${side}"><strong>${teamBadge(side)}${teamName(side)}</strong>
+      <span>${icon("pick")} ${counts.pick}/${selectedTeamSize}</span>
+      <span>${icon("ban")} ${counts.ban}/${selectedBanCount}</span></div>${cells}`;
+  }).join("");
+  const hint = swapIndex !== null ? "Выберите второй номер хода для обмена."
+    : pendingBan ? "Пики закончились. Нажмите ещё раз для бана." : "1 клик - пик, 2 клика - бан";
+  return `<section class="panel padded editor" id="order-editor">
+    <div class="heading"><h2>${icon("order")}Порядок ходов</h2>
+      <button type="button" id="reset-order">${icon("reset")}Сбросить</button></div>
+    <div class="matrix-scroll"><div class="matrix" style="--count:${customSequence.length}">
+      <span></span>${numbers}${rows}
+    </div></div>
+    <p class="hint" role="status">${hint}</p>
+  </section>`;
 }
 
-function renderSequenceTrack(side) {
-  return `<div class="sequence-track sequence-track--${side.toLowerCase()} sequence-track--editable">${customSequence.map((step, index) => {
-    const active = step?.side === side;
-    const state = active ? step.action : "empty";
-    const symbol = state === "ban" ? "×" : state === "pick" ? "✓" : "";
-    const label = active ? `${state === "ban" ? "Бан" : "Пик"}, шаг ${index + 1}` : `Пусто, шаг ${index + 1}`;
-    return `<button class="sequence-editor-step ${state}" type="button" data-sequence-index="${index}" data-sequence-side="${side}" aria-label="${label}"><span aria-hidden="true">${symbol}</span></button>`;
-  }).join("")}${renderCreateSequenceCounters(side)}</div>`;
-}
-
-function renderCreateSequenceCounters(side) {
-  const counts = countSequenceActions(customSequence, side);
-  return `
-    <span class="sequence-counter sequence-counter--pick" aria-label="Пики ${counts.pick} из ${selectedTeamSize}">${counts.pick}/${selectedTeamSize}</span>
-    <span class="sequence-counter sequence-counter--ban" aria-label="Баны ${counts.ban} из ${selectedBanCount}">${counts.ban}/${selectedBanCount}</span>
-  `;
+function field(title, symbol, key, values, active, label) {
+  return `<div class="field"><div class="field-label">${icon(symbol)}<span class="field-title">${title}</span></div>
+    <div class="segmented" role="group" aria-label="${title}">
+      ${values.map(value => `<button type="button" data-${key}="${value}" class="team-${value}"
+        aria-pressed="${value === active}">${label(value)}</button>`).join("")}
+    </div></div>`;
 }
 
 function renderCreate() {
+  const last = customSequence.findLastIndex(Boolean);
+  const sequence = customSequence.slice(0, last + 1);
+  const length = sequence.filter(Boolean).length;
+  const tower = side => `<div class="tower team-${side}"><div>${teamBadge(side)}${teamName(side)}</div></div>`;
   app.innerHTML = `
-    ${renderBrand()}
-    <section class="create-layout">
-      <div class="panel create-main">
-        <p class="eyebrow">Deadlock picks & bans</p>
-        <h1>Драфты</h1>
-        <p class="create-lead">Создай комнату, отправь ссылку сопернику и пикайте в реальном времени.</p>
-
-        <div class="segmented" aria-label="Режим драфта">
-          <button type="button" data-mode="online" class="${createMode === "online" ? "active" : ""}">Стандарт</button>
-          <button type="button" data-mode="solo" class="${createMode === "solo" ? "active" : ""}">Соло</button>
-        </div>
-
-        <div class="form-grid">
-          <div class="field field--wide">
-            <span class="field-title">Формат</span>
-            <div class="chip-row" role="group" aria-label="Формат команды">
-              ${TEAM_SIZES.map((size) => `<button type="button" data-team-size="${size}" class="${size === selectedTeamSize ? "active" : ""}">${size}v${size}</button>`).join("")}
-            </div>
-          </div>
-
-          <div class="field field--wide">
-            <span class="field-title">Баны на команду</span>
-            <div class="chip-row" role="group" aria-label="Количество банов">
-              ${BAN_COUNTS.map((count) => `<button type="button" data-ban-count="${count}" class="${count === selectedBanCount ? "active" : ""}">${count === 0 ? "—" : count}</button>`).join("")}
-            </div>
-          </div>
-
-          <div class="field field--wide">
-            <span class="field-title">Таймер хода</span>
-            <div class="chip-row" role="group" aria-label="Таймер хода">
-              ${TIMER_SECONDS.map((seconds) => `<button type="button" data-timer="${seconds}" class="${seconds === selectedTimer ? "active" : ""}">${seconds}с</button>`).join("")}
-            </div>
-          </div>
-
-          <div class="field field--wide">
-            <span class="field-title">Первый ход</span>
-            <div class="chip-row" role="group" aria-label="Команда первого хода">
-              <button type="button" data-first-move="A" class="${selectedFirstMove === "A" ? "active" : ""}">${teamLabel("A")}</button>
-              <button type="button" data-first-move="B" class="${selectedFirstMove === "B" ? "active" : ""}">${teamLabel("B")}</button>
-              <button type="button" data-first-move="random" class="${selectedFirstMove === "random" ? "active" : ""}">Рандом</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="sequence-editor-wrap">
-          ${renderSequenceEditor()}
-        </div>
-
-        <div class="create-actions">
-          <button id="create-draft" class="primary-button" type="button">${createMode === "online" ? "Создать комнату" : "Начать соло-драфт"}</button>
-        </div>
-        <div id="create-error"></div>
+    <div class="titlebar">
+      <h1 aria-label="Драфты. Настройка драфта">Настройка драфта</h1>
+      <div class="segmented modes" role="group" aria-label="Режим драфта">
+        <button type="button" data-mode="online" aria-pressed="${createMode === "online"}">${icon("team")}Стандарт</button>
+        <button type="button" data-mode="solo" aria-pressed="${createMode === "solo"}">${icon("solo")}Соло</button>
       </div>
+    </div>
+    <section class="matchup">
+      ${tower("A")}
+      <div class="settings">
+        <section class="panel padded fields">
+          ${field("Формат", "team", "team-size", TEAM_SIZES, selectedTeamSize, size => `${size}×${size}`)}
+          ${field("Баны на команду", "ban", "ban-count", BAN_COUNTS, selectedBanCount, String)}
+          ${field("Таймер хода", "timer", "timer", TIMER_SECONDS, selectedTimer, seconds => `${seconds} с`)}
+          ${field("Первый ход", "first", "first-move", [...SIDES, "random"], selectedFirstMove,
+            side => side === "random" ? icon("random") + "Случайно" : icon(side) + teamName(side))}
+        </section>
+        <section class="panel padded plan">
+          <div class="heading"><h2>${icon("order")}Порядок ходов</h2>
+            <button type="button" id="toggle-order" aria-expanded="${editorOpen}">${icon("edit")}${editorOpen ? "Свернуть" : "Изменить"}</button></div>
+          ${turnStrip(sequence)}
+          <div class="legend">${icon("pick")}Пик ${icon("ban")}Бан <span>${length} ${length === 1 ? "ход" : length >= 2 && length <= 4 ? "хода" : "ходов"}</span></div>
+        </section>
+        <button id="create-draft" class="primary-button" type="button">${createMode === "online" ? "Создать комнату" : "Начать соло-драфт"}${icon("next")}</button>
+      </div>
+      ${tower("B")}
     </section>
+    <div id="create-error" role="alert"></div>
+    ${editorOpen ? renderSequenceEditor() : ""}
   `;
 
-  app.querySelectorAll("[data-mode]").forEach((button) => {
-    button.addEventListener("click", () => {
-      createMode = button.dataset.mode;
-      renderCreate();
-    });
-  });
-  app.querySelectorAll("[data-team-size]").forEach((button) => {
-    button.addEventListener("click", () => {
-      selectedTeamSize = Number(button.dataset.teamSize);
+  app.querySelectorAll("button").forEach(button => button.addEventListener("click", () => {
+    const { mode, teamSize, banCount, timer, firstMove, sequenceIndex, sequenceSide, swap } = button.dataset;
+    const scrollLeft = app.querySelector(".matrix-scroll")?.scrollLeft;
+    const buttonIndex = [...app.querySelectorAll("button")].indexOf(button);
+    if (button.id === "create-draft") return void createDraft();
+    if (sequenceIndex === undefined) pendingBan = null;
+    if (button.id === "toggle-order") {
+      editorOpen = !editorOpen;
+      swapIndex = null;
+    } else if (button.id === "reset-order" || teamSize || banCount) {
+      if (Number(teamSize) === selectedTeamSize || Number(banCount) === selectedBanCount) return;
+      if (teamSize) selectedTeamSize = Number(teamSize);
+      if (banCount) selectedBanCount = Number(banCount);
       resetCreateSequence();
-      renderCreate();
-    });
-  });
-  app.querySelectorAll("[data-ban-count]").forEach((button) => {
-    button.addEventListener("click", () => {
-      selectedBanCount = Number(button.dataset.banCount);
-      resetCreateSequence();
-      renderCreate();
-    });
-  });
-  app.querySelectorAll("[data-first-move]").forEach((button) => {
-    button.addEventListener("click", () => {
-      selectedFirstMove = button.dataset.firstMove;
-      renderCreate();
-    });
-  });
-  app.querySelectorAll("[data-timer]").forEach((button) => {
-    button.addEventListener("click", () => {
-      selectedTimer = Number(button.dataset.timer);
-      renderCreate();
-    });
-  });
-
-  app.querySelectorAll("[data-sequence-index]").forEach((button) => {
-    button.addEventListener("click", () => {
-      cycleCreateSequence(Number(button.dataset.sequenceIndex), button.dataset.sequenceSide);
-      renderCreate();
-    });
-  });
-  app.querySelector("#create-draft").addEventListener("click", () => void createDraft());
+    } else if (mode) createMode = mode;
+    else if (timer) selectedTimer = Number(timer);
+    else if (firstMove) {
+      selectedFirstMove = firstMove;
+      const first = customSequence.find(Boolean);
+      if (first && firstMove !== "random" && first.side !== firstMove) {
+        customSequence = customSequence.map(step => step && { ...step, side: step.side === "A" ? "B" : "A" });
+      }
+    } else {
+      if (swap !== undefined) {
+        const index = Number(swap);
+        if (swapIndex === null) swapIndex = index;
+        else {
+          [customSequence[swapIndex], customSequence[index]] = [customSequence[index], customSequence[swapIndex]];
+          swapIndex = null;
+        }
+      } else {
+        swapIndex = null;
+        cycleCreateSequence(Number(sequenceIndex), sequenceSide);
+      }
+      if (selectedFirstMove !== "random" && customSequence[0]) selectedFirstMove = customSequence[0].side;
+    }
+    renderCreate();
+    const matrix = app.querySelector(".matrix-scroll");
+    if (matrix && scrollLeft) matrix.scrollLeft = scrollLeft;
+    app.querySelectorAll("button")[buttonIndex]?.focus({ preventScroll: true });
+    if (button.id === "toggle-order" && editorOpen) app.querySelector(".editor").scrollIntoView({ block: "nearest" });
+  }));
 }
 
 function resetCreateSequence() {
+  swapIndex = null;
   const firstSide = selectedFirstMove === "B" ? "B" : "A";
   customSequence = createEditorSequence(createDefaultSequence(selectedTeamSize, selectedBanCount, firstSide));
 }
 
 function cycleCreateSequence(index, side) {
+  const counts = countSequenceActions(customSequence, side);
+  const empty = customSequence[index]?.side !== side;
+  const armed = pendingBan?.index === index && pendingBan.side === side;
+  pendingBan = null;
+  if (empty && counts.pick === selectedTeamSize) {
+    if (counts.ban === selectedBanCount) {
+      showTransientNotice("Лимит ходов команды исчерпан");
+      return;
+    }
+    // A full pick row must not turn a single click into a ban.
+    if (!armed) {
+      pendingBan = { index, side };
+      return;
+    }
+  }
   customSequence = cycleSequenceCell(customSequence, index, side, {
     pickLimit: selectedTeamSize,
     banLimit: selectedBanCount
@@ -285,11 +325,12 @@ async function createDraft() {
 
   try {
     const availableHeroes = await loadHeroCatalog();
+    if (!button.isConnected) return;
     const customRules = currentCustomRules();
     const firstMove = resolveLocalFirstSide(selectedFirstMove);
     const rules = buildRules("standard", selectedTimer, { ...customRules, firstSide: firstMove });
     if (createMode === "solo") {
-      room = createLocalRoom(rules);
+      room = createLocalRoom(rules, TEAM_NAMES);
       room.heroes = availableHeroes;
       sessionStorage.setItem(SOLO_KEY, JSON.stringify(room));
       history.pushState({}, "", "/draft/solo");
@@ -300,12 +341,13 @@ async function createDraft() {
     const response = await fetch("/draft/api/rooms", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ presetId: "standard", timerSeconds: selectedTimer, firstMove: selectedFirstMove, customRules })
+      body: JSON.stringify({ presetId: "standard", timerSeconds: selectedTimer, firstMove: selectedFirstMove, customRules, teamNames: TEAM_NAMES })
     });
     const payload = await safeJson(response);
     if (!response.ok) {
       throw new Error(payload?.error || "Не удалось создать комнату");
     }
+    if (!button.isConnected) return;
     const code = payload.roomCode;
     sessionStorage.setItem(`${SEAT_KEY_PREFIX}${code}`, JSON.stringify({ role: "host", token: payload.hostToken }));
     sessionStorage.setItem(`${INVITE_KEY_PREFIX}${code}`, payload.guestToken);
@@ -413,55 +455,82 @@ function normalizeSafeDraftHeroImage(value) {
 }
 
 function renderLoadingRoom() {
-  app.innerHTML = `
-    ${renderBrand()}
-    <section class="panel message-panel">
-      <p class="eyebrow">Подключение</p>
-      <h1 style="font-size:clamp(30px,5vw,52px)">Подключаем драфт…</h1>
-      <p class="create-lead">Получаем актуальное состояние комнаты.</p>
-    </section>
-  `;
+  app.innerHTML = '<section class="panel message-panel"><h1>Подключаем драфт…</h1></section>';
+}
+
+function captainSide() {
+  return seat.role === "host" ? "A" : seat.role === "guest" ? "B" : null;
 }
 
 function renderLobby() {
-  const ownSide = seat.role === "host" ? "A" : seat.role === "guest" ? "B" : null;
-  const ready = room.ready || { A: false, B: false };
-  const presence = room.presence || { A: false, B: false };
-  const lobbyTeam = (side) => {
+  const editing = document.activeElement?.matches("[data-team-name]");
+  const cursor = editing && document.activeElement.selectionStart;
+  const ownSide = captainSide();
+  const ready = room.ready || {};
+  const presence = room.presence || {};
+  const lobbyTeam = side => {
     const isOwn = ownSide === side;
-    const connectedLabel = presence[side] ? (isOwn ? "Вы в комнате" : "Игрок подключён") : "Ожидаем игрока";
-    const nameControl = !isOwn
-      ? `<h2 class="lobby-team-name">${escapeHtml(room.teamNames[side])}</h2>`
-      : `<label class="lobby-name-field"><span>Название команды</span><input data-team-name="${side}" maxlength="${MAX_TEAM_NAME_LENGTH}" value="${escapeAttr(room.teamNames[side])}" autocomplete="off" ${ready[side] ? "disabled" : ""} /></label>`;
-    return `
-      <section class="lobby-team team-${side.toLowerCase()} ${isOwn ? "lobby-team--own" : ""}">
-        <div class="lobby-team__header"><span class="team-side">${teamLabel(side)}</span><span class="lobby-presence ${presence[side] ? "online" : ""}"><i aria-hidden="true"></i>${connectedLabel}</span></div>
-        ${nameControl}
-        <div class="lobby-team__footer">
-          <span class="ready-status ${ready[side] ? "ready" : ""}"><i aria-hidden="true"></i>${ready[side] ? "Готово" : "Ожидаем готовность"}</span>
-          ${isOwn && !ready[side] ? `<button type="button" class="primary-button" id="ready-up">Готов</button>` : ""}
-        </div>
-      </section>
-    `;
+    const online = isOwn ? connected : presence[side];
+    const label = online ? (isOwn ? "Вы в комнате" : "Игрок подключён") : "Ожидаем игрока";
+    const nameControl = isOwn && !ready[side]
+      ? `<label class="name-field">${icon("edit")}<input data-team-name="${side}" aria-label="Название команды"
+          maxlength="${MAX_TEAM_NAME_LENGTH}" value="${escapeAttr(nameDraft ?? room.teamNames[side])}" autocomplete="off" /></label>`
+      : `<strong>${teamName(side)}</strong>`;
+    return `<section class="tower lobby-team team-${side}">
+      <span class="presence ${online ? "online" : ""}">${label}</span>
+      <div>${teamBadge(side)}${nameControl}
+      ${isOwn && !ready[side]
+        ? `<button type="button" class="primary-button" id="ready-up" ${connected && !readyAfterRename ? "" : "disabled"}>Я готов</button>`
+        : `<span class="ready ${ready[side] ? "online" : ""}">${ready[side] ? icon("pick") + "Готов" : "Не готов"}</span>`}
+      </div>
+    </section>`;
   };
-  const firstSide = teamLabel(room.rules.firstSide);
+  const { teamSize, timerSeconds, sequence } = room.rules;
   app.innerHTML = `
-    ${renderBrand()}
-    <section class="lobby-shell">
-      <div class="lobby-status"><i aria-hidden="true"></i>Ожидание игроков</div>
-      <h1 class="lobby-title"><span class="team-a">${escapeHtml(room.teamNames.A)}</span><em>VS</em><span class="team-b">${escapeHtml(room.teamNames.B)}</span></h1>
-      ${ownSide === "A" ? `<button class="opponent-link" id="copy-opponent" type="button">${COPY_ICON}<span>Ссылка сопернику</span></button>` : ""}
-      <div class="lobby-meta"><span>${room.rules.teamSize}v${room.rules.teamSize}</span><span>${formatRoomBans(room.rules)}</span><span>${room.rules.timerSeconds}с таймер</span><span>Первый ход: ${firstSide}</span></div>
-      ${lastError ? `<div class="error-box">${escapeHtml(lastError)}</div>` : ""}
-      <div class="lobby-teams">${lobbyTeam("A")}${lobbyTeam("B")}</div>
+    <div class="titlebar">
+      <h1>Комната драфта</h1>
+      ${ownSide === "A" ? `<button class="secondary-button" id="copy-opponent" type="button">${COPY_ICON}Ссылка сопернику</button>` : ""}
+    </div>
+    ${lastError ? `<div class="error-box">${escapeHtml(lastError)}</div>` : ""}
+    <div class="teams">${SIDES.map(lobbyTeam).join("")}</div>
+    <section class="panel padded plan">
+      <div class="heading"><h2>${icon("order")}Порядок ходов</h2>
+      <span>${teamSize}×${teamSize} · ${formatRoomBans(room.rules)} · ${timerSeconds} с на ход</span></div>
+      ${turnStrip(sequence)}
     </section>
   `;
-  app.querySelector("#ready-up")?.addEventListener("click", () => sendRoomMessage({ type: "ready", expectedVersion: room.version }));
-  app.querySelector("[data-team-name]")?.addEventListener("change", (event) => {
-    const input = event.target;
-    sendRoomMessage({ type: "team-name", expectedVersion: room.version, name: input.value.slice(0, MAX_TEAM_NAME_LENGTH) });
+  const input = app.querySelector("[data-team-name]");
+  input?.addEventListener("input", () => { nameDraft = input.value.slice(0, MAX_TEAM_NAME_LENGTH); });
+  input?.addEventListener("change", () => saveTeamName(false));
+  input?.addEventListener("keydown", event => {
+    if (event.key === "Enter") input.blur();
   });
+  if (input && editing) {
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(cursor, cursor);
+  }
+  app.querySelector("#ready-up")?.addEventListener("click", () => saveTeamName(true));
   app.querySelector("#copy-opponent")?.addEventListener("click", () => void copyOpponentLink());
+}
+
+// Rename and ready are separate versioned writes. Wait for the accepted name before ready.
+function saveTeamName(ready) {
+  const side = captainSide();
+  if (!connected || !side || room.ready?.[side]) return;
+  const name = nameDraft?.trim() || room.teamNames[side];
+  if (name !== room.teamNames[side]) {
+    readyAfterRename = ready;
+    if (ready) app.querySelector("#ready-up").disabled = true;
+    if (!renameInFlight) {
+      renameInFlight = true;
+      sendRoomMessage({ type: "team-name", expectedVersion: room.version, name });
+    }
+  } else if (ready) {
+    readyAfterRename = false;
+    sendRoomMessage({ type: "ready", expectedVersion: room.version });
+  } else {
+    nameDraft = null;
+  }
 }
 
 function formatRoomBans(rules) {
@@ -474,81 +543,44 @@ function formatRoomBans(rules) {
 }
 
 function renderRoom() {
-  if (!room) {
-    renderLoadingRoom();
-    return;
-  }
-  if (room.status === "waiting") {
-    renderLobby();
-    return;
-  }
+  if (!room) return renderLoadingRoom();
+  if (room.status === "waiting") return renderLobby();
   if (room.status === "completed") {
     stopTimer();
+    renderCompleted();
+    return;
   }
 
   const step = currentStep(room);
   const canAct = canCurrentSeatAct(step);
   const roomHeroes = currentRoomHeroes();
   const selectedHero = selectedHeroId ? findRoomHero(selectedHeroId) : null;
-  const timerText = formatTimer(room);
-  const roleLabel = runtimeMode === "solo" ? "Соло" : seat.role === "host" ? teamLabel("A") : seat.role === "guest" ? teamLabel("B") : "Зритель";
-  const activeSide = step?.side || null;
-  const actionText = step?.action === "ban" ? "БАН" : step?.action === "pick" ? "ПИК" : "ЗАВЕРШЕНО";
-  const showHeroes = room.status !== "completed";
-
+  const role = runtimeMode === "solo" ? "Соло" : !connected ? "Нет связи"
+    : !captainSide() ? "Зритель" : canAct ? "Ваш ход" : "Ход соперника";
   app.innerHTML = `
-    <div class="room-view">
-      ${renderBrand()}
-      ${room.status === "drafting" ? `<div class="draft-rotate-notice" role="status">
-        <div class="draft-rotate-notice__icon" aria-hidden="true">
-          <svg viewBox="0 0 48 48" fill="none"><rect x="15" y="7" width="18" height="34" rx="3" stroke="currentColor" stroke-width="2.5"/><path d="M20 12h8M23 36h2" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><path d="M7 20c1.7-5 6.1-8.5 11.4-9.1M7 20l-.8-5.7M7 20l5.5-.6M41 28c-1.7 5-6.1 8.5-11.4 9.1M41 28l.8 5.7M41 28l-5.5.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </div>
-        <p class="eyebrow">Драфт идёт</p>
-        <h2>Поверните телефон</h2>
-      </div>` : ""}
-      <div class="room-shell">
-      ${lastError ? `<div class="error-box">${escapeHtml(lastError)}</div>` : ""}
-      <div class="room-topbar">
-        <div class="room-meta">
-          ${runtimeMode === "online" ? `<span class="connection-dot ${connected ? "connected" : ""}" aria-hidden="true"></span>` : ""}
-          <span class="room-team-name room-team-name--a team-a">${escapeHtml(room.teamNames.A)}</span>
-          <span class="room-role">${roleLabel}</span>
-        </div>
-        <div class="turn-center">
-          <span class="turn-label ${activeSide === "A" ? "team-a" : activeSide === "B" ? "team-b" : ""}">${activeSide ? `${escapeHtml(room.teamNames[activeSide])} — ${actionText}` : actionText}</span>
-          <span class="timer" id="draft-timer">${timerText}</span>
-        </div>
-        <span class="mobile-room-mode">${escapeHtml(roleLabel)}</span>
-        <div class="room-actions">
-          <span class="room-team-name room-team-name--b team-b">${escapeHtml(room.teamNames.B)}</span>
-          ${runtimeMode === "online" && seat.role === "host" ? `<button class="opponent-link opponent-link--compact" id="copy-opponent" type="button">${COPY_ICON}<span>Ссылка сопернику</span></button>` : ""}
-          ${runtimeMode === "online" ? `<button class="secondary-button" id="copy-watch" type="button">Ссылка зрителю</button>` : ""}
-        </div>
+    ${lastError ? `<div class="error-box">${escapeHtml(lastError)}</div>` : ""}
+    <div class="arena">
+      ${renderTeamPanel("A")}
+      <div class="panel turn team-${step.side}">
+        <div>Ход ${room.currentStep + 1} / ${room.rules.sequence.length}<small>${role}</small></div>
+        <div class="clock"><strong role="timer" id="draft-timer">${formatTimer(room)}</strong>
+          <span>${teamName(step.side)} · ${step.action === "ban" ? "Бан" : "Пик"}</span></div>
+        ${runtimeMode === "online" ? `<button class="secondary-button" id="copy-watch" type="button">${COPY_ICON}Пригласить зрителей</button>` : ""}
       </div>
-
-      <div class="mobile-compositions">
-        ${renderMobileTeam("A")}
-        ${renderMobileTeam("B")}
-      </div>
-
-      <div class="draft-layout">
-        ${renderTeamPanel("A")}
-        <section class="draft-center-column">
-          <section class="panel hero-panel">
-            ${showHeroes ? `<div class="hero-grid">
-              ${roomHeroes.map((hero) => renderHeroCard(hero, canAct)).join("")}
-            </div>` : `<div class="hero-complete-state"><span class="hero-complete-state__mark">✓</span><strong>Драфт завершён</strong><span>Пики и баны показаны по сторонам</span></div>`}
-            ${room.status === "completed" ? renderCompletedActions("mobile-side") : renderActionBar(selectedHero, step, canAct, "mobile-side")}
-          </section>
-          ${renderLiveSequence()}
-          ${room.status === "completed" ? renderCompletedActions("desktop") : renderActionBar(selectedHero, step, canAct, "desktop")}
-        </section>
-        ${renderTeamPanel("B")}
-      </div>
-      </div>
+      <section class="panel hero-panel team-${step.side}">
+        <div class="heading"><h2>Герои <small id="found"></small></h2>
+          <label class="search">${icon("search")}<input type="search" aria-label="Поиск героя" placeholder="Поиск героя" value="${escapeAttr(query)}" autocomplete="off"></label>
+        </div>
+        <div class="hero-grid">
+          ${roomHeroes.map((hero) => renderHeroCard(hero, canAct)).join("")}
+        </div>
+        <p class="empty" hidden>Герои не найдены</p>
+      </section>
+      ${renderActionBar(selectedHero, step, canAct)}
+      ${renderTeamPanel("B")}
     </div>
+    <section class="panel timeline">${turnStrip(room.rules.sequence, room.currentStep)}</section>
   `;
-
   attachRoomEvents(canAct);
   attachImageFallbacks();
 }
@@ -556,74 +588,57 @@ function renderRoom() {
 function renderTeamPanel(side) {
   const picks = room.picks[side];
   const bans = room.bans[side];
-  const expectedBans = room.rules.sequence.filter((step) => step.action === "ban" && step.side === side).length;
-  const renderSlots = (items, count, kind) => Array.from({ length: count }, (_, index) => items[index] ? renderMiniHero(items[index], kind) : renderEmptySlot(kind)).join("");
+  const expectedBans = room.rules.sequence.filter(step => step.action === "ban" && step.side === side).length;
+  const step = currentStep(room);
+  const active = step?.side === side;
+  const slots = (items, count, kind) => Array.from({ length: count }, (_, index) => {
+    if (items[index]) return renderMiniHero(items[index], kind);
+    const now = active && step.action === kind && index === items.length;
+    return renderEmptySlot(kind, now);
+  }).join("");
   return `
-    <aside class="panel team-panel team-${side.toLowerCase()}">
-      <div class="team-heading">
-        <h2 class="team-name">${escapeHtml(room.teamNames[side])}</h2>
-        <span class="team-side" aria-label="Сторона ${teamLabel(side)}"><span class="team-side__full">${teamLabel(side)}</span><span class="team-side__short" aria-hidden="true">${teamLabel(side)}</span></span>
-      </div>
-      <div class="team-block">
-        <h3>Пики</h3>
-        <div class="mini-list mini-list--slots">
-          ${renderSlots(picks, room.rules.teamSize, "pick")}
-        </div>
-      </div>
-      <div class="team-block">
-        <h3>Баны</h3>
-        <div class="mini-list mini-list--slots">
-          ${renderSlots(bans, expectedBans, "ban")}
-        </div>
-      </div>
+    <aside class="panel roster team-${side} ${active ? "active" : ""}">
+      <div class="team-heading">${teamBadge(side)}<h2>${teamName(side)}</h2><small>${picks.length}/${room.rules.teamSize}</small></div>
+      <div class="picks" style="--size:${room.rules.teamSize}">${slots(picks, room.rules.teamSize, "pick")}</div>
+      ${expectedBans ? `<div class="bans"><small>Баны</small>${slots(bans, expectedBans, "ban")}</div>` : ""}
     </aside>
   `;
 }
 
-function renderMobileTeam(side) {
-  const picks = room.picks[side].map((id) => findRoomHero(id)?.name || id).join(", ") || "пиков нет";
-  const bans = room.bans[side].map((id) => findRoomHero(id)?.name || id).join(", ") || "банов нет";
-  return `<div class="mobile-team-summary"><strong>${escapeHtml(room.teamNames[side])}</strong><span>${escapeHtml(picks)} · ${escapeHtml(bans)}</span></div>`;
-}
-
-function renderMiniHero(heroId, kind = "pick") {
+function renderMiniHero(heroId, kind) {
   const hero = findRoomHero(heroId);
   if (!hero) return "";
-  return `<div class="mini-hero mini-hero--${kind}" title="${escapeAttr(hero.name)}"><img ${draftHeroImageAttributes(hero)} src="${escapeAttr(hero.image)}" alt="" width="54" height="54" loading="lazy" /><span class="sr-only">${escapeHtml(hero.name)}</span></div>`;
+  return `<div class="slot ${kind}" title="${escapeAttr(hero.name)}"><img ${draftHeroImageAttributes(hero)} src="${escapeAttr(hero.image)}" alt="" /><span>${escapeHtml(hero.name)}</span></div>`;
 }
 
-function renderEmptySlot(kind = "pick") {
-  return `<div class="empty-slot empty-slot--${kind}" aria-label="Свободный слот"><span aria-hidden="true"></span></div>`;
+function renderEmptySlot(kind, now) {
+  const selectedHero = now && selectedHeroId ? findRoomHero(selectedHeroId) : null;
+  const content = selectedHero ? selectedPortrait(selectedHero) : icon(kind === "ban" ? "ban" : "plus");
+  return `<div class="slot ${kind} empty-slot ${now ? "now" : ""}">${content}</div>`;
+}
+
+function selectedPortrait(selectedHero) {
+  return `<img ${draftHeroImageAttributes(selectedHero)} src="${escapeAttr(selectedHero.image)}" alt="${escapeAttr(selectedHero.name)}" />`;
 }
 
 function renderHeroCard(hero, canAct) {
-  const state = heroUsageState(hero.id);
-  const used = state !== "available";
+  const used = heroUsageState(hero.id);
   const selected = hero.id === selectedHeroId;
-  const step = currentStep(room);
-  const quotaAvailable = stepHasCapacity(step);
-  const disabled = used || !canAct || room.status !== "drafting" || !quotaAvailable;
-  const stateLabel = state === "banned" ? "БАН" : state === "picked-a" ? "A" : state === "picked-b" ? "B" : "";
-  return `
-    <button
-      class="hero-card ${selected ? "selected" : ""} ${used ? "used" : ""}"
-      type="button"
-      data-hero="${escapeAttr(hero.id)}"
-      ${disabled ? "disabled" : ""}
-      aria-label="${escapeAttr(hero.name)}${stateLabel ? ` — ${stateLabel}` : ""}"
-    >
-      <img ${draftHeroImageAttributes(hero)} src="${escapeAttr(hero.image)}" alt="" width="192" height="224" loading="lazy" decoding="async" />
-      ${stateLabel ? `<span class="hero-state ${state}">${stateLabel}</span>` : ""}
+  const stateLabel = used ? ` — ${teamName(used.side)}, ${used.action === "ban" ? "Бан" : "Пик"}` : "";
+  return `<button class="hero-card ${used ? "used" : ""}" type="button" data-hero="${escapeAttr(hero.id)}"
+      ${used || !canAct ? "disabled" : ""} aria-pressed="${selected}" aria-label="${escapeAttr(hero.name)}${stateLabel}">
+      <img ${draftHeroImageAttributes(hero)} src="${escapeAttr(hero.image)}" alt="" decoding="async" />
+      ${used ? `<span class="hero-state team-${used.side}">${icon(used.action)}${icon(used.side)}</span>` : ""}
       <span class="hero-name">${escapeHtml(hero.name)}</span>
-    </button>
-  `;
+    </button>`;
 }
 
 function heroUsageState(heroId) {
-  if (room.bans.A.includes(heroId) || room.bans.B.includes(heroId)) return "banned";
-  if (room.picks.A.includes(heroId)) return "picked-a";
-  if (room.picks.B.includes(heroId)) return "picked-b";
-  return "available";
+  for (const side of SIDES) {
+    if (room.bans[side].includes(heroId)) return { side, action: "ban" };
+    if (room.picks[side].includes(heroId)) return { side, action: "pick" };
+  }
+  return null;
 }
 
 function currentRoomHeroes() {
@@ -657,88 +672,79 @@ function stepHasCapacity(step) {
   return items.length < limit;
 }
 
-function renderLiveSequence() {
-  const sequence = room.rules.sequence;
-  return `
-    <section class="sequence-editor sequence-editor--live" aria-label="Последовательность пиков и банов">
-      <div class="sequence-editor__header"><span>Последовательность пиков и банов</span><span class="sequence-editor__hint">${room.status === "completed" ? "Завершено" : `Шаг ${room.currentStep + 1} из ${sequence.length}`}</span></div>
-      <div class="sequence-editor__scroll">
-        <div class="sequence-editor__grid" style="--sequence-length:${sequence.length}">
-          <div class="sequence-track sequence-track--numbers sequence-track--live"><span></span>${sequence.map((_, index) => `<span>${index + 1}</span>`).join("")}</div>
-          ${renderLiveSequenceTrack("A")}
-          ${renderLiveSequenceTrack("B")}
-        </div>
-      </div>
-    </section>
-  `;
+function renderActionBar(selectedHero, step, canAct) {
+  const action = step.action === "ban" ? "Забанить" : "Выбрать";
+  const waiting = seat.role === "spectator" ? "Режим зрителя" : "Ход другой команды";
+  return `<button type="button" class="primary-button confirm team-${step.side}" data-confirm-action
+      ${!canAct || !selectedHero ? "disabled" : ""}>
+      ${icon(step.action)}<span>${canAct ? `${action} ${selectedHero ? escapeHtml(selectedHero.name) : "героя"}` : waiting}</span>
+    </button>`;
 }
 
-function renderLiveSequenceTrack(side) {
-  return `<div class="sequence-track sequence-track--${side.toLowerCase()} sequence-track--live"><span class="sequence-track__label">${teamLabel(side)}</span>${room.rules.sequence.map((step, index) => {
-    const active = step.side === side;
-    const state = active ? step.action : "empty";
-    const classes = ["sequence-editor-step", "sequence-editor-step--live", state];
-    if (index < room.currentStep) classes.push("done");
-    if (index === room.currentStep && room.status === "drafting") classes.push("current");
-    const symbol = state === "ban" ? "×" : state === "pick" ? "✓" : "";
-    const label = active ? `${step.action === "ban" ? "Бан" : "Пик"}, ${teamLabel(side)}, шаг ${index + 1}` : `Пусто, шаг ${index + 1}`;
-    return `<span class="${classes.join(" ")}" role="img" aria-label="${label}"><span aria-hidden="true">${symbol}</span></span>`;
-  }).join("")}</div>`;
-}
-
-function renderActionBar(selectedHero, step, canAct, variant = "default") {
-  const action = step?.action === "ban" ? "ЗАБАНИТЬ" : "ВЫБРАТЬ";
-  const buttonLabel = variant === "mobile-side"
-    ? (step?.action === "ban" ? "БАН" : "ПИК")
-    : selectedHero ? `${action} ${escapeHtml(selectedHero.name)}` : action;
-  const unavailableReason = !step
-      ? "Нет активного хода"
-      : !canAct
-        ? seat.role === "spectator" ? "Режим зрителя" : "Сейчас ход другой команды"
-        : !stepHasCapacity(step)
-          ? step.action === "ban" ? "Лимит банов уже исчерпан" : "Лимит пиков уже исчерпан"
-        : "Выберите героя";
-  return `
-    <div class="action-bar action-bar--${variant}">
-      <div class="selected-summary">
-        ${selectedHero ? `<img ${draftHeroImageAttributes(selectedHero)} src="${escapeAttr(selectedHero.image)}" alt="" width="46" height="46" /><div><strong>${escapeHtml(selectedHero.name)}</strong><br /><span>${step?.action === "ban" ? "Будет забанен" : "Будет выбран"}</span></div>` : `<span>${escapeHtml(unavailableReason)}</span>`}
-      </div>
-      <button id="${variant === "mobile-side" ? "confirm-action-mobile" : "confirm-action"}" data-confirm-action class="confirm-button" type="button" aria-label="${escapeAttr(selectedHero ? `${action} ${selectedHero.name}` : unavailableReason)}" ${!selectedHero || !canAct ? "disabled" : ""}>${buttonLabel}</button>
-    </div>
+function renderCompleted() {
+  const offsets = { pick: { A: 0, B: 0 }, ban: { A: 0, B: 0 } };
+  const recap = room.rules.sequence.map(({ action, side }, index) => {
+    const heroId = room[action === "pick" ? "picks" : "bans"][side][offsets[action][side]++];
+    return `<li class="team-${side}">${renderMiniHero(heroId, action)}
+      <span>${icon(action)} ${index + 1}</span></li>`;
+  }).join("");
+  app.innerHTML = `
+    <div class="titlebar"><h1>Драфт завершён</h1>
+      <button type="button" class="primary-button" data-restart-draft>${icon("reset")}Новый драфт</button></div>
+    <div class="teams results">${SIDES.map(renderTeamPanel).join("")}</div>
+    <section class="panel padded"><h2>${icon("order")}Все ходы</h2><ol class="recap">${recap}</ol></section>
   `;
-}
-
-function renderCompletedActions(variant = "default") {
-  return `
-    <div class="action-bar action-bar--${variant}">
-      <div class="selected-summary"><strong>Драфт завершён</strong></div>
-      <button id="${variant === "mobile-side" ? "restart-draft-mobile" : "restart-draft"}" data-restart-draft class="confirm-button" type="button">Новый драфт</button>
-    </div>
-  `;
+  attachImageFallbacks();
+  app.querySelector("[data-restart-draft]").addEventListener("click", () => {
+    if (runtimeMode === "solo") sessionStorage.removeItem(SOLO_KEY);
+    editorOpen = false;
+    navigate("/draft");
+  });
 }
 
 function attachRoomEvents(canAct) {
-  app.querySelectorAll("[data-hero]").forEach((button) => {
+  const cards = app.querySelectorAll("[data-hero]");
+  const search = app.querySelector(".search input");
+  const confirm = app.querySelector("[data-confirm-action]");
+  const filter = () => {
+    const term = query.toLowerCase().trim();
+    let count = 0;
+    for (const card of cards) {
+      card.hidden = !card.querySelector(".hero-name").textContent.toLowerCase().includes(term);
+      if (!card.hidden) count++;
+    }
+    app.querySelector("#found").textContent = count;
+    app.querySelector(".empty").hidden = count > 0;
+  };
+  search.addEventListener("input", () => {
+    query = search.value;
+    filter();
+  });
+  filter();
+  for (const button of cards) {
     button.addEventListener("click", () => {
       if (!canAct || button.disabled) return;
+      app.querySelector('.hero-card[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
       selectedHeroId = button.dataset.hero;
-      renderRoom();
+      button.setAttribute("aria-pressed", "true");
+      const hero = findRoomHero(selectedHeroId);
+      const slot = app.querySelector(".slot.now");
+      slot.innerHTML = selectedPortrait(hero);
+      attachImageFallbacks(slot);
+      const step = currentStep(room);
+      confirm.querySelector("span").textContent = `${step.action === "ban" ? "Забанить" : "Выбрать"} ${hero.name}`;
+      confirm.disabled = false;
     });
+  }
+  confirm.addEventListener("click", () => void confirmAction());
+  app.querySelector("#copy-watch")?.addEventListener("click", () => {
+    void copyText(`${location.origin}/draft/${roomCode}`, "Ссылка зрителя скопирована");
   });
-
-  app.querySelectorAll("[data-confirm-action]").forEach((button) => {
-    button.addEventListener("click", () => void confirmAction());
-  });
-  app.querySelector("#copy-opponent")?.addEventListener("click", () => void copyOpponentLink());
-  app.querySelector("#copy-watch")?.addEventListener("click", () => void copyText(`${location.origin}/draft/${roomCode}`, "Ссылка зрителя скопирована"));
-  app.querySelectorAll("[data-restart-draft]").forEach((button) => button.addEventListener("click", () => {
-    if (runtimeMode === "solo") sessionStorage.removeItem(SOLO_KEY);
-    navigate("/draft");
-  }));
 }
 
 async function confirmAction() {
-  if (!selectedHeroId || !room) return;
+  if (!selectedHeroId || !room || !canCurrentSeatAct(currentStep(room))) return;
+  query = "";
   if (runtimeMode === "solo") {
     room = applyLocalAction(room, selectedHeroId);
     selectedHeroId = null;
@@ -766,9 +772,8 @@ function sendRoomMessage(message) {
 }
 
 function canCurrentSeatAct(step) {
-  if (!step || room.status !== "drafting") return false;
-  if (runtimeMode === "solo") return true;
-  return (step.side === "A" && seat.role === "host") || (step.side === "B" && seat.role === "guest");
+  if (!step || room.status !== "drafting" || !stepHasCapacity(step)) return false;
+  return runtimeMode === "solo" || (connected && step.side === captainSide());
 }
 
 function connectRoom() {
@@ -776,7 +781,8 @@ function connectRoom() {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   socket = new WebSocket(`${protocol}//${location.host}/draft/ws/${encodeURIComponent(roomCode)}`);
 
-  socket.addEventListener("open", () => {
+  socket.addEventListener("open", (event) => {
+    if (event.target !== socket) return;
     connected = true;
     reconnectAttempt = 0;
     lastError = "";
@@ -785,6 +791,7 @@ function connectRoom() {
   });
 
   socket.addEventListener("message", (event) => {
+    if (event.target !== socket) return;
     let message;
     try {
       message = JSON.parse(event.data);
@@ -793,8 +800,19 @@ function connectRoom() {
     }
     if (message.type === "state" && message.room) {
       if (!room || message.room.version >= room.version) {
+        if (room?.currentStep !== message.room.currentStep) {
+          selectedHeroId = null;
+          query = "";
+        }
         room = message.room;
-        selectedHeroId = null;
+        const side = captainSide();
+        if (side && room.status === "waiting" && renameInFlight) {
+          renameInFlight = false;
+          const accepted = nameDraft?.trim() === room.teamNames[side];
+          if (accepted) nameDraft = null;
+          if (accepted && readyAfterRename) saveTeamName(true);
+          readyAfterRename = false;
+        }
         deadlineSentVersion = null;
         lastError = "";
         renderRoom();
@@ -803,6 +821,8 @@ function connectRoom() {
       return;
     }
     if (message.type === "error") {
+      readyAfterRename = false;
+      renameInFlight = false;
       lastError = message.error || "Действие отклонено";
       if (message.room && (!room || message.room.version >= room.version)) room = message.room;
       renderRoom();
@@ -810,7 +830,10 @@ function connectRoom() {
   });
 
   socket.addEventListener("close", (event) => {
+    if (event.target !== socket) return;
     connected = false;
+    readyAfterRename = false;
+    renameInFlight = false;
     if (event.code === 4404) {
       lastError = "Драфт больше не существует";
       renderExpiredRoom();
@@ -830,8 +853,8 @@ function connectRoom() {
     scheduleReconnect();
   });
 
-  socket.addEventListener("error", () => {
-    connected = false;
+  socket.addEventListener("error", (event) => {
+    if (event.target === socket) connected = false;
   });
 }
 
@@ -924,11 +947,16 @@ function updateTimer() {
   }
   const remaining = Math.max(0, room.turnDeadlineAt - Date.now());
   const timer = document.querySelector("#draft-timer");
-  if (timer) timer.textContent = formatMilliseconds(remaining);
+  if (timer) {
+    timer.textContent = formatMilliseconds(remaining);
+    timer.classList.toggle("low", remaining <= 8000);
+  }
   if (remaining > 0 || deadlineSentVersion === room.version) return;
   deadlineSentVersion = room.version;
   if (runtimeMode === "solo") {
     room = applyLocalTimeout(room, currentRoomHeroes().map((hero) => hero.id));
+    selectedHeroId = null;
+    query = "";
     sessionStorage.setItem(SOLO_KEY, JSON.stringify(room));
     renderRoom();
     startTimer();
@@ -954,23 +982,21 @@ function formatMilliseconds(ms) {
 
 function renderExpiredRoom() {
   stopTimer();
-  app.innerHTML = `
-    ${renderBrand()}
-    <section class="panel message-panel">
-      <p class="eyebrow">Комната недоступна</p>
-      <h1 style="font-size:clamp(32px,6vw,56px)">Драфт больше не существует</h1>
-      <p class="create-lead">Комнаты временные и удаляются после завершения или простоя.</p>
-      <div class="message-actions"><a class="primary-button" style="display:inline-flex;align-items:center;text-decoration:none" href="/draft">Создать новый</a></div>
-    </section>
-  `;
+  app.innerHTML = `<section class="panel message-panel">
+    <h1>Драфт больше не существует</h1>
+    <p>Комнаты временные и удаляются после завершения или простоя.</p>
+    <a class="primary-button" href="/draft">Создать новый</a>
+  </section>`;
 }
 
 function renderNotFound() {
-  app.innerHTML = `${renderBrand()}<section class="panel message-panel"><h1 style="font-size:clamp(32px,6vw,56px)">Страница не найдена</h1><div class="message-actions"><a class="primary-button" style="display:inline-flex;align-items:center;text-decoration:none" href="/draft">К драфтам</a></div></section>`;
+  app.innerHTML = `<section class="panel message-panel">
+    <h1>Страница не найдена</h1><a class="primary-button" href="/draft">К драфтам</a>
+  </section>`;
 }
 
-function attachImageFallbacks() {
-  app.querySelectorAll("img[data-draft-hero-candidates]").forEach((image) => {
+function attachImageFallbacks(root = app) {
+  root.querySelectorAll("img[data-draft-hero-candidates]").forEach((image) => {
     image.addEventListener("error", () => {
       let candidates = [];
       try {

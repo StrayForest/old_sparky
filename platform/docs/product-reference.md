@@ -28,6 +28,25 @@ The site and [public Draft](adr/public-draft-without-advertising.md) serve no
 advertisements. Neither surface loads advertising scripts or asks visitors for
 advertising consent. Session cookies and request protections remain in use.
 
+## Standalone Draft
+
+The [public Draft tool](../apps/platform_draft/README.md) at `/draft` starts
+with Frost on the left and Rain on the right. Setup offers Standard and Solo.
+Expand the turn order to swap two numbered positions or edit a team's cells.
+Click an empty cell once for a pick or twice for a ban, within the row's
+quotas. Reset restores the template for the selected rules.
+
+In Standard mode the host copies the opposing captain's invitation in the
+lobby. Each captain can edit only their own name until confirming readiness.
+Both captains must be connected and ready to start. During a turn,
+«Пригласить зрителей» copies the public room URL without the captain's
+invitation fragment. Spectators cannot make selections. Solo controls both
+sides in one browser without invitation links.
+
+Select a hero and then confirm the current pick or ban. Completion shows
+the two lineups and every turn in order on the same screen. «Новый драфт»
+returns to setup. There is no separate result URL or result history.
+
 ## Account and access
 
 - Registration creates an ordinary active player flow and never grants admin

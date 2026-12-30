@@ -10,6 +10,8 @@ Standalone public Deadlock picks/bans tool for `https://old-sparky.com/draft`.
   same-host room WebSocket and the immutable hero CDN. Inline style
   attributes supply dynamic layout values.
 - Solo mode is browser-only.
+- [Draft controls and invitations](../../docs/product-reference.md#standalone-draft)
+  cover the setup, lobby, active turn and completed lineup.
 - Online mode uses Cloudflare Durable Objects plus WebSocket Hibernation.
 - Online rooms start in a waiting lobby. Each captain claims a seat, may rename
   that team, and must press Ready; drafting starts only after both connected
@@ -27,6 +29,11 @@ Standalone public Deadlock picks/bans tool for `https://old-sparky.com/draft`.
 - Active room storage exists only so hibernated WebSockets can resume; it is deleted when a room completes or expires.
 
 ## Hero media
+
+The Frost and Rain cityscapes are same-origin static assets. Keep
+`public/frost.webp` and `public/rain.webp` in the file list in
+`build-assets.mjs` so both are included in the Draft release bundle
+under `dist/draft/`. They are separate from the hero roster and R2 prefix.
 
 The browser reads immutable optimized hero thumbnails from:
 

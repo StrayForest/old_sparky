@@ -9,33 +9,46 @@ const workerSource = await readFile(new URL("../worker.js", import.meta.url), "u
 const buildSource = await readFile(new URL("../build-assets.mjs", import.meta.url), "utf8");
 const createSource = appSource.slice(appSource.indexOf("function renderCreate()"), appSource.indexOf("function resetCreateSequence()"));
 const sequenceSource = appSource.slice(appSource.indexOf("function renderSequenceEditor()"), appSource.indexOf("function renderCreate()"));
-const liveSequenceSource = appSource.slice(appSource.indexOf("function renderLiveSequence()"), appSource.indexOf("function renderActionBar("));
+const activeSource = appSource.slice(appSource.indexOf("function renderRoom()"), appSource.indexOf("function renderTeamPanel("));
+const resultsSource = appSource.slice(appSource.indexOf("function renderCompleted()"), appSource.indexOf("function attachRoomEvents("));
 
-test("create screen keeps the requested control order and default format order", () => {
+test("setup keeps the control order and offers the two room modes without name fields", () => {
   const labels = ["Формат", "Баны на команду", "Таймер хода", "Первый ход"];
-  const positions = labels.map((label) => createSource.indexOf(`field-title">${label}`));
+  const positions = labels.map((label) => createSource.indexOf(`field("${label}"`));
   assert.ok(positions.every((position) => position >= 0));
   assert.deepEqual([...positions].sort((left, right) => left - right), positions);
   assert.match(coreSource, /TEAM_SIZES = Object\.freeze\(\[6, 4, 2\]\)/u);
-  assert.doesNotMatch(createSource, /id="team-[ab]"/u);
+  assert.match(createSource, /Настройка драфта/u);
+  assert.match(createSource, /data-mode="online"[\s\S]*data-mode="solo"/u);
+  assert.doesNotMatch(createSource, /<input|data-team-name|<header/u);
 });
 
-test("sequence editor has unlabeled two-row cells with a three-state interaction", () => {
-  assert.doesNotMatch(sequenceSource, /Команда [12]/u);
+test("both locally built scenery files are same-origin WebPs and teams keep their identity in both modes", async () => {
+  assert.match(appSource, /TEAM_NAMES = Object\.freeze\(\{ A: "Frost", B: "Rain" \}\)/u);
+  assert.match(appSource, /teamNames: TEAM_NAMES/u);
+  assert.match(appSource, /createLocalRoom\(rules, TEAM_NAMES\)/u);
+  for (const name of ["frost.webp", "rain.webp"]) {
+    assert.ok(buildSource.includes(`"${name}"`));
+    assert.ok(stylesSource.includes(`url("/draft/${name}")`));
+    const data = await readFile(new URL(`../public/${name}`, import.meta.url));
+    assert.equal(data.toString("ascii", 0, 4), "RIFF");
+    assert.equal(data.toString("ascii", 8, 12), "WEBP");
+  }
+});
+
+test("order editor expands below the strip and supports swapping numbers, resetting and quota-aware cells", () => {
+  assert.match(createSource, /turnStrip\(sequence\)[\s\S]*editorOpen \? renderSequenceEditor/u);
+  assert.match(sequenceSource, /data-swap=/u);
+  assert.match(sequenceSource, /id="reset-order"/u);
+  assert.match(sequenceSource, /1 клик - пик, 2 клика - бан/u);
+  assert.doesNotMatch(sequenceSource, /Убрать пропуски/u);
   assert.match(sequenceSource, /data-sequence-side="\$\{side\}"/u);
+  assert.match(sequenceSource, /\$\{counts\.pick\}\/\$\{selectedTeamSize\}/u);
+  assert.match(sequenceSource, /\$\{counts\.ban\}\/\$\{selectedBanCount\}/u);
   assert.match(appSource, /cycleSequenceCell\(customSequence, index, side, \{/u);
   assert.match(appSource, /pickLimit: selectedTeamSize/u);
   assert.match(appSource, /banLimit: selectedBanCount/u);
-  assert.doesNotMatch(sequenceSource, /Серые ячейки/u);
-});
-
-test("create sequence shows pick and ban quotas after each editable row", () => {
-  assert.match(sequenceSource, /renderCreateSequenceCounters\(side\)/u);
-  assert.match(sequenceSource, /sequence-counter--pick/u);
-  assert.match(sequenceSource, /sequence-counter--ban/u);
-  assert.match(sequenceSource, /\$\{counts\.pick\}\/\$\{selectedTeamSize\}/u);
-  assert.match(sequenceSource, /\$\{counts\.ban\}\/\$\{selectedBanCount\}/u);
-  assert.match(stylesSource, /\.sequence-track--editable \{\s*grid-template-columns: repeat\(var\(--sequence-length\), 32px\) 42px 42px;/u);
+  assert.match(appSource, /pendingBan = \{ index, side \}/u);
 });
 
 test("create showcase markup and styles are removed", () => {
@@ -43,22 +56,21 @@ test("create showcase markup and styles are removed", () => {
   assert.doesNotMatch(stylesSource, /preview|Предпросмотр/u);
 });
 
-test("draft controls use team A/B labels and finite timers", () => {
-  assert.match(createSource, /data-first-move="A"[^>]*>\$\{teamLabel\("A"\)\}<\/button>/u);
-  assert.match(createSource, /data-first-move="B"[^>]*>\$\{teamLabel\("B"\)\}<\/button>/u);
+test("first move supports either team and random with finite timers", () => {
+  assert.match(createSource, /"first-move", \[\.\.\.SIDES, "random"\]/u);
   assert.doesNotMatch(createSource, /Выкл/u);
-  assert.match(appSource, /sequence-editor--live/u);
+  assert.match(createSource, /TIMER_SECONDS, selectedTimer/u);
   assert.doesNotMatch(appSource, /ROOM <strong>/u);
 });
 
-test("team names are limited to 15 characters and ready controls stay stable", () => {
+test("only captains edit their own name until ready and only the host invites an opponent", () => {
   assert.match(coreSource, /MAX_TEAM_NAME_LENGTH = 15/u);
   assert.match(appSource, /maxlength="\$\{MAX_TEAM_NAME_LENGTH\}"/u);
   assert.match(appSource, /input\.value\.slice\(0, MAX_TEAM_NAME_LENGTH\)/u);
-  assert.doesNotMatch(appSource, /maxlength="40"|slice\(0, 40\)/u);
   assert.match(appSource, /isOwn && !ready\[side\]/u);
-  assert.match(appSource, /ready\[side\] \? "disabled" : ""/u);
-  assert.match(stylesSource, /\.lobby-team__footer \{[\s\S]*min-height: 48px;/u);
+  assert.match(appSource, /accepted && readyAfterRename/u);
+  assert.match(appSource, /ownSide === "A" \? .*id="copy-opponent"/u);
+  assert.match(appSource, /#join=\$\{encodeURIComponent\(token\)\}/u);
 });
 
 test("stale room state is synchronized without the technical notice", () => {
@@ -67,41 +79,31 @@ test("stale room state is synchronized without the technical notice", () => {
   assert.match(workerSource, /this\.sendState\(ws, room\);/u);
 });
 
-test("live sequence frames the active column without quota counters", () => {
-  assert.doesNotMatch(liveSequenceSource, /sequence-counter/u);
-  assert.doesNotMatch(appSource, /slot-counter/u);
-  assert.match(stylesSource, /\.sequence-track--a \.sequence-editor-step--live\.current/u);
-  assert.match(stylesSource, /\.sequence-track--b \.sequence-editor-step--live\.current/u);
-  assert.match(stylesSource, /\.sequence-editor-step\.ban > span/u);
-  assert.match(stylesSource, /\.sequence-editor-step \{[\s\S]*padding: 0;/u);
-  assert.match(stylesSource, /\.sequence-counter--pick \{\s*color: var\(--secondary\);/u);
-  assert.match(stylesSource, /background: linear-gradient\(135deg, var\(--primary-deep\), var\(--primary\)\)/u);
+test("active online turn exposes only the public spectator link and highlights the current step", () => {
+  assert.match(activeSource, /runtimeMode === "online" \? .*id="copy-watch".*Пригласить зрителей/u);
+  assert.doesNotMatch(activeSource, /copy-opponent|data-restart-draft|renderCreate/u);
+  assert.ok(appSource.includes('copyText(`${location.origin}/draft/${roomCode}`, "Ссылка зрителя скопирована")'));
+  assert.match(activeSource, /turnStrip\(room.rules.sequence, room.currentStep\)/u);
+  assert.match(stylesSource, /\.turn-strip \[aria-current\]/u);
 });
 
-test("stateless result routes and link controls are removed", () => {
+test("completion shows both rosters and ordered turns, with one return to setup and no result link", () => {
+  assert.match(resultsSource, /SIDES.map\(renderTeamPanel\)/u);
+  assert.match(resultsSource, /room.rules.sequence.map/u);
+  assert.match(resultsSource, /data-restart-draft[\s\S]*Новый драфт[\s\S]*navigate\("\/draft"\)/u);
+  assert.doesNotMatch(resultsSource, /copyText|copy-watch|copy-opponent|<a /u);
   assert.doesNotMatch(appSource, /open-result|copy-result|encodeResult|decodeResult|\/draft\/result|#v2\./u);
   assert.doesNotMatch(coreSource, /encodeResult|decodeResult|makeResultPayload/u);
 });
 
-test("mobile draft has a rotate prompt and a dedicated side action control", () => {
-  assert.match(appSource, /draft-rotate-notice/u);
-  assert.doesNotMatch(appSource, /В горизонтальном режиме поле героев/u);
-  assert.doesNotMatch(appSource, /lobby-help|Отправь ссылку сопернику/u);
-  assert.doesNotMatch(appSource, /data-new-draft|mobile-new-draft|lobby-actions/u);
-  assert.match(appSource, /data-restart-draft/u);
-  assert.match(appSource, /confirm-action-mobile/u);
-  assert.match(appSource, /data-confirm-action/u);
-  assert.match(appSource, /team-side__short/u);
-  assert.match(appSource, /mini-hero mini-hero--\$\{kind\}/u);
-  assert.match(appSource, /empty-slot empty-slot--\$\{kind\}/u);
-  assert.doesNotMatch(appSource, /hero-search/u);
-  assert.match(appSource, /renderActionBar\(selectedHero, step, canAct, "mobile-side"\)/u);
-  assert.match(stylesSource, /max-width: 1024px\) and \(orientation: landscape\)/u);
-  assert.match(stylesSource, /\.lobby-title \{\s*flex-direction: column;/u);
-  assert.match(stylesSource, /\.hero-panel \.action-bar--mobile-side/u);
-  assert.match(stylesSource, /grid-template-columns: repeat\(auto-fill, minmax\(clamp\(40px, 8vw, 88px\), 1fr\)\)/u);
-  assert.match(stylesSource, /\.room-view \.sequence-editor--live/u);
-  assert.match(stylesSource, /max-width: 820px\) and \(orientation: portrait\)[\s\S]*?\.room-view \.sequence-editor--live \{\s*display: none;/u);
+test("desktop and portrait share a stable confirmation button, hero search and unscaled portraits", () => {
+  assert.equal(activeSource.match(/renderActionBar\(/gu).length, 1);
+  assert.match(activeSource, /type="search"/u);
+  assert.match(appSource, /confirm.addEventListener\("click", .*confirmAction\(\)/u);
+  assert.match(stylesSource, /\.confirm \{ width: 100%; height: 50px;/u);
+  assert.match(stylesSource, /max-width: 1050px[\s\S]*\.arena \.roster \{ grid-row: 2;/u);
+  assert.doesNotMatch(appSource, /draft-rotate-notice|confirm-action-mobile/u);
+  assert.doesNotMatch(stylesSource, /\bscale\(/u);
 });
 
 test("solo and online screens use the refreshed or room-pinned hero roster", () => {
@@ -125,7 +127,7 @@ test("release builds bind hero CDN URLs to the generated content digest", () => 
 test("hero images preserve ordered alternatives and stop after the placeholder", () => {
   const miniHeroSource = appSource.slice(appSource.indexOf("function renderMiniHero("), appSource.indexOf("function renderEmptySlot("));
   const heroCardSource = appSource.slice(appSource.indexOf("function renderHeroCard("), appSource.indexOf("function heroUsageState("));
-  const selectedSummarySource = appSource.slice(appSource.indexOf("function renderActionBar("), appSource.indexOf("function renderCompletedActions("));
+  const selectedSummarySource = appSource.slice(appSource.indexOf("function selectedPortrait("), appSource.indexOf("function renderHeroCard("));
   const fallbackSource = appSource.slice(appSource.indexOf("function draftHeroImageAttributes("), appSource.indexOf("function findRoomHero("));
   const imageHandlerSource = appSource.slice(appSource.indexOf("function attachImageFallbacks("), appSource.indexOf("function navigate("));
 
