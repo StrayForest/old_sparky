@@ -43,20 +43,24 @@ pointer. This exception expires on any binding change.
 Verify the [failed preflight marker](liveqa-runtime-preflight-diagnostics.md)
 from child `52717976876/1`, job `163160637942`, AUTO `52717639504` and
 successful backup `52717701874`. Require exactly one
-`runtime_preflight_provider_tree` failure before quiescence. Match the
-following successful Security attempts to their authenticated release ZIPs
-and source-bound release metadata. Keep artifact contents private.
+`runtime_preflight_provider_tree` failure before quiescence. Match each
+successful Security attempt to the production child that produced the
+authenticated release ZIP and its source-bound metadata. The candidate
+child failed preflight after publishing the ZIP. Keep artifact contents private.
 
-| Role | Source | Security attempt | Artifact ID | ZIP SHA-256 |
-| --- | --- | --- | --- | --- |
-| Failed candidate | `63b2c8c0d76519c738a9d2c629cb178305220ddc` | `52716392536/1` | `18227331137` | `b8dc25037b0d604c0212ec795841d9e31fa6997a2adb70d21cdb79bd52d5dd59` |
-| Current and active | `f8eedbd95c4807eda83e13f25cec26b3b0b6754b` | `52642119062/1` | `18194928136` | `62c2c39cb550abd6829f0e23a2643220c587f5701f67c01e49da4d46209edad4` |
-| Previous | `8c6dae45dcd00374552e821f1026824141f77a09` | `52633773472/1` | `18192371569` | `82c4ddb8d657f8fa75df4690dd24bf6aed0c0954aa12f2e216142e7d65339c27` |
+| Role | Source | Security attempt | Production child attempt | Artifact ID | ZIP SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| Failed candidate | `63b2c8c0d76519c738a9d2c629cb178305220ddc` | `52716392536/1` | `52717976876/1` | `18227331137` | `b8dc25037b0d604c0212ec795841d9e31fa6997a2adb70d21cdb79bd52d5dd59` |
+| Current and active | `f8eedbd95c4807eda83e13f25cec26b3b0b6754b` | `52640628009/1` | `52642119062/1` | `18194928136` | `62c2c39cb550abd6829f0e23a2643220c587f5701f67c01e49da4d46209edad4` |
+| Previous | `8c6dae45dcd00374552e821f1026824141f77a09` | `52631711539/1` | `52633773472/1` | `18192371569` | `82c4ddb8d657f8fa75df4690dd24bf6aed0c0954aa12f2e216142e7d65339c27` |
 
 Require all three `liveqa-runtime/runtime-manifest.json` SHA-256 values to
 equal `1832525c2ae98adade9a22abc120d9a96569ba098231e163d5fa0f3a8fa6f19d`.
-Match the 808 engine files, package lock and 18 declared aliases against
-the shared provider `9eff2ad90050888577625555c95440a3f310eed9`. Confirm
+The shared provider `9eff2ad90050888577625555c95440a3f310eed9` owns an older
+suite. Require its installed `runtime/runtime-manifest.json` SHA-256 to equal
+`920db5d7433fd7e3cee0fee166b8302e4886aca00132da6c65621acb4fc95fe5`.
+Only `suite_files` and `suite_tree_sha256` differ. Match all 808 engine
+files, the package lock and 18 declared aliases across all four manifests. Confirm
 the marker is the only delta, a root-owned regular file with one link,
 mode `0644`, size zero and identical mtime and ctime of
 `1798619418958945910` ns. Verify the current release's lock executor

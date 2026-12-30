@@ -24,6 +24,7 @@ RELEASES = {
 }
 ACTIVE_MANIFEST_SHA = "a787404ca850c86dbf7c8f6bb8689a35a0db3886e028862701e9f3969943b2ce"
 RUNTIME_SHA = "1832525c2ae98adade9a22abc120d9a96569ba098231e163d5fa0f3a8fa6f19d"
+PROVIDER_RUNTIME_SHA = "920db5d7433fd7e3cee0fee166b8302e4886aca00132da6c65621acb4fc95fe5"
 ENGINE_SHA = "328ea6ad1b912682e475faaf1070ad64558df089cca81d3fc4c8c6db7da0cc02"
 TREE_SHA = {
     PREVIOUS: "217410ff40de74e42dbf6fb170fbbe942bb8d72f6595390a110b93427ec06d30",
@@ -164,7 +165,8 @@ def _validate(installer: ModuleType, *, moved: bool) -> None:
     installer._validate_payload(active, app_dir=installer.APP_DIR, validate_provider=moved)
     for source in (CURRENT, PREVIOUS, PROVIDER):
         root = installer.PAYLOAD_ROOT / source
-        _require(installer._digest_regular(root / "runtime/runtime-manifest.json") == RUNTIME_SHA)
+        expected_runtime = PROVIDER_RUNTIME_SHA if source == PROVIDER else RUNTIME_SHA
+        _require(installer._digest_regular(root / "runtime/runtime-manifest.json") == expected_runtime)
         _require(installer._digest_regular(root / "source-sha")
                  == hashlib.sha256(f"{source}\n".encode()).hexdigest())
         path = root / "runtime-provider.json"

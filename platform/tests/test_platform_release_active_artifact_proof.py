@@ -339,19 +339,27 @@ class ProviderMarkerRecoveryTests(unittest.TestCase):
             contract = dict(node_version="26.3.1", package_lock_sha256=put(browser / "web/package-lock.json"))
             engine_sha = i._engine_map_digest(engine, links, **contract)
             contract.update(engine_files=engine, engine_links=links, engine_tree_sha256=engine_sha)
-            suite = {name: put(active / "runtime" / name) for name in (
+            suite_files = (
                 "web/package-lock.json", "web/playwright.live.config.ts",
                 "web/tests/smoke/live-launch.spec.ts", "web/tests/smoke/live-user-journey.spec.ts",
                 "web/tests/support/live-qa-origin.ts", "web/tests/support/live-qa-sandbox.ts",
                 "web/tests/support/live-count-reporter.cjs", "web/tests/support/live-engine-preflight.cjs",
-            )}
-            suite_sha = i._file_map_digest(suite, domain=b"oldsparky-liveqa-suite-v1\0")
-            runtime = dict(version=3, suite_files=suite, suite_tree_sha256=suite_sha, **contract)
+            )
+            runtime_digests = {}
             for path in (active, previous, provider):
+                # The engine owner has an older suite with the same engine and package lock.
+                suite = {}
+                for name in suite_files:
+                    older_spec = path == provider and name == "web/tests/smoke/live-launch.spec.ts"
+                    suite[name] = put(path / "runtime" / name, b"older spec" if older_spec else b"fixture")
+                suite_sha = i._file_map_digest(suite, domain=b"oldsparky-liveqa-suite-v1\0")
+                runtime = dict(version=3, suite_files=suite, suite_tree_sha256=suite_sha, **contract)
                 binding = dict(version=2, source_sha=path.name, provider_sha=provider.name, **contract)
                 put(path / "runtime-provider.json", json.dumps(binding).encode())
                 put(path / "source-sha", f"{path.name}\n".encode())
-                runtime_sha = put(path / "runtime/runtime-manifest.json", json.dumps(runtime).encode())
+                runtime_digests[path] = put(path / "runtime/runtime-manifest.json", json.dumps(runtime).encode())
+            self.assertEqual(runtime_digests[previous], runtime_digests[active])
+            self.assertNotEqual(runtime_digests[provider], runtime_digests[active])
 
             # Emulate only privileged metadata. No chown, set-id file, protected
             # directory, service call, or machine-wide lock is needed.
@@ -383,10 +391,11 @@ class ProviderMarkerRecoveryTests(unittest.TestCase):
             # Create an empty, fresh file with equal mtime/ctime as Playwright does.
             source.write_bytes(b"")
             stack.enter_context(patch.multiple(marker, TREE_SHA=trees, ACTIVE_MANIFEST_SHA=manifest_sha,
-                                                ENGINE_SHA=engine_sha, RUNTIME_SHA=runtime_sha,
+                                                ENGINE_SHA=engine_sha, RUNTIME_SHA=runtime_digests[active],
+                                                PROVIDER_RUNTIME_SHA=runtime_digests[provider],
                                                 MARKER_NS=source.lstat().st_mtime_ns))
             yield SimpleNamespace(
-                source=source, dest=private / marker.QUARANTINE, previous=previous, active=active,
+                source=source, dest=private / marker.QUARANTINE, previous=previous, active=active, provider=provider,
                 guard=guard, release_lock=release_lock, app=app, alias=alias, put=put,
                 run=lambda plan=None: marker._recover(i, guard, machine.fileno(), plan),
             )
@@ -409,6 +418,11 @@ class ProviderMarkerRecoveryTests(unittest.TestCase):
                 f.run()
 
     def test_metadata_and_consumer_drift_refuse_before_rename(self):
+        # A matching payload tree alone cannot authorize an arbitrary suite.
+        with self._marker_fixture() as f, patch.object(marker, "PROVIDER_RUNTIME_SHA", marker.RUNTIME_SHA):
+            with self.assertRaises(ValueError):
+                f.run()
+
         def substitute_symlink(f):
             f.source.unlink()
             f.source.symlink_to(f.alias)
@@ -434,6 +448,8 @@ class ProviderMarkerRecoveryTests(unittest.TestCase):
             ("extra", lambda f: f.put(f.source.parent / "other")),
             ("empty directory", lambda f: (f.source.parent / "new").mkdir()),
             ("engine", lambda f: f.put(f.alias.parent / "shell", b"changed")),
+            ("owner manifest", lambda f: f.put(f.provider / "runtime/runtime-manifest.json",
+                                               (f.active / "runtime/runtime-manifest.json").read_bytes())),
             ("consumer", lambda f: f.put(f.previous / "new")),
             ("active", lambda f: f.put(liveqa_runtime.ACTIVE_MANIFEST, b"{}")),
             ("entrypoint", lambda f: f.put(liveqa_runtime.MAILBOX_HELPER_PATH, b"wrong", 0o500)),
