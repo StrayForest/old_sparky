@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Control one short-lived Cloudflare route from the trusted deployment and QA workflows."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import tempfile
+import time
+
+REPO = "StrayForest/old_sparky"
+DEPLOY = ".github/workflows/platform-production-deploy.yml"
+QA = ".github/workflows/platform-postdeploy-live-qa.yml"
+DOMAIN = "old-sparky.com"
+PATTERN = DOMAIN + "/*"
+DRAFT = (DOMAIN + "/draft*", "old-sparky-draft")
+BOT = "github-actions[bot]"
+NUMBER = r"[1-9][0-9]{0,17}"
+HEX_ID = r"[a-f0-9]{32}"
+SOURCE = r"[a-f0-9]{40}"
+MARKER = "X-Old-Sparky-Maintenance"
+FILES = {
+    "platform/deploy/maintenance/worker.js": "7ce9e6d366aeb59341ed77401fa16eadcc037ed8e3475bbb8385d5eeaf27158a",
+    "platform/deploy/maintenance/index.html": "50299d1f485f7669da9fdf5c886531d9f1fd58572c96ad66aa005c8d7126f811",
+    "platform/apps/platform_web/public/assets/main_logo/old-sparky-arena-logo-v3.webp":
+        "486c426fd09863032d82355eebb358e2060b04ddd97ddeeacc2832900ec62909",
+    "platform/apps/platform_web/public/assets/background/old-sparky-modern-city-v2.webp":
+        "8e047b43678d746c6467cdb04da8b87c0d9f791304ab29382b878dd5588eb322",
+}
+
+
+class Refusal(Exception):
+    """Only fixed diagnostics may reach the Actions log."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refusal(reason)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def request(host, path, *, stage="edge", method="GET", headers=None, body=None, limit=2_000_000, status=200):
+    # No redirect following, proxy inheritance, retry of writes, or response logging.
+    connection = http.client.HTTPSConnection(host, timeout=15)
+    try:
+        connection.request(method, path, body=body, headers={"User-Agent": "OldSparky-maintenance", **(headers or {})})
+        response = connection.getresponse()
+        require(response.status == status, f"{stage} HTTP {response.status}")
+        raw = response.read(limit + 1)
+        require(len(raw) <= limit, f"{stage} oversize response")
+        return raw, response.headers
+    except (OSError, http.client.HTTPException):
+        raise Refusal(f"{stage} transport unavailable") from None
+    finally:
+        connection.close()
+
+
+def github(path, *, raw=False):
+    data, _ = request("api.github.com", f"/repos/{REPO}{path}", stage="GitHub", headers={
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+        "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+    }, limit=131072 if raw else 5_000_000)
+    return data if raw else json.loads(data)
+
+
+def cf(path, method="GET", data=None, *, boundary=None):
+    headers = {"Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"]}
+    if boundary:
+        headers.update({"Content-Type": f"multipart/form-data; boundary={boundary}", "If-None-Match": "*"})
+    elif data is not None:
+        headers["Content-Type"] = "application/json"
+        data = encode(data)
+    if path.startswith("/zones?"):
+        stage = "CF zone"
+    elif "/workers/routes" in path:
+        stage = "CF route " + method
+    elif path.endswith("/subdomain"):
+        stage = "CF preview"
+    else:
+        stage = {"GET": "CF script read", "PUT": "CF upload", "DELETE": "CF script removal"}[method]
+    raw, _ = request("api.cloudflare.com", "/client/v4" + path, stage=stage, method=method, headers=headers, body=data)
+    answer = json.loads(raw)
+    require(answer["success"] is True and not answer.get("errors"), f"{stage} refused")
+    result = answer["result"]
+    info = answer.get("result_info") or {}
+    if isinstance(result, list):
+        require(info.get("total_pages", 1) <= 1 and info.get("total_count", len(result)) == len(result),
+                "incomplete Cloudflare list")
+    return result
+
+
+@dataclass(frozen=True)
+class Owner:
+    run: str
+    attempt: str
+    sha: str
+
+    def __post_init__(self):
+        require(re.fullmatch(NUMBER, self.run) and re.fullmatch(NUMBER, self.attempt)
+                and re.fullmatch(SOURCE, self.sha), "invalid release identity")
+
+    @property
+    def key(self):
+        return f"{self.run}.{self.attempt}.{self.sha}"
+
+    @property
+    def script(self):
+        return f"osa-maint-{self.run}-{self.attempt}-{self.sha[:12]}"
+
+
+def actions_run(owner, path, *, parent=False):
+    run = github("/actions/runs/" + owner.run)
+    require(run["id"] == int(owner.run) and run["run_attempt"] == int(owner.attempt)
+            and run["head_sha"] == owner.sha and run["head_branch"] == "dev"
+            and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
+            and run["path"] == path and run["event"] == "workflow_dispatch"
+            and (parent or run["actor"]["login"] == run["triggering_actor"]["login"] == BOT),
+            "untrusted workflow run")
+    return run
+
+
+def inventory(owner):
+    page = github(f"/actions/runs/{owner.run}/attempts/{owner.attempt}/jobs?per_page=100")
+    jobs = page["jobs"]
+    require(isinstance(jobs, list) and 0 < len(jobs) == page["total_count"] < 100
+            and all(job["head_sha"] == owner.sha and job["run_id"] == int(owner.run)
+                    and job["run_attempt"] == int(owner.attempt) for job in jobs),
+            "incomplete job inventory")
+    return jobs
+
+
+def require_pass(rows, name):
+    found = [row for row in rows if row["name"] == name]
+    require(len(found) == 1 and found[0]["status"] == "completed" and found[0]["conclusion"] == "success",
+            "required workflow evidence missing")
+    return found[0]
+
+
+def validate_caller(phase):
+    env = os.environ
+    source = env["GITHUB_SHA"]
+    current = Owner(env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], source)
+    workflow = DEPLOY if phase == "activate" else QA
+    require(phase in ("activate", "confirm", "release") and env["GITHUB_REPOSITORY"] == REPO
+            and env["GITHUB_REF"] == "refs/heads/dev" and env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+            and env["GITHUB_WORKFLOW_REF"] == f"{REPO}/{workflow}@refs/heads/dev"
+            and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"] == BOT,
+            "untrusted workflow context")
+    run = actions_run(current, workflow)
+    require(run["status"] == "in_progress" and run["conclusion"] is None
+            and github("/git/ref/heads/dev")["object"]["sha"] == source, "obsolete workflow")
+    jobs = inventory(current)
+    if phase == "activate":
+        require(env["DEPLOY_MODE"] in ("deploy", "baseline-reconcile"), "operation outside deployment")
+        require_pass(jobs, "Candidate acceptance required gate")
+        return current
+
+    owner = Owner(env["PARENT_RUN"], env["PARENT_ATTEMPT"], env["TARGET_SHA"])
+    require(owner.sha == source and current.attempt == "1"
+            and run["display_title"] == f"Automatic post-deploy QA parent={owner.run}.{owner.attempt} source={source}",
+            "unbound QA handoff")
+    parent = actions_run(owner, DEPLOY, parent=True)
+    parent_jobs = inventory(owner)
+    require_pass(parent_jobs, "Deploy production")
+    if parent["actor"]["login"] != BOT:
+        require(parent["actor"]["type"] == "User" and parent["display_title"] == "Platform production deploy",
+                "unexpected manual parent")
+        return None  # The existing exceptional manual path has no maintenance authority.
+    require(parent["triggering_actor"]["login"] == BOT, "unexpected parent rerun")
+    if phase == "release":
+        require(parent["status"] == "completed" and parent["conclusion"] == "success", "deploy not successful")
+        handoff = require_pass(parent_jobs, "Dispatch automatic post-deploy live QA")
+        require_pass(handoff["steps"], "Dispatch sequencer and bind its exact run ID")
+        require_pass(handoff["steps"], "Upload parent-issued exact-child authorization")
+        sequence = require_pass(jobs, "Validate deployment and run ordered live QA")
+        for step in ("Dispatch public production QA", "Upload exact public child receipt",
+                     "Require exact public success and dispatch UserQA", "Upload exact UserQA child receipt",
+                     "Require exact UserQA and cleanup success"):
+            require_pass(sequence["steps"], step)
+    return owner
+
+
+def render(files, owner):
+    worker, page, logo, city = (files[name] for name in FILES)
+    require(all(digest(files[name]) == checksum for name, checksum in FILES.items()), "unverified page or script")
+    html = page.decode("utf-8")
+    for marker, asset in (("__OLD_SPARKY_LOGO__", logo), ("__OLD_SPARKY_CITY__", city)):
+        require(html.count(marker) == 1, "invalid asset placeholder")
+        html = html.replace(marker, "data:image/webp;base64," + base64.b64encode(asset).decode("ascii"))
+    styles = re.findall(r"<style>(.*?)</style>", html, re.DOTALL)
+    require(len(styles) == 1, "invalid inline style")
+    style = base64.b64encode(hashlib.sha256(styles[0].encode("utf-8")).digest()).decode("ascii")
+    for token, value in (("OWNER", owner.key), ("STYLE", style), ("HTML", html)):
+        marker = encode(f"__MAINTENANCE_{token}__")
+        require(worker.count(marker) == 1, "invalid worker placeholder")
+        worker = worker.replace(marker, encode(value))
+    return worker, html.encode("utf-8")
+
+
+def trace_address(raw, version):
+    body, separator, code = raw.decode("ascii").rpartition("\n")
+    require(separator and code == "200" and len(raw) <= 4096, "unverified egress response")
+    fields = [line.partition("=") for line in body.splitlines()]
+    require([value for key, _, value in fields if key == "h"] == [DOMAIN], "unexpected trace host")
+    addresses = [value for key, _, value in fields if key == "ip"]
+    require(len(addresses) == 1, "ambiguous egress")
+    address = ipaddress.ip_address(addresses[0])
+    require(address.version == version and address.is_global and not address.is_multicast
+            and not address.is_reserved and str(address) == addresses[0] and "%" not in addresses[0]
+            and (version == 4 or address in ipaddress.ip_network("2000::/3")), "untrusted egress")
+    return str(address)
+
+
+def load_transport(owner):
+    # Reuse the reviewed exact pinned-host-key transport without a checkout.
+    raw = github(f"/contents/platform/tools/platform_host_tools_installed_check.py?ref={owner.sha}", raw=True)
+    require(digest(raw) == "5f7751e8902a2a4a90b75b202797df4ddb2a7a42ac4e126e53e726349c6a1c66",
+            "unverified SSH transport")
+    transport = {"__name__": "pinned_transport"}
+    exec(compile(raw, "platform_host_tools_installed_check.py", "exec"), transport)
+    return transport
+
+
+def production_addresses(owner):
+    transport = load_transport(owner)
+    host = os.environ.pop("PROD_SSH_HOST")
+    user = os.environ.pop("PROD_SSH_USER")
+    key = os.environ.pop("PROD_SSH_KEY")
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host)
+            and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", user), "invalid SSH identity")
+    environment = dict(os.environ)
+    try:
+        # Never pass runner tokens or application secrets to an SSH subprocess.
+        os.environ.clear()
+        os.environ.update({"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        with tempfile.TemporaryDirectory(dir=environment["RUNNER_TEMP"]) as root:
+            _, remote, created = transport["_safe_host_ssh"](host, user, key, Path(root))
+            require(created, "unexpected SSH material")
+            pair = []
+            for version in (4, 6):
+                command = (
+                    "/usr/bin/setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs "
+                    f"/usr/bin/env -i /usr/bin/curl -q -{version} --silent --fail --noproxy '*' "
+                    "--proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 4000 "
+                    "--write-out '\\n%{response_code}' https://old-sparky.com/cdn-cgi/trace"
+                )
+                result = transport["_run"]([*remote, command], timeout=25, max_output=4096)
+                pair.append(trace_address(result, version))
+    finally:
+        os.environ.clear()
+        os.environ.update(environment)
+    if re.fullmatch(r"[0-9.]+", host):
+        require(host == pair[0], "production address mismatch")
+    return pair
+
+
+def multipart(module, pair):
+    boundary = secrets.token_hex(24)
+    metadata = {
+        "main_module": "worker.js", "compatibility_date": "2026-09-04",
+        "bindings": [{"name": "QA_IPV4", "type": "secret_text", "text": pair[0]},
+                     {"name": "QA_IPV6", "type": "secret_text", "text": pair[1]}],
+    }
+    raw = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n'
+        'Content-Type: application/json\r\n\r\n'
+    ).encode() + encode(metadata) + (
+        f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="worker.js"; filename="worker.js"\r\n'
+        'Content-Type: application/javascript+module\r\n\r\n'
+    ).encode() + module + f"\r\n--{boundary}--\r\n".encode()
+    return raw, boundary
+
+
+def verify_visitor(owner, html):
+    for path, body, mime in (("/", html, "text/html"), ("/api/", b'{"status":"maintenance"}', "application/json")):
+        data, headers = request(DOMAIN, path + "?maintenance=" + secrets.token_hex(8), status=503, limit=131072)
+        require(data == body and headers.get(MARKER) == owner.key
+                and headers.get("Retry-After") == "60" and "no-store" in headers.get("Cache-Control", "")
+                and headers.get("Content-Type", "").split(";")[0] == mime, "visitor maintenance proof missing")
+
+
+def wait_for_cover(owner, html):
+    for attempt in range(12):
+        try:
+            verify_visitor(owner, html)
+            return
+        except (OSError, http.client.HTTPException, Refusal):
+            if attempt == 11:
+                raise Refusal("maintenance propagation failed") from None
+            time.sleep(5)
+
+
+def evidence(owner, fingerprint):
+    jobs = inventory(owner)
+    job = require_pass(jobs, "Cover production / Guard maintenance route")
+    require_pass(job["steps"], "Maintenance binding " + fingerprint)
+
+
+def previous_owner(script, successor):
+    match = re.fullmatch(rf"osa-maint-({NUMBER})-({NUMBER})-([a-f0-9]{{12}})", script)
+    require(match and int(match[1]) < int(successor.run), "unrecognized or newer route")
+    sha = github("/actions/runs/" + match[1])["head_sha"]
+    prior = Owner(match[1], match[2], sha)
+    run = actions_run(prior, DEPLOY)
+    require(prior.script == script and run["status"] == "completed" and run["conclusion"] in ("success", "failure"),
+            "previous deployment not terminal")
+    if prior.sha != successor.sha:
+        comparison = github(f"/compare/{prior.sha}...{successor.sha}?per_page=1")
+        require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == prior.sha,
+                "divergent maintenance owner")
+    for workflow in ("platform-live-launch.yml", "platform-live-user-qa.yml", "platform-postdeploy-live-qa.yml"):
+        page = github(f"/actions/workflows/{workflow}/runs?head_sha={prior.sha}&per_page=100")
+        runs = page["workflow_runs"]
+        require(len(runs) == page["total_count"] < 100 and all(
+            item["status"] == "completed" and item["head_sha"] == prior.sha
+            and item["path"] == ".github/workflows/" + workflow for item in runs
+        ), "previous QA may still be active")
+    if run["conclusion"] == "success":
+        title = f"Automatic post-deploy QA parent={prior.run}.{prior.attempt} source={prior.sha}"
+        matches = [item for item in runs if item["display_title"] == title]
+        require(len(matches) == 1 and matches[0]["actor"]["login"] == matches[0]["triggering_actor"]["login"] == BOT
+                and matches[0]["event"] == "workflow_dispatch" and matches[0]["head_branch"] == "dev"
+                and matches[0]["run_attempt"] == 1 and matches[0]["conclusion"] in ("failure", "cancelled"),
+                "missing terminal failed QA evidence")
+    return prior
+
+
+class Maintenance:
+    def __init__(self, owner):
+        self.owner = owner
+        self.files = {path: github(f"/contents/{path}?ref={owner.sha}", raw=True) for path in FILES}
+        self.module, self.html = render(self.files, owner)
+        account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+        require(re.fullmatch(HEX_ID, account), "invalid account")
+        zones = cf(f"/zones?name={DOMAIN}&account.id={account}")
+        require(len(zones) == 1 and zones[0]["account"]["id"] == account and zones[0]["name"] == DOMAIN
+                and zones[0]["status"] == "active" and re.fullmatch(HEX_ID, zones[0]["id"]), "wrong active zone")
+        self.routes = f"/zones/{zones[0]['id']}/workers/routes"
+        self.scripts = f"/accounts/{account}/workers/scripts"
+
+    def route(self):
+        routes = cf(self.routes)
+        apex = [r for r in routes if r["pattern"] == PATTERN]
+        draft = [r for r in routes if (r["pattern"], r.get("script")) == DRAFT]
+        require(len(apex) <= 1 and len(draft) == 1 and len(routes) == len(apex) + 1,
+                "unexpected route inventory")
+        if not apex:
+            return None
+        row = apex[0]
+        require(re.fullmatch(HEX_ID, row["id"]) and row["id"] != draft[0]["id"] and row.get("script"),
+                "invalid maintenance route")
+        return row["id"], row["script"]
+
+    def script(self, owner):
+        found = [row for row in cf(self.scripts) if row["id"] == owner.script]
+        if not found:
+            return None
+        require(len(found) == 1, "ambiguous Worker")
+        fields = tuple(found[0][field] for field in ("etag", "created_on", "modified_on"))
+        require(all(isinstance(field, str) and field for field in fields), "missing Worker identity")
+        return fields
+
+    def binding(self, owner, route, script):
+        require(route and route[1] == owner.script and script, "unowned maintenance route")
+        module, _ = render(self.files, owner)
+        return digest(encode([owner.key, self.routes, route, script, digest(module)]))
+
+    def verify(self, owner):
+        route = self.route()
+        script = self.script(owner)
+        fingerprint = self.binding(owner, route, script)
+        evidence(owner, fingerprint)
+        verify_visitor(owner, self.html)
+        require(self.route() == route and self.script(owner) == script, "maintenance ownership changed")
+        return route, script
+
+    def change_route(self, owner, before):
+        data = {"pattern": PATTERN, "script": owner.script}
+        require(self.route() == before, "route changed before write")
+        if before:
+            response = cf(self.routes + "/" + before[0], "PUT", data)
+            require(response["id"] == before[0], "route replacement uncertain")
+        else:
+            response = cf(self.routes, "POST", data)
+        require(re.fullmatch(HEX_ID, response["id"]) and all(response.get(key, value) == value for key, value in data.items()),
+                "unexpected route write response")
+        route = response["id"], owner.script
+        require(self.route() == route, "route write uncertain")
+        print(f"Maintenance route={route[0]} script={owner.script} owner={owner.key}")
+        return route
+
+    def remove_route(self, route):
+        result = cf(self.routes + "/" + route[0], "DELETE")
+        require(result["id"] == route[0] and self.route() is None, "route deletion uncertain")
+
+    def remove_script(self, owner, script):
+        route = self.route()
+        require((not route or route[1] != owner.script) and script and self.script(owner) == script,
+                "script still active or changed")
+        result = cf(self.scripts + "/" + owner.script, "DELETE")
+        require(result is None or result.get("id") == owner.script, "unexpected Worker deletion response")
+        require(self.script(owner) is None, "script removal uncertain")
+
+    def activate(self):
+        owner = self.owner
+        body, boundary = multipart(self.module, production_addresses(owner))
+        previous = self.route()
+        require(self.script(owner) is None, "Worker name already exists")
+        if previous:
+            prior = previous_owner(previous[1], owner)
+            checked, previous_script = self.verify(prior)
+            require(checked == previous, "stale route changed")
+        path = self.scripts + "/" + owner.script
+        upload = cf(path, "PUT", body, boundary=boundary)
+        require(upload["id"] == owner.script, "Worker upload identity invalid")
+        subdomain = cf(path + "/subdomain", "POST", {"enabled": False, "previews_enabled": False})
+        require(subdomain["enabled"] is False and subdomain["previews_enabled"] is False, "public preview enabled")
+        script = self.script(owner)
+        require(script and script[0] == upload["etag"], "Worker upload uncertain")
+        if previous:
+            require(self.script(prior) == previous_script, "old Worker changed")
+        route = self.change_route(owner, previous)
+        try:
+            wait_for_cover(owner, self.html)
+            require(self.route() == route and self.script(owner) == script, "activation changed")
+        except Exception:
+            # Only a positively identified setup failure before the production
+            # job may undo the new route. A lost write response is never retried.
+            require(self.route() == route and self.script(owner) == script, "rollback ownership uncertain")
+            if previous:
+                require(self.script(prior) == previous_script, "previous Worker changed")
+                self.change_route(prior, route)
+                wait_for_cover(prior, self.html)
+            else:
+                self.remove_route(route)
+            require(self.route() == previous, "rollback uncertain")
+            self.remove_script(owner, script)
+            raise
+        if previous:
+            self.remove_script(prior, previous_script)
+        return self.binding(owner, route, script)
+
+    def release(self):
+        route, script = self.verify(self.owner)
+        self.remove_route(route)
+        self.remove_script(self.owner, script)
+        for attempt in range(12):
+            try:
+                _, headers = request(DOMAIN, "/?reopened=" + secrets.token_hex(8))
+                require(not headers.get(MARKER), "maintenance still visible")
+                return
+            except (OSError, http.client.HTTPException, Refusal):
+                if attempt == 11:
+                    raise Refusal("public reopening unconfirmed") from None
+                time.sleep(5)
+
+
+def main():
+    phase = os.environ["PHASE"]
+    try:
+        owner = validate_caller(phase)
+        if owner is None:
+            print("Manual deployment outside automatic maintenance scope")
+            return 0
+        gate = Maintenance(owner)
+        if phase == "activate":
+            fingerprint = gate.activate()
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+                output.write(f"binding={fingerprint}\n")
+        elif phase == "confirm":
+            gate.verify(owner)
+        else:
+            gate.release()
+        print(f"Maintenance {phase} completed for {owner.key}")
+    except Refusal as error:
+        print(f"Maintenance refused: {error}", file=sys.stderr)
+        return 1
+    except Exception:
+        print("Maintenance failed. Verify exact route ownership before recovery.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

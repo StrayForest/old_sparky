@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta http-equiv="refresh" content="60">
+  <title>Old Sparky Arena</title>
+  <style>
+    html {
+      color-scheme: dark;
+      background: #050813;
+      color: #f7f8fc;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    body {
+      box-sizing: border-box;
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      padding: clamp(24px, 6vh, 80px) 9vw;
+      background:
+        radial-gradient(ellipse at 78% 32%, #803cff38, transparent 37%),
+        linear-gradient(90deg, #050813dd, transparent 72%),
+        url("__OLD_SPARKY_CITY__") 78% center / cover no-repeat;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 18px;
+      font-weight: 900;
+      letter-spacing: .075em;
+      line-height: 1;
+    }
+    img {
+      margin-left: -14px;
+      filter: drop-shadow(0 0 14px #8b5cf68c);
+    }
+    small {
+      display: block;
+      margin-top: 5px;
+      color: #b59aff;
+      font-size: 10px;
+      letter-spacing: .38em;
+      text-align: center;
+    }
+    main {
+      align-self: center;
+      padding-block: 3rem 12vh;
+      overflow-wrap: anywhere;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(2.5rem, 6.4vw, 7rem);
+      letter-spacing: -.055em;
+      line-height: 1.03;
+      font-weight: 800;
+    }
+    h1 span { color: #baa3ff; }
+    h1::after {
+      content: "";
+      display: block;
+      margin: clamp(24px, 4vh, 48px) 4px;
+      width: 7px;
+      height: 16px;
+      transform: skewX(-26deg);
+      background: #c4b5fd;
+      box-shadow: 12px 0 #a78bfa, 24px 0 #8b5cf6, 0 0 18px #8b5cf680;
+    }
+    p {
+      margin: 0;
+      max-width: 24em;
+      color: #d3d9ec;
+      font-size: clamp(1.0625rem, 1.45vw, 1.375rem);
+      line-height: 1.55;
+      text-wrap: pretty;
+    }
+    p + p { display: flex; align-items: center; gap: .55em; }
+    svg { flex: none; filter: drop-shadow(0 0 12px #925ef144); }
+    @media (max-width: 460px) {
+      p { font-size: clamp(.8125rem, 4vw, 1.0625rem); letter-spacing: -.02em; }
+      svg { width: 48px; height: 48px; }
+    }
+    @media (max-aspect-ratio: 1/1) {
+      body {
+        padding-inline: 7vw;
+        background-position: center, center, 87% top;
+      }
+      body::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(transparent 25%, #050813ee 72%);
+      }
+      header, main { position: relative; }
+      main { align-self: end; padding-block: 28vh 5vh; }
+      h1 { font-size: 11vw; }
+    }
+  </style>
+</head>
+<body>
+  <header lang="en">
+    <img src="__OLD_SPARKY_LOGO__" alt="" width="50" height="50">
+    <div>OLD SPARKY<small>ARENA</small></div>
+  </header>
+  <main>
+    <h1>Технические<br> <span>работы</span></h1>
+    <p>Обновляем сайт, скоро всё заработает</p>
+    <p>Вот вам котик пока что
+      <svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true" fill="#c4a8ff" stroke-linecap="round" stroke-linejoin="round">
+        <path stroke="#f0e5ff" stroke-width="2.4" d="M7 47Q4 40 9 31Q7 19 11 14Q13 11 25 22Q32 20 39 22Q50 12 53 14Q57 18 55 31Q60 40 57 47Z"/>
+        <path fill="#f780bb" d="M13 18L20 24L13 28ZM51 18L44 24L51 28Z"/>
+        <path fill="#925ef1" d="M26 23H30Q30 31 26 23M34 23H38Q34 31 34 23"/>
+        <path fill="#ff8fc9" stroke="#ffdef3" stroke-width="1.8" d="M32 17C15 9 27-1 32 6C37-1 49 9 32 17Z"/>
+        <g fill="#351c61">
+          <ellipse cx="21" cy="35" rx="4.3" ry="5.6"/>
+          <ellipse cx="43" cy="35" rx="4.3" ry="5.6"/>
+        </g>
+        <g fill="#fff">
+          <circle cx="20" cy="33" r="1.8"/>
+          <circle cx="42" cy="33" r="1.8"/>
+        </g>
+        <path fill="none" stroke="#351c61" stroke-width="2.4" d="M28 40Q30 42 32 39Q34 42 36 40"/>
+        <path stroke="#f0e5ff" stroke-width="2.4" d="M2 48H62"/>
+        <rect x="10" y="43" width="16" height="15" rx="7" stroke="#f0e5ff" stroke-width="2.4"/>
+        <rect x="38" y="43" width="16" height="15" rx="7" stroke="#f0e5ff" stroke-width="2.4"/>
+        <path stroke="#8957eb" stroke-width="2" d="M16 53V57M20 53V57M44 53V57M48 53V57"/>
+      </svg>
+    </p>
+  </main>
+</body>
+</html>

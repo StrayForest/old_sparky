@@ -4156,6 +4156,70 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("needs.host-capability-preflight.outputs.ra8b_baseline_proof_artifact_digest", ra8b_verify)
         self.assertIn("needs.host-capability-preflight.outputs.ra8b_baseline_proof_artifact_id", ra8b_verify)
         self.assertNotIn("RA8B_BASELINE_PROOF", production)
+
+        # Each fixed profile retains its own named steps and upload. The
+        # shared scripts select only exact pairs before running any command.
+        r2a9 = incident_baseline.R2A9_PROFILE
+        host, create, publish = (_named_step_block(host_capability, step) for step in r2a9.proof_steps)
+        verify = _named_step_block(sealer, "Authenticate exact 2a9 predecessor baseline proof")
+        for step in (host, verify):
+            self.assertIn("inputs.mode == 'deploy'", step)
+            self.assertIn("github.actor == 'github-actions[bot]'", step)
+            self.assertIn(r2a9.source_sha, step)
+            self.assertIn(r2a9.release_slug, step)
+        for anchor, original, alias in (
+            ("recovered_host", ra8b_host, host), ("recovered_create", ra8b_create, create),
+            ("recovered_seal", ra8b_verify, verify),
+        ):
+            self.assertIn(f"run: &{anchor} |", original)
+            self.assertIn(f"run: *{anchor}", alias)
+            if anchor != "recovered_seal":
+                self.assertIn(f"env: &{anchor}_env", original)
+                self.assertIn(f"env: *{anchor}_env", alias)
+            selector = original.split('case "$ACTIVE_PAIR" in', 1)[1].split("esac", 1)[0]
+            self.assertEqual(selector.count(";;"), 3)
+            self.assertIn("*) exit 1 ;;", selector)
+            for profile in (incident_baseline.RA8B_PROFILE, r2a9):
+                branch = selector.split(f"{profile.source_sha}:{profile.release_slug})", 1)[1].split(";;", 1)[0]
+                self.assertIn(f"profile={profile.name}", branch)
+                if anchor == "recovered_host":
+                    self.assertIn(f"--expected-source-sha {profile.source_sha}", branch)
+                    self.assertIn(f"--expected-release-slug {profile.release_slug}", branch)
+                    self.assertIn(f"--expected-run-id {profile.deploy_run_id} --expected-run-attempt 1", branch)
+                else:
+                    self.assertIn(f"--incident-source-sha {profile.source_sha}", branch)
+                    self.assertIn(f"{profile.name}-proof", branch)
+                    self.assertIn('platform_incident_deploy_baseline.py" "$@"', original)
+        self.assertIn("steps.verify_r2a9_active_baseline_on_host.outcome == 'success'", create)
+        self.assertIn("steps.create_r2a9_baseline_proof.outcome == 'success'", publish)
+        self.assertIn(r2a9.proof_artifact_prefix, publish)
+        self.assertIn(r2a9.proof_member, publish)
+        self.assertIn("retention-days: 1", publish)
+        for field in ("artifact_id", "artifact_digest"):
+            self.assertIn(f"needs.host-capability-preflight.outputs.r2a9_baseline_proof_{field}", verify)
+        for field in ("authenticated", "proof_sha256"):
+            self.assertIn(f"steps.verify_r2a9_baseline_proof.outputs.{field}", baseline_artifact)
+        self.assertNotIn("R2A9_BASELINE_PROOF", production)
+        for label in ("ra8b", "r2a9", "rc7", "r4ed"):
+            self.assertIn(
+                f'export {label.upper()}_BASELINE_PROOF_PATH="$RUNNER_TEMP/platform-incident-active-baseline-{label}/'
+                f'sealed-{label}-baseline-input.json"', materializer_shell,
+            )
+        self.assertIn("load_r2a9_predecessor", materializer_source)
+        self.assertIn("r2a9_first_parent_invalid", materializer_source)
+        self.assertIn('"$r2a9_release_artifact_id" == 18231683674', materializer_shell)
+        self.assertIn('artifact_id="$r2a9_release_artifact_id"', materializer_shell)
+        missing = materializer_shell.split('if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/', 1)[1]
+        refusal = missing.split('if [[ "$baseline_r2a9" == true ]]; then', 1)[1].split("fi\n", 1)[0]
+        self.assertIn("exit 1", refusal)
+        self.assertNotIn("fallback", refusal)
+        self.assertLess(materializer_shell.index('if r2a9_text == "true":'),
+                        materializer_shell.index('if value.get("expired") is True:'))
+        self.assertIn("pin = R2A9_PROFILE.release_artifact", materializer_shell)
+        self.assertIn("2a9 predecessor baseline artifact differs from its authenticated proof", materializer_shell)
+        self.assertIn('archive_sha != R2A9_HOST_DIGESTS["archive_sha256"]', materializer_shell)
+        self.assertIn('release_json_sha != R2A9_HOST_DIGESTS["release_json_sha256"]', materializer_shell)
+
         rc7_host = _named_step_block(host_capability, "Verify exact active c7 baseline on the live host")
         rc7_create = _named_step_block(host_capability, "Create exact c7 predecessor baseline proof")
         rc7_publish = _named_step_block(host_capability, "Publish exact c7 predecessor baseline proof")
@@ -4234,6 +4298,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "Authenticate exact f39 baseline input proof",
             "Authenticate exact 1e61 predecessor baseline proof",
             "Authenticate exact a8b predecessor baseline proof",
+            "Authenticate exact 2a9 predecessor baseline proof",
             "Authenticate exact c7 predecessor baseline proof",
             "Authenticate exact 4ed predecessor baseline proof",
             "Authenticate and materialize the original active baseline artifact",
@@ -4264,6 +4329,24 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertEqual(p_route["class"], "full")
         self.assertTrue(p_route["deployable"])
         self.assertFalse(p_route["fallback"])
+        recovered_paths = [
+            ".github/workflows/platform-production-deploy.yml",
+            "platform/docs/deployment-runbook.md",
+            "platform/docs/production-architecture.md",
+            "platform/docs/test-suite-governance.md",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
+            "platform/tests/test_platform_incident_deploy_baseline.py",
+            "platform/tools/platform_candidate_baseline_materializer.py",
+            "platform/tools/platform_candidate_baseline_materializer.sh",
+            "platform/tools/platform_incident_deploy_baseline.py",
+        ]
+        for route in (
+            ci_classifier.classify(recovered_paths, event="push", target_sha="5" * 40, branch="dev"),
+            ci_classifier.classify_cumulative_baseline_paths(recovered_paths, target_sha="5" * 40),
+        ):
+            self.assertEqual(route["class"], "full")
+            self.assertTrue(route["deployable"])
+            self.assertFalse(route["fallback"])
         p2_paths = [
             ".github/workflows/platform-production-deploy.yml",
             "platform/tools/platform_candidate_baseline_materializer.py",
@@ -4384,10 +4467,15 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             sealer, "Remove temporary candidate sealer material"
         )
         self.assertNotIn("RA8B_BASELINE_PROOF", active_baseline_validator)
-        self.assertIn("platform-incident-active-baseline-ra8b", host_cleanup)
-        self.assertIn("platform-incident-active-baseline-ra8b", sealer_cleanup)
-        self.assertIn("platform-incident-active-baseline-e61", host_cleanup)
-        self.assertIn("platform-incident-active-baseline-e61", sealer_cleanup)
+        self.assertNotIn("R2A9_BASELINE_PROOF", active_baseline_validator)
+        for cleanup in (host_cleanup, sealer_cleanup):
+            self.assertIn("for profile in ra8b r2a9 rc7 r4ed e61; do", cleanup)
+            self.assertIn('proof_dir="$RUNNER_TEMP/platform-incident-active-baseline-$profile"', cleanup)
+            self.assertIn("sealed-$profile-baseline-input.json", cleanup)
+            self.assertIn('test -d "$proof_dir" && test ! -L "$proof_dir"', cleanup)
+            self.assertIn('rmdir -- "$proof_dir"', cleanup)
+            self.assertIn('test ! -e "$proof_dir" && test ! -L "$proof_dir"', cleanup)
+        self.assertIn('host-readonly-proof.json "$profile-baseline-input.json"', host_cleanup)
         self.assertIn(
             "E61_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_e61_baseline_proof.outputs.authenticated }}",
             baseline_artifact,
@@ -5714,6 +5802,9 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         security_provenance_if = _job_if_expression(security_provenance)
         sealer_if = _job_if_expression(sealer)
         common_values: dict[str, object] = {
+            "github.actor": "github-actions[bot]",
+            "needs.maintenance.result": "success",
+            "needs.maintenance.outputs.ready": "true",
             "inputs.mode": "baseline-reconcile",
             "inputs.no_backup_noop_only": False,
             "github.event_name": "workflow_dispatch",
@@ -5785,6 +5876,13 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 self.assertEqual(expected, baseline_runs)
                 self.assertEqual(expected, aggregate_runs)
                 self.assertEqual(expected, production_runs)
+                for result, ready in (("skipped", ""), ("failure", "true"), ("success", "")):
+                    for mode in ("deploy", "baseline-reconcile"):
+                        guarded = {
+                            **values, "inputs.mode": mode, "needs.build-deploy-release.result": "success",
+                            "needs.maintenance.result": result, "needs.maintenance.outputs.ready": ready,
+                        }
+                        self.assertFalse(_evaluate_workflow_if(production_if, guarded))
                 self.assertEqual(expected, sealer_runs)
 
         sealer_mode_cases = (

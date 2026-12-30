@@ -513,6 +513,8 @@ PREFLIGHT_ALLOWED_SKIPPED_JOBS = frozenset({
     "Exact baseline journeys and migration compatibility",
     "Candidate acceptance required gate",
     "Verify and seal exact target and baseline archives",
+    # A skipped reusable call has only its caller's display name.
+    "Cover production",
     "Dispatch automatic post-deploy live QA",
 })
 
@@ -535,6 +537,7 @@ PREFLIGHT_EXPECTED_JOB_NAMES = frozenset({
     "Candidate acceptance required gate",
     "Deploy production",
     "Verify and seal exact target and baseline archives",
+    "Cover production",
     "Dispatch automatic post-deploy live QA",
 })
 

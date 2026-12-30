@@ -552,14 +552,14 @@ verifies both and persists root-owned mode-0600 copies under
 
 Under the canonical release lock, C writes durable transaction state, closes
 the public Nginx gate and confirms that old workers have drained before
-quiescing or changing venvs, pointers or static files. The ec105 release adds
-no app migrations beyond revision `20261115_0056_admin_tournament_test_fixtures.py`,
-already present in its production baseline. Before any DB mutation, exactly
-one authenticated E head must equal exactly one P head. Missing, multiple or
-divergent heads fail closed. A future schema-changing release is blocked until
-a separate proof runs E against the target-migrated schema; a fresh baseline
-DB is not rollback proof. C starts
-the actual final API, web and worker with production configuration behind the
+quiescing or changing venvs, pointers or static files. Before database changes, C requires
+identical single-head Alembic inventories (schema 1) or the unchanged baseline inventory
+plus one direct child (schema 2). The latter requires a database-bound E receipt and proof
+that E passed all journeys again on that same isolated database after P’s migration.
+A [fixed recovered predecessor](deployment-runbook.md) supplies E only after fresh host
+verification and authentication of its original release and failed workflow.
+
+C starts the actual final API, web and worker with production configuration behind the
 closed gate, validates required timers, then stages and reloads the exact
 installed Nginx config while public access remains closed. Only a host-bound
 proof of final config, service readiness, private Host/SNI probes and closed
@@ -569,14 +569,14 @@ does not downgrade Alembic. See the
 [`deployment runbook`](deployment-runbook.md) and
 [`release-state-machine.md`](release-state-machine.md).
 
-After opening, public edge and availability checks are read-only monitors.
-Cloudflare can return previously cached old bytes; candidate bytes are not
-seeded before required evidence passes. The public CDN route cannot be proven
-before the gate opens, so it is not prepublication evidence. After a successful
-normal deploy, the separate post-deploy handoff automatically starts the
-sequenced Public and authenticated UserQA checks; they remain post-deployment QA,
-not pre-open evidence. Operator-started diagnostic reruns are also available.
-See the [`CSP/live-QA runbook`](csp-live-qa-runbook.md).
+Before an automatic deploy or app-bearing reconciliation mutates the host,
+the [temporary Cloudflare Worker](cloudflare-production-checklist.md#temporary-deployment-maintenance)
+covers the apex with a non-cacheable 503. Draft retains its specific route.
+Only direct production IPv4/IPv6 egress can reach the origin through that Worker.
+The separate origin gate and pre-open proofs remain mandatory. After it opens,
+the verified [Public and UserQA sequence](csp-live-qa-runbook.md) runs under cover.
+Only matching success and cleanup authorize automatic removal. Cached old bytes
+can still surface after removal. Diagnostic runs do not authorize reopening.
 
 Candidate acceptance has ten exact browser IDs: artifact identity, anonymous
 public routes and public content rendering on desktop Chromium, Pixel 5

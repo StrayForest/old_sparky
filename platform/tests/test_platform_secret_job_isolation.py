@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import re
+import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,79 @@ def _job_blocks(source: str) -> dict[str, str]:
 
 def _workflow(name: str) -> str:
     return (WORKFLOW_ROOT / name).read_text(encoding="utf-8")
+
+
+def _maintenance_sources() -> dict[str, str]:
+    tools = REPO_ROOT / "platform" / "tools"
+    return {
+        "deploy": _workflow("platform-production-deploy.yml"),
+        "qa": _workflow("platform-postdeploy-live-qa.yml"),
+        "callee": _workflow("platform-maintenance.yml"),
+        "controller": (tools / "platform_maintenance.py").read_bytes().decode("utf-8"),
+        "transport": (tools / "platform_host_tools_installed_check.py").read_bytes().decode("utf-8"),
+    }
+
+
+def _assert_maintenance_boundary(case: unittest.TestCase, sources: dict[str, str]) -> None:
+    """Bind the non-executable local calls to the sole reviewed credential consumer."""
+    calls = (
+        ("deploy", "maintenance", "activate", """    name: Cover production
+    needs: candidate-acceptance
+    if: >-
+      !cancelled() && needs.candidate-acceptance.result == 'success' &&
+      github.actor == 'github-actions[bot]' && (inputs.mode == 'deploy' || inputs.mode == 'baseline-reconcile')
+    permissions:
+      contents: read
+      actions: read"""),
+        ("qa", "maintenance", "confirm", """    name: Confirm maintenance at handoff
+    if: github.actor == 'github-actions[bot]'
+    permissions:
+      actions: read
+      contents: read"""),
+        ("qa", "release", "release", """    name: Reopen after verified cleanup
+    needs: sequence
+    if: success() && needs.sequence.result == 'success'
+    permissions:
+      actions: read
+      contents: read"""),
+    )
+    ssh = ("PROD_SSH_HOST", "PROD_SSH_USER", "PROD_SSH_KEY")
+    for caller, job, phase, header in calls:
+        source = sources[caller]
+        case.assertEqual(source.count(f"\n  {job}:\n"), 1)
+        body = re.sub(r"^  #.*$", "", _job_blocks(source)[job], flags=re.MULTILINE).rstrip()
+        names = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID") + (ssh if phase == "activate" else ())
+        expected = [
+            header, "    uses: ./.github/workflows/platform-maintenance.yml",
+            "    with:", "      phase: " + phase, "    secrets:",
+            *(f"      {name}: " + "${{ secrets." + name + " }}" for name in names),
+        ]
+        case.assertEqual(body, "\n".join(expected))
+
+    callee = sources["callee"]
+    controller = sources["controller"]
+    transport = sources["transport"]
+    case.assertIn("on:\n  workflow_call:", callee)
+    case.assertIn("group: platform-maintenance-route", callee)
+    case.assertIn("    environment: production", callee)
+    case.assertNotIn("actions/checkout", callee)
+    case.assertNotIn("secrets: inherit", callee)
+    for name in ssh:
+        case.assertIn(name + ": ${{ inputs.phase == 'activate' && secrets." + name + " || '' }}", callee)
+    # Pin bootstrap, permissions, inputs and handler as a unit. The controller
+    # independently checks its source inputs and transport before execution.
+    case.assertEqual(hashlib.sha256(callee.encode()).hexdigest(),
+                     "d785e717fa43027b1c2a29e38dce66a410f63320f6732b4a6375e31358ea7448")
+    case.assertIn('expected = "' + hashlib.sha256(controller.encode()).hexdigest() + '"', callee)
+    case.assertIn('digest(raw) == "' + hashlib.sha256(transport.encode()).hexdigest() + '"', controller)
+    for guard in (
+        "with tempfile.TemporaryDirectory(", "transport[\"_safe_host_ssh\"]",
+        'os.environ.update({"PATH": "/usr/bin:/bin", "LC_ALL": "C"})',
+        "for version in (4, 6):", "--clear-groups --no-new-privs",
+        "/usr/bin/env -i /usr/bin/curl -q -{version}", "--noproxy '*'",
+        "--max-redirs 0", "https://old-sparky.com/cdn-cgi/trace",
+    ):
+        case.assertIn(guard, controller)
 
 
 class ProductionSecretJobIsolationTests(unittest.TestCase):
@@ -431,6 +505,28 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
                     )
 
     def test_secret_jobs_are_fresh_fixed_dispatch_boundaries(self) -> None:
+        sources = _maintenance_sources()
+        _assert_maintenance_boundary(self, sources)
+        for part, before, after in (
+            ("deploy", "  maintenance:\n", "  other:\n"),
+            ("deploy", "./.github/workflows/platform-maintenance.yml", "foreign/workflow@main"),
+            ("deploy", "      phase: activate", "      phase: confirm"),
+            ("deploy", "      phase: activate", "      phase: activate\n    steps: []"),
+            ("deploy", "      phase: activate\n    secrets:", "      phase: activate\n    secrets: inherit"),
+            ("deploy", "      phase: activate\n    secrets:", "      phase: activate\n    secrets:\n      EXTRA: value"),
+            ("qa", "      phase: release", "      phase: activate"),
+            ("callee", "environment: production", "environment: other"),
+            ("callee", "steps:\n", "steps:\n      - uses: actions/checkout@main\n"),
+            ("callee", "inputs.phase == 'activate' && secrets.PROD_SSH_KEY", "secrets.PROD_SSH_KEY"),
+            ("callee", "expected = \"", "expected = \"0"),
+            ("controller", "--max-redirs 0", "--max-redirs 1"),
+            ("transport", "StrictHostKeyChecking yes", "StrictHostKeyChecking no"),
+        ):
+            with self.subTest(part=part, mutation=after):
+                self.assertIn(before, sources[part])
+                altered = {**sources, part: sources[part].replace(before, after, 1)}
+                with self.assertRaises(AssertionError):
+                    _assert_maintenance_boundary(self, altered)
         for workflow_name in (
             "platform-production-deploy.yml",
             "platform-production-external-load.yml",
@@ -442,6 +538,9 @@ class ProductionSecretJobIsolationTests(unittest.TestCase):
                 for name, body in jobs.items()
                 if "secrets.PROD_SSH_KEY" in body
             }
+            if workflow_name == "platform-production-deploy.yml":
+                # Verified above as a non-executable forward to the fixed production job.
+                self.assertEqual(secret_jobs.pop("maintenance"), _job_blocks(sources["deploy"])["maintenance"])
             self.assertTrue(secret_jobs, workflow_name)
             for job_name, body in secret_jobs.items():
                 if job_name == "production":

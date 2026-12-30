@@ -7,6 +7,11 @@ test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
 test "$GITHUB_SERVER_URL" = "https://github.com"
 root="$RUNNER_TEMP/platform-candidate-acceptance/baseline"
 install -d -m 700 "$root"
+# Bind the recovered profiles to the sealer's private files on this runner.
+export RA8B_BASELINE_PROOF_PATH="$RUNNER_TEMP/platform-incident-active-baseline-ra8b/sealed-ra8b-baseline-input.json"
+export R2A9_BASELINE_PROOF_PATH="$RUNNER_TEMP/platform-incident-active-baseline-r2a9/sealed-r2a9-baseline-input.json"
+export RC7_BASELINE_PROOF_PATH="$RUNNER_TEMP/platform-incident-active-baseline-rc7/sealed-rc7-baseline-input.json"
+export R4ED_BASELINE_PROOF_PATH="$RUNNER_TEMP/platform-incident-active-baseline-r4ed/sealed-r4ed-baseline-input.json"
 /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_candidate_baseline_materializer.py" \
   "$ACTIVE_BASELINE_JSON" "$GITHUB_OUTPUT" "$WORKFLOW_MODE" \
   "$INCIDENT_BASELINE_PROOF_PATH" "$INCIDENT_BASELINE_PROOF_AUTHENTICATED" \
@@ -33,6 +38,10 @@ baseline_ra8b="$(sed -n 's/^ra8b_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
 ra8b_release_artifact_id="$(sed -n 's/^ra8b_release_artifact_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
 ra8b_release_archive_sha256="$(sed -n 's/^ra8b_release_archive_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)"
 [[ "$baseline_ra8b" =~ ^(true|false)$ ]]
+baseline_r2a9="$(sed -n 's/^r2a9_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+r2a9_release_artifact_id="$(sed -n 's/^r2a9_release_artifact_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+r2a9_release_archive_sha256="$(sed -n 's/^r2a9_release_archive_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+[[ "$baseline_r2a9" =~ ^(true|false)$ ]]
 baseline_rc7="$(sed -n 's/^rc7_predecessor=//p' "$GITHUB_OUTPUT" | tail -n 1)"
 rc7_release_artifact_id="$(sed -n 's/^rc7_release_artifact_id=//p' "$GITHUB_OUTPUT" | tail -n 1)"
 rc7_release_archive_sha256="$(sed -n 's/^rc7_release_archive_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)"
@@ -85,9 +94,13 @@ else
   test -z "$incident_release_artifact_id$incident_release_artifact_digest$incident_release_archive_sha256$incident_release_json_sha256$incident_failed_job_id$incident_failed_step"
 fi
 if [[ "$baseline_ra8b" == true ]]; then
-  [[ "$baseline_incident" == false && "$baseline_p9" == false && "$baseline_p12" == false && "$baseline_f39" == false && "$baseline_e61" == false && "$baseline_r4ed" == false && "$baseline_rc7" == false && "$baseline_deploy_incident" == false ]]
+  [[ "$baseline_incident" == false && "$baseline_p9" == false && "$baseline_p12" == false && "$baseline_f39" == false && "$baseline_e61" == false && "$baseline_r4ed" == false && "$baseline_r2a9" == false && "$baseline_rc7" == false && "$baseline_deploy_incident" == false ]]
   [[ "$ra8b_release_artifact_id" == 18100544651 && "$ra8b_release_archive_sha256" =~ ^[0-9a-f]{64}$ ]]
   artifact_id="$ra8b_release_artifact_id"
+elif [[ "$baseline_r2a9" == true ]]; then
+  [[ "$baseline_incident" == false && "$baseline_p9" == false && "$baseline_p12" == false && "$baseline_f39" == false && "$baseline_e61" == false && "$baseline_r4ed" == false && "$baseline_ra8b" == false && "$baseline_rc7" == false && "$baseline_deploy_incident" == false ]]
+  [[ "$r2a9_release_artifact_id" == 18231683674 && "$r2a9_release_archive_sha256" =~ ^[0-9a-f]{64}$ ]]
+  artifact_id="$r2a9_release_artifact_id"
 elif [[ "$baseline_deploy_incident" == true ]]; then
   run_meta="$root/original-run.json"
   workflow_meta="$root/deploy-workflow.json"
@@ -482,6 +495,10 @@ if [[ "$artifact_id" == fallback-* ]]; then
 fi
 artifact_meta="$root/artifact-metadata.json"
 if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" > "$artifact_meta"; then
+  if [[ "$baseline_r2a9" == true ]]; then
+    echo "2a9 predecessor baseline requires the exact unexpired original artifact." >&2
+    exit 1
+  fi
   if [[ "$baseline_p9" == true || "$baseline_deploy_incident" == true || "$baseline_f39" == true || "$baseline_e61" == true || "$baseline_r4ed" == true || "$baseline_rc7" == true || "$baseline_ra8b" == true ]]; then
     echo "Exact attested predecessor baseline artifact metadata became unavailable." >&2
     exit 1
@@ -490,10 +507,10 @@ if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" > "$ar
     --root "$root/expired-E-fallback" --active-json "$ACTIVE_BASELINE_JSON" --github-output "$GITHUB_OUTPUT"
   exit 0
 fi
-expected_size="$(/usr/bin/python3 -I -B - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_incident" "$baseline_p9" "$baseline_deploy_incident" "$incident_release_artifact_digest" "$baseline_f39" "$f39_release_artifact_digest" "$baseline_e61" "$e61_release_artifact_digest" "$baseline_r4ed" "$baseline_rc7" "$baseline_ra8b" <<'PY'
+expected_size="$(/usr/bin/python3 -I -B - "$artifact_meta" "$artifact_id" "$baseline_run_id" "$baseline_attempt" "$baseline_sha" "$baseline_incident" "$baseline_p9" "$baseline_deploy_incident" "$incident_release_artifact_digest" "$baseline_f39" "$f39_release_artifact_digest" "$baseline_e61" "$e61_release_artifact_digest" "$baseline_r4ed" "$baseline_rc7" "$baseline_ra8b" "$baseline_r2a9" <<'PY'
 import json, os, re, sys
 from pathlib import Path
-path, artifact_id, run_id, attempt, source, incident_text, p9_text, deploy_incident_text, expected_deploy_digest, f39_text, expected_f39_digest, e61_text, expected_e61_digest, r4ed_text, rc7_text, ra8b_text = sys.argv[1:]
+path, artifact_id, run_id, attempt, source, incident_text, p9_text, deploy_incident_text, expected_deploy_digest, f39_text, expected_f39_digest, e61_text, expected_e61_digest, r4ed_text, rc7_text, ra8b_text, r2a9_text = sys.argv[1:]
 value = json.loads(Path(path).read_text(encoding="utf-8"))
 linked = value.get("workflow_run")
 size = value.get("size_in_bytes")
@@ -533,6 +550,13 @@ if ra8b_text == "true":
     if (value.get("id") != pin.artifact_id or value.get("digest") != pin.digest
             or size != pin.size or value.get("expired") is not False):
         raise SystemExit("a8b predecessor baseline artifact differs from its authenticated proof")
+if r2a9_text == "true":
+    sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
+    from tools.platform_incident_deploy_baseline import R2A9_PROFILE
+    pin = R2A9_PROFILE.release_artifact
+    if (value.get("id") != pin.artifact_id or value.get("digest") != pin.digest
+            or size != pin.size or value.get("expired") is not False):
+        raise SystemExit("2a9 predecessor baseline artifact differs from its authenticated proof")
 if rc7_text == "true":
     sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
     from tools.platform_incident_deploy_baseline import RC7_PROFILE
@@ -586,11 +610,11 @@ gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$out
 test "$(stat -c '%s' -- "$outer")" = "$expected_size"
 printf '%s  %s\n' "$outer_digest" "$outer" | sha256sum -c - >/dev/null 2>&1
 fi
-/usr/bin/python3 -I -B - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" "$baseline_p9" "$baseline_p12" "$baseline_deploy_incident" "$incident_release_archive_sha256" "$incident_release_json_sha256" "$baseline_f39" "$f39_release_archive_sha256" "$f39_release_json_sha256" "$baseline_e61" "$e61_release_archive_sha256" "$e61_release_json_sha256" "$baseline_r4ed" "$r4ed_release_archive_sha256" "$baseline_rc7" "$rc7_release_archive_sha256" "$baseline_ra8b" "$ra8b_release_archive_sha256" <<'PY'
+/usr/bin/python3 -I -B - "$outer" "$root" "$baseline_slug" "$baseline_sha" "$(sed -n 's/^release_json_sha256=//p' "$GITHUB_OUTPUT" | tail -n 1)" "$artifact_id" "$outer_digest" "$baseline_run_id" "$baseline_attempt" "$GITHUB_OUTPUT" "$baseline_incident" "$baseline_p9" "$baseline_p12" "$baseline_deploy_incident" "$incident_release_archive_sha256" "$incident_release_json_sha256" "$baseline_f39" "$f39_release_archive_sha256" "$f39_release_json_sha256" "$baseline_e61" "$e61_release_archive_sha256" "$e61_release_json_sha256" "$baseline_r4ed" "$r4ed_release_archive_sha256" "$baseline_rc7" "$rc7_release_archive_sha256" "$baseline_ra8b" "$ra8b_release_archive_sha256" "$baseline_r2a9" "$r2a9_release_archive_sha256" <<'PY'
 import hashlib, json, os, re, stat, sys, zipfile
 from pathlib import Path
 import tarfile
-outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text, p9_text, p12_text, deploy_incident_text, deploy_incident_archive_sha, deploy_incident_release_json_sha, f39_text, f39_archive_sha, f39_release_json_sha, e61_text, e61_archive_sha, e61_release_json_sha, r4ed_text, r4ed_archive_sha, rc7_text, rc7_archive_sha, ra8b_text, ra8b_archive_sha = sys.argv[1:]
+outer, root, slug, source, release_json_sha, artifact_id, digest, run_id, attempt, output, incident_text, p9_text, p12_text, deploy_incident_text, deploy_incident_archive_sha, deploy_incident_release_json_sha, f39_text, f39_archive_sha, f39_release_json_sha, e61_text, e61_archive_sha, e61_release_json_sha, r4ed_text, r4ed_archive_sha, rc7_text, rc7_archive_sha, ra8b_text, ra8b_archive_sha, r2a9_text, r2a9_archive_sha = sys.argv[1:]
 members = [f"{slug}.tar.gz", f"{slug}.tar.gz.sha256", "RELEASE.provenance.json"]
 destination = Path(root)
 with zipfile.ZipFile(outer, allowZip64=False) as bundle:
@@ -613,6 +637,12 @@ if ra8b_text == "true":
     if (archive_sha != ra8b_archive_sha or archive_sha != RA8B_HOST_DIGESTS["archive_sha256"]
             or release_json_sha != RA8B_HOST_DIGESTS["release_json_sha256"]):
         raise SystemExit("a8b predecessor baseline archive differs from its authenticated proof")
+if r2a9_text == "true":
+    sys.path.insert(0, str(Path.cwd() / "target-source/platform"))
+    from tools.platform_incident_deploy_baseline import R2A9_HOST_DIGESTS
+    if (archive_sha != r2a9_archive_sha or archive_sha != R2A9_HOST_DIGESTS["archive_sha256"]
+            or release_json_sha != R2A9_HOST_DIGESTS["release_json_sha256"]):
+        raise SystemExit("2a9 predecessor baseline archive differs from its authenticated proof")
 if rc7_text == "true" and archive_sha != rc7_archive_sha:
     raise SystemExit("c7 predecessor baseline archive differs from its authenticated proof")
 if r4ed_text == "true" and archive_sha != r4ed_archive_sha:

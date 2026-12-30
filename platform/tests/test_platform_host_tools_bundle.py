@@ -309,6 +309,7 @@ class HostToolsBundleTests(unittest.TestCase):
             "Exact baseline journeys and migration compatibility",
             "Candidate acceptance required gate",
             "Verify and seal exact target and baseline archives",
+            "Cover production",
             "Dispatch automatic post-deploy live QA",
         ]
         return [
@@ -1153,7 +1154,7 @@ class HostToolsBundleTests(unittest.TestCase):
         workflow_display_names = {
             job.get("name", job_id) for job_id, job in workflow_jobs.items()
         }
-        self.assertEqual(len(workflow_jobs), 19)
+        self.assertEqual(len(workflow_jobs), 20)
         self.assertEqual(workflow_display_names, operator_provisioner.PREFLIGHT_EXPECTED_JOB_NAMES)
         self.assertEqual({row["name"] for row in jobs}, workflow_display_names)
         self.assertEqual(
@@ -1286,9 +1287,22 @@ class HostToolsBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(operator_provisioner.ProvisionError, "preflight_job_graph_mismatch"):
             operator_provisioner.verify_preflight_job_set(jobs, mode="preflight")
 
+        for replacement in (None, "Cover production / Guard maintenance route"):
+            invalid = self._preflight_jobs_fixture()
+            cover = next(row for row in invalid if row["name"] == "Cover production")
+            if replacement is None:
+                invalid.remove(cover)
+            else:
+                cover["name"] = replacement
+            with self.subTest(cover=replacement), self.assertRaisesRegex(
+                operator_provisioner.ProvisionError, "preflight_job_graph_mismatch",
+            ):
+                operator_provisioner.verify_preflight_job_set(invalid, mode="preflight")
+
         for job_name in (
             "Candidate acceptance required gate",
             "Verify and seal exact target and baseline archives",
+            "Cover production",
             "Dispatch automatic post-deploy live QA",
         ):
             unexpected_success = self._preflight_jobs_fixture()

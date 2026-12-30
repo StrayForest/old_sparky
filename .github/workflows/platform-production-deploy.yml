@@ -856,6 +856,8 @@ jobs:
       incident_baseline_proof_artifact_digest: ${{ steps.publish_incident_baseline_proof.outputs.artifact-digest }}
       ra8b_baseline_proof_artifact_id: ${{ steps.publish_ra8b_baseline_proof.outputs.artifact-id }}
       ra8b_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_ra8b_baseline_proof.outputs.artifact-digest) }}
+      r2a9_baseline_proof_artifact_id: ${{ steps.publish_r2a9_baseline_proof.outputs.artifact-id }}
+      r2a9_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_r2a9_baseline_proof.outputs.artifact-digest) }}
       rc7_baseline_proof_artifact_id: ${{ steps.publish_rc7_baseline_proof.outputs.artifact-id }}
       rc7_baseline_proof_artifact_digest: ${{ format('sha256:{0}', steps.publish_rc7_baseline_proof.outputs.artifact-digest) }}
       r4ed_baseline_proof_artifact_id: ${{ steps.publish_r4ed_baseline_proof.outputs.artifact-id }}
@@ -1567,14 +1569,24 @@ jobs:
           (steps.active-baseline.outputs.source_sha == 'a8b599d7ce5c342b7433d5d9e35b3835e6631f9f' ||
           steps.active-baseline.outputs.release_slug == 'gha-52417854640-1-a8b599d7ce5c') }}
         shell: bash
-        env:
+        env: &recovered_host_env
+          ACTIVE_PAIR: ${{ steps.active-baseline.outputs.source_sha }}:${{ steps.active-baseline.outputs.release_slug }}
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
           PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
           HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
-        run: |
+        run: &recovered_host |
           set -euo pipefail
           umask 077
+          case "$ACTIVE_PAIR" in
+            a8b599d7ce5c342b7433d5d9e35b3835e6631f9f:gha-52417854640-1-a8b599d7ce5c)
+              profile=ra8b
+              expected="--expected-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f --expected-release-slug gha-52417854640-1-a8b599d7ce5c --expected-run-id 52417854640 --expected-run-attempt 1" ;;
+            2a9e17dd6d5cb24e3deec6b252908b00443d576f:gha-52730588491-1-2a9e17dd6d5c)
+              profile=r2a9
+              expected="--expected-source-sha 2a9e17dd6d5cb24e3deec6b252908b00443d576f --expected-release-slug gha-52730588491-1-2a9e17dd6d5c --expected-run-id 52730588491 --expected-run-attempt 1" ;;
+            *) exit 1 ;;
+          esac
           test -n "${PROD_SSH_HOST:-}" && test -n "${PROD_SSH_USER:-}" && test -n "${PROD_SSH_KEY:-}"
           test "$HOST_TOOLS_SHA" = "06f091310f276bcd1cea6a430a3bfad72b49ad74"
           test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
@@ -1590,13 +1602,13 @@ jobs:
               echo "Verified host SSH material is unsafe." >&2; exit 1;
             }
           done
-          root="$RUNNER_TEMP/platform-incident-active-baseline-ra8b"
+          root="$RUNNER_TEMP/platform-incident-active-baseline-$profile"
           test ! -e "$root" && test ! -L "$root"
           install -d -m 700 "$root"
           host_proof="$root/host-readonly-proof.json"
           install -m 600 /dev/null "$host_proof"
           remote=(ssh -n -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$ssh_dir/config" -i "$ssh_dir/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST")
-          remote_command="sudo -n /usr/bin/python3.12 -I -B /opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}/platform_candidate_acceptance_receipt.py verify-active-release-from-receipts --app-dir /opt/oldsparky/platform --expected-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f --expected-release-slug gha-52417854640-1-a8b599d7ce5c --expected-run-id 52417854640 --expected-run-attempt 1"
+          remote_command="sudo -n /usr/bin/python3.12 -I -B /opt/oldsparky/platform/shared/host-tools/${HOST_TOOLS_SHA}/platform_candidate_acceptance_receipt.py verify-active-release-from-receipts --app-dir /opt/oldsparky/platform $expected"
           remote_status=0
           if (
             ulimit -f 64
@@ -1608,7 +1620,7 @@ jobs:
             remote_status="$?"
           fi
           test "$remote_status" = 0 || {
-            echo "Exact active a8b release verification failed." >&2; exit 1;
+            echo "Exact active $profile release verification failed." >&2; exit 1;
           }
           test "$(stat -c '%F:%u:%h:%a' -- "$host_proof")" = "regular file:$(id -u):1:600"
           host_proof_size="$(stat -c '%s' -- "$host_proof")"
@@ -1619,7 +1631,8 @@ jobs:
         if: >-
           ${{ steps.verify_ra8b_active_baseline_on_host.outcome == 'success' }}
         shell: bash
-        env:
+        env: &recovered_create_env
+          ACTIVE_PAIR: ${{ steps.active-baseline.outputs.source_sha }}:${{ steps.active-baseline.outputs.release_slug }}
           GH_TOKEN: ${{ github.token }}
           ACTIVE_BASELINE_JSON: ${{ steps.active-baseline.outputs.identity }}
           WORKFLOW_MODE: ${{ inputs.mode }}
@@ -1629,21 +1642,29 @@ jobs:
           AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
           AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
           HOST_TOOLS_SHA: ${{ env.HOST_TOOLS_SHA }}
-        run: |
+        run: &recovered_create |
           set -euo pipefail
           umask 077
           test "$WORKFLOW_MODE" = "deploy"
           test "$GITHUB_ACTOR" = "github-actions[bot]"
           test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
           test "$GITHUB_REF" = "refs/heads/dev"
-          root="$RUNNER_TEMP/platform-incident-active-baseline-ra8b"
+          case "$ACTIVE_PAIR" in
+            a8b599d7ce5c342b7433d5d9e35b3835e6631f9f:gha-52417854640-1-a8b599d7ce5c)
+              profile=ra8b
+              set -- create-ra8b-proof --incident-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f ;;
+            2a9e17dd6d5cb24e3deec6b252908b00443d576f:gha-52730588491-1-2a9e17dd6d5c)
+              profile=r2a9
+              set -- create-r2a9-proof --incident-source-sha 2a9e17dd6d5cb24e3deec6b252908b00443d576f ;;
+            *) exit 1 ;;
+          esac
+          root="$RUNNER_TEMP/platform-incident-active-baseline-$profile"
           test -d "$root" && test ! -L "$root"
           host_proof="$root/host-readonly-proof.json"
-          proof_output="$root/ra8b-baseline-input.json"
+          proof_output="$root/$profile-baseline-input.json"
           test "$(stat -c '%F:%u:%h:%a' -- "$host_proof")" = "regular file:$(id -u):1:600"
           test ! -e "$proof_output" && test ! -L "$proof_output"
-          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" create-ra8b-proof \
-            --incident-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f \
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" "$@" \
             --host-proof-path "$host_proof" \
             --output "$proof_output" \
             --consumer-target-sha "$TARGET_SHA" \
@@ -1667,6 +1688,35 @@ jobs:
         with:
           name: platform-incident-active-baseline-ra8b-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/platform-incident-active-baseline-ra8b/ra8b-baseline-input.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Verify exact active 2a9 baseline on the live host
+        id: verify_r2a9_active_baseline_on_host
+        if: >-
+          ${{ inputs.mode == 'deploy' && github.actor == 'github-actions[bot]' &&
+          (steps.active-baseline.outputs.source_sha == '2a9e17dd6d5cb24e3deec6b252908b00443d576f' ||
+          steps.active-baseline.outputs.release_slug == 'gha-52730588491-1-2a9e17dd6d5c') }}
+        shell: bash
+        env: *recovered_host_env
+        run: *recovered_host
+
+      - name: Create exact 2a9 predecessor baseline proof
+        id: create_r2a9_baseline_proof
+        if: >-
+          ${{ steps.verify_r2a9_active_baseline_on_host.outcome == 'success' }}
+        shell: bash
+        env: *recovered_create_env
+        run: *recovered_create
+
+      - name: Publish exact 2a9 predecessor baseline proof
+        id: publish_r2a9_baseline_proof
+        if: >-
+          ${{ steps.create_r2a9_baseline_proof.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: platform-incident-active-baseline-r2a9-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-incident-active-baseline-r2a9/r2a9-baseline-input.json
           if-no-files-found: error
           retention-days: 1
 
@@ -2654,66 +2704,23 @@ jobs:
             rmdir -- "$f39_incident_root"
           fi
           test ! -e "$f39_incident_root" && test ! -L "$f39_incident_root"
-          ra8b_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-ra8b"
-          if [[ -e "$ra8b_incident_root" || -L "$ra8b_incident_root" ]]; then
-            test -d "$ra8b_incident_root" && test ! -L "$ra8b_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$ra8b_incident_root")" = "directory:$(id -u):2:700"
-            for ra8b_file in host-readonly-proof.json ra8b-baseline-input.json sealed-ra8b-baseline-input.json; do
-              ra8b_path="$ra8b_incident_root/$ra8b_file"
-              if [[ -e "$ra8b_path" || -L "$ra8b_path" ]]; then
-                test "$(stat -c '%F:%u:%h:%a' -- "$ra8b_path")" = "regular file:$(id -u):1:600"
-                rm -f -- "$ra8b_path"
-              fi
-              test ! -e "$ra8b_path" && test ! -L "$ra8b_path"
-            done
-            rmdir -- "$ra8b_incident_root"
-          fi
-          test ! -e "$ra8b_incident_root" && test ! -L "$ra8b_incident_root"
-          rc7_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-rc7"
-          if [[ -e "$rc7_incident_root" || -L "$rc7_incident_root" ]]; then
-            test -d "$rc7_incident_root" && test ! -L "$rc7_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$rc7_incident_root")" = "directory:$(id -u):2:700"
-            for rc7_file in host-readonly-proof.json rc7-baseline-input.json sealed-rc7-baseline-input.json; do
-              rc7_path="$rc7_incident_root/$rc7_file"
-              if [[ -e "$rc7_path" || -L "$rc7_path" ]]; then
-                test "$(stat -c '%F:%u:%h:%a' -- "$rc7_path")" = "regular file:$(id -u):1:600"
-                rm -f -- "$rc7_path"
-              fi
-              test ! -e "$rc7_path" && test ! -L "$rc7_path"
-            done
-            rmdir -- "$rc7_incident_root"
-          fi
-          test ! -e "$rc7_incident_root" && test ! -L "$rc7_incident_root"
-          r4ed_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
-          if [[ -e "$r4ed_incident_root" || -L "$r4ed_incident_root" ]]; then
-            test -d "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_incident_root")" = "directory:$(id -u):2:700"
-            for r4ed_file in host-readonly-proof.json r4ed-baseline-input.json sealed-r4ed-baseline-input.json; do
-              r4ed_path="$r4ed_incident_root/$r4ed_file"
-              if [[ -e "$r4ed_path" || -L "$r4ed_path" ]]; then
-                test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_path")" = "regular file:$(id -u):1:600"
-                rm -f -- "$r4ed_path"
-              fi
-              test ! -e "$r4ed_path" && test ! -L "$r4ed_path"
-            done
-            rmdir -- "$r4ed_incident_root"
-          fi
-          test ! -e "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
-          e61_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-e61"
-          if [[ -e "$e61_incident_root" || -L "$e61_incident_root" ]]; then
-            test -d "$e61_incident_root" && test ! -L "$e61_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$e61_incident_root")" = "directory:$(id -u):2:700"
-            for e61_file in host-readonly-proof.json e61-baseline-input.json sealed-e61-baseline-input.json; do
-              e61_path="$e61_incident_root/$e61_file"
-              if [[ -e "$e61_path" || -L "$e61_path" ]]; then
-                test "$(stat -c '%F:%u:%h:%a' -- "$e61_path")" = "regular file:$(id -u):1:600"
-                rm -f -- "$e61_path"
-              fi
-              test ! -e "$e61_path" && test ! -L "$e61_path"
-            done
-            rmdir -- "$e61_incident_root"
-          fi
-          test ! -e "$e61_incident_root" && test ! -L "$e61_incident_root"
+          for profile in ra8b r2a9 rc7 r4ed e61; do
+            proof_dir="$RUNNER_TEMP/platform-incident-active-baseline-$profile"
+            if [[ -e "$proof_dir" || -L "$proof_dir" ]]; then
+              test -d "$proof_dir" && test ! -L "$proof_dir"
+              test "$(stat -c '%F:%u:%h:%a' -- "$proof_dir")" = "directory:$(id -u):2:700"
+              for proof_file in host-readonly-proof.json "$profile-baseline-input.json" "sealed-$profile-baseline-input.json"; do
+                proof_path="$proof_dir/$proof_file"
+                if [[ -e "$proof_path" || -L "$proof_path" ]]; then
+                  test "$(stat -c '%F:%u:%h:%a' -- "$proof_path")" = "regular file:$(id -u):1:600"
+                  rm -f -- "$proof_path"
+                fi
+                test ! -e "$proof_path" && test ! -L "$proof_path"
+              done
+              rmdir -- "$proof_dir"
+            fi
+            test ! -e "$proof_dir" && test ! -L "$proof_dir"
+          done
           ssh_dir="$RUNNER_TEMP/platform-host-capability-ssh"
           if [[ -d "$ssh_dir" && ! -L "$ssh_dir" ]]; then
             rm -f -- "$ssh_dir/id_ed25519" "$ssh_dir/known_hosts" "$ssh_dir/known_hosts.scan" "$ssh_dir/known_hosts.scan.1" "$ssh_dir/known_hosts.scan.2" "$ssh_dir/config" "$ssh_dir/control.sock" "$ssh_dir/control-master" "$ssh_dir/control-master.sock"
@@ -4871,6 +4878,7 @@ jobs:
           needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-52417854640-1-a8b599d7ce5c') }}
         shell: bash
         env:
+          ACTIVE_PAIR: ${{ needs.host-capability-preflight.outputs.baseline_source_sha }}:${{ needs.host-capability-preflight.outputs.baseline_release_slug }}
           GH_TOKEN: ${{ github.token }}
           WORKFLOW_MODE: ${{ inputs.mode }}
           GITHUB_ACTOR: ${{ github.actor }}
@@ -4881,22 +4889,30 @@ jobs:
           AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
           AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
           HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}
-        run: |
+        run: &recovered_seal |
           set -euo pipefail
           umask 077
           test "$WORKFLOW_MODE" = "deploy"
           test "$GITHUB_ACTOR" = "github-actions[bot]"
           test "$GITHUB_REPOSITORY" = "StrayForest/old_sparky"
           test "$GITHUB_REF" = "refs/heads/dev"
-          [[ "$RA8B_BASELINE_PROOF_ARTIFACT_ID" =~ ^[1-9][0-9]{0,31}$ ]]
-          root="$RUNNER_TEMP/platform-incident-active-baseline-ra8b"
+          case "$ACTIVE_PAIR" in
+            a8b599d7ce5c342b7433d5d9e35b3835e6631f9f:gha-52417854640-1-a8b599d7ce5c)
+              profile=ra8b; id=$RA8B_BASELINE_PROOF_ARTIFACT_ID; digest=$RA8B_BASELINE_PROOF_ARTIFACT_DIGEST
+              set -- verify-ra8b-proof-artifact --incident-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f ;;
+            2a9e17dd6d5cb24e3deec6b252908b00443d576f:gha-52730588491-1-2a9e17dd6d5c)
+              profile=r2a9; id=$R2A9_BASELINE_PROOF_ARTIFACT_ID; digest=$R2A9_BASELINE_PROOF_ARTIFACT_DIGEST
+              set -- verify-r2a9-proof-artifact --incident-source-sha 2a9e17dd6d5cb24e3deec6b252908b00443d576f ;;
+            *) exit 1 ;;
+          esac
+          [[ "$id" =~ ^[1-9][0-9]{0,31}$ ]]
+          root="$RUNNER_TEMP/platform-incident-active-baseline-$profile"
           test ! -e "$root" && test ! -L "$root"
           install -d -m 700 "$root"
-          proof_output="$root/sealed-ra8b-baseline-input.json"
-          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" verify-ra8b-proof-artifact \
-            --incident-source-sha a8b599d7ce5c342b7433d5d9e35b3835e6631f9f \
-            --artifact-id "$RA8B_BASELINE_PROOF_ARTIFACT_ID" \
-            --artifact-digest "$RA8B_BASELINE_PROOF_ARTIFACT_DIGEST" \
+          proof_output="$root/sealed-$profile-baseline-input.json"
+          /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/target-source/platform/tools/platform_incident_deploy_baseline.py" "$@" \
+            --artifact-id "$id" \
+            --artifact-digest "$digest" \
             --output-proof "$proof_output" \
             --consumer-target-sha "$TARGET_SHA" \
             --consumer-run-id "$GITHUB_RUN_ID" \
@@ -4912,6 +4928,27 @@ jobs:
           proof_sha256="$(sha256sum "$proof_output" | awk '{print $1}')"
           [[ "$proof_sha256" =~ ^[0-9a-f]{64}$ ]]
           printf 'authenticated=true\nproof_sha256=%s\n' "$proof_sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate exact 2a9 predecessor baseline proof
+        id: verify_r2a9_baseline_proof
+        if: >-
+          ${{ inputs.mode == 'deploy' && github.actor == 'github-actions[bot]' &&
+          (needs.host-capability-preflight.outputs.baseline_source_sha == '2a9e17dd6d5cb24e3deec6b252908b00443d576f' ||
+          needs.host-capability-preflight.outputs.baseline_release_slug == 'gha-52730588491-1-2a9e17dd6d5c') }}
+        shell: bash
+        env:
+          ACTIVE_PAIR: ${{ needs.host-capability-preflight.outputs.baseline_source_sha }}:${{ needs.host-capability-preflight.outputs.baseline_release_slug }}
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          R2A9_BASELINE_PROOF_ARTIFACT_ID: ${{ needs.host-capability-preflight.outputs.r2a9_baseline_proof_artifact_id }}
+          R2A9_BASELINE_PROOF_ARTIFACT_DIGEST: ${{ needs.host-capability-preflight.outputs.r2a9_baseline_proof_artifact_digest }}
+          SECURITY_RUN_ID: ${{ inputs.classifier_run_id }}
+          SECURITY_RUN_ATTEMPT: ${{ inputs.classifier_run_attempt }}
+          AUTODEPLOY_RUN_ID: ${{ inputs.autodeploy_run_id }}
+          AUTODEPLOY_RUN_ATTEMPT: ${{ inputs.autodeploy_run_attempt }}
+          HOST_TOOLS_SHA: ${{ needs.host-capability-preflight.outputs.host_tools_sha }}
+        run: *recovered_seal
 
       - name: Authenticate exact c7 predecessor baseline proof
         id: verify_rc7_baseline_proof
@@ -5080,13 +5117,12 @@ jobs:
           F39_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-f39/sealed-f39-baseline-input.json
           F39_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_f39_baseline_proof.outputs.authenticated }}
           F39_BASELINE_PROOF_SHA256: ${{ steps.verify_f39_baseline_proof.outputs.proof_sha256 }}
-          RA8B_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-ra8b/sealed-ra8b-baseline-input.json
           RA8B_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_ra8b_baseline_proof.outputs.authenticated }}
           RA8B_BASELINE_PROOF_SHA256: ${{ steps.verify_ra8b_baseline_proof.outputs.proof_sha256 }}
-          RC7_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-rc7/sealed-rc7-baseline-input.json
+          R2A9_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_r2a9_baseline_proof.outputs.authenticated }}
+          R2A9_BASELINE_PROOF_SHA256: ${{ steps.verify_r2a9_baseline_proof.outputs.proof_sha256 }}
           RC7_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_rc7_baseline_proof.outputs.authenticated }}
           RC7_BASELINE_PROOF_SHA256: ${{ steps.verify_rc7_baseline_proof.outputs.proof_sha256 }}
-          R4ED_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-r4ed/sealed-r4ed-baseline-input.json
           R4ED_BASELINE_PROOF_AUTHENTICATED: ${{ steps.verify_r4ed_baseline_proof.outputs.authenticated }}
           R4ED_BASELINE_PROOF_SHA256: ${{ steps.verify_r4ed_baseline_proof.outputs.proof_sha256 }}
           E61_BASELINE_PROOF_PATH: ${{ runner.temp }}/platform-incident-active-baseline-e61/sealed-e61-baseline-input.json
@@ -5275,58 +5311,21 @@ jobs:
             rmdir -- "$f39_incident_root"
           fi
           test ! -e "$f39_incident_root" && test ! -L "$f39_incident_root"
-          ra8b_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-ra8b"
-          if [[ -e "$ra8b_incident_root" || -L "$ra8b_incident_root" ]]; then
-            test -d "$ra8b_incident_root" && test ! -L "$ra8b_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$ra8b_incident_root")" = "directory:$(id -u):2:700"
-            ra8b_proof="$ra8b_incident_root/sealed-ra8b-baseline-input.json"
-            if [[ -e "$ra8b_proof" || -L "$ra8b_proof" ]]; then
-              test "$(stat -c '%F:%u:%h:%a' -- "$ra8b_proof")" = "regular file:$(id -u):1:600"
-              rm -f -- "$ra8b_proof"
+          for profile in ra8b r2a9 rc7 r4ed e61; do
+            proof_dir="$RUNNER_TEMP/platform-incident-active-baseline-$profile"
+            if [[ -e "$proof_dir" || -L "$proof_dir" ]]; then
+              test -d "$proof_dir" && test ! -L "$proof_dir"
+              test "$(stat -c '%F:%u:%h:%a' -- "$proof_dir")" = "directory:$(id -u):2:700"
+              proof_path="$proof_dir/sealed-$profile-baseline-input.json"
+              if [[ -e "$proof_path" || -L "$proof_path" ]]; then
+                test "$(stat -c '%F:%u:%h:%a' -- "$proof_path")" = "regular file:$(id -u):1:600"
+                rm -f -- "$proof_path"
+              fi
+              test ! -e "$proof_path" && test ! -L "$proof_path"
+              rmdir -- "$proof_dir"
             fi
-            test ! -e "$ra8b_proof" && test ! -L "$ra8b_proof"
-            rmdir -- "$ra8b_incident_root"
-          fi
-          test ! -e "$ra8b_incident_root" && test ! -L "$ra8b_incident_root"
-          rc7_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-rc7"
-          if [[ -e "$rc7_incident_root" || -L "$rc7_incident_root" ]]; then
-            test -d "$rc7_incident_root" && test ! -L "$rc7_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$rc7_incident_root")" = "directory:$(id -u):2:700"
-            rc7_proof="$rc7_incident_root/sealed-rc7-baseline-input.json"
-            if [[ -e "$rc7_proof" || -L "$rc7_proof" ]]; then
-              test "$(stat -c '%F:%u:%h:%a' -- "$rc7_proof")" = "regular file:$(id -u):1:600"
-              rm -f -- "$rc7_proof"
-            fi
-            test ! -e "$rc7_proof" && test ! -L "$rc7_proof"
-            rmdir -- "$rc7_incident_root"
-          fi
-          test ! -e "$rc7_incident_root" && test ! -L "$rc7_incident_root"
-          r4ed_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-r4ed"
-          if [[ -e "$r4ed_incident_root" || -L "$r4ed_incident_root" ]]; then
-            test -d "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_incident_root")" = "directory:$(id -u):2:700"
-            r4ed_proof="$r4ed_incident_root/sealed-r4ed-baseline-input.json"
-            if [[ -e "$r4ed_proof" || -L "$r4ed_proof" ]]; then
-              test "$(stat -c '%F:%u:%h:%a' -- "$r4ed_proof")" = "regular file:$(id -u):1:600"
-              rm -f -- "$r4ed_proof"
-            fi
-            test ! -e "$r4ed_proof" && test ! -L "$r4ed_proof"
-            rmdir -- "$r4ed_incident_root"
-          fi
-          test ! -e "$r4ed_incident_root" && test ! -L "$r4ed_incident_root"
-          e61_incident_root="$RUNNER_TEMP/platform-incident-active-baseline-e61"
-          if [[ -e "$e61_incident_root" || -L "$e61_incident_root" ]]; then
-            test -d "$e61_incident_root" && test ! -L "$e61_incident_root"
-            test "$(stat -c '%F:%u:%h:%a' -- "$e61_incident_root")" = "directory:$(id -u):2:700"
-            e61_proof="$e61_incident_root/sealed-e61-baseline-input.json"
-            if [[ -e "$e61_proof" || -L "$e61_proof" ]]; then
-              test "$(stat -c '%F:%u:%h:%a' -- "$e61_proof")" = "regular file:$(id -u):1:600"
-              rm -f -- "$e61_proof"
-            fi
-            test ! -e "$e61_proof" && test ! -L "$e61_proof"
-            rmdir -- "$e61_incident_root"
-          fi
-          test ! -e "$e61_incident_root" && test ! -L "$e61_incident_root"
+            test ! -e "$proof_dir" && test ! -L "$proof_dir"
+          done
 
 
   target-candidate-acceptance:
@@ -6132,6 +6131,25 @@ jobs:
           test "$BASELINE_SECURITY" = "$SECURITY_DIGEST"
           printf '%s\n' 'Exact target and baseline candidate acceptance passed.'
 
+  maintenance:
+    name: Cover production
+    needs: candidate-acceptance
+    if: >-
+      !cancelled() && needs.candidate-acceptance.result == 'success' &&
+      github.actor == 'github-actions[bot]' && (inputs.mode == 'deploy' || inputs.mode == 'baseline-reconcile')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/platform-maintenance.yml
+    with:
+      phase: activate
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
+      PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
+      PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+
   # This environment-approved job consumes only the exact handoff and the
   # immutable archive. It checks out only the exact trusted validator source;
   # candidate code is never executed on the runner that receives PROD_SSH_KEY.
@@ -6148,9 +6166,12 @@ jobs:
       - validate-baseline-runtime-proof
       - validate-recovery-baseline
       - candidate-acceptance
+      - maintenance
     if: >-
       always() && !cancelled() &&
       needs.validate-dispatch.result == 'success' &&
+      (inputs.mode == 'recovery-deploy' || github.actor != 'github-actions[bot]' ||
+       (needs.maintenance.result == 'success' && needs.maintenance.outputs.ready == 'true')) &&
       needs.validate-classifier.result == 'success' &&
       needs.host-capability-preflight.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&

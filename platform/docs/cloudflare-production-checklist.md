@@ -119,6 +119,83 @@ details are in
   the live API/catalog/private-route smoke passed with it disabled. Revisit
   only through a dashboard/plan review and an API/mobile/crawler smoke.
 
+## Temporary deployment maintenance
+
+The [maintenance workflow](../../.github/workflows/platform-maintenance.yml)
+is callable only by the automatic production and post-deploy workflows on
+`dev`. Never invoke the controller manually. Automatic deploy and app-bearing
+baseline reconciliation require cover after candidate acceptance and before
+the production job. No-ops, preflight, bootstrap, recovery, exceptional
+operator deployments and diagnostics have no authority over this route.
+
+### Verify prerequisites
+
+1. Confirm named repository secrets are available to the production job.
+   Use `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for the one active zone.
+   Require Zone Read, Workers Routes Edit and account Workers Scripts Edit,
+   including script inventory and disabling previews. Confirm Workers quota
+   and fail-closed routing on errors or quota exhaustion. Never enable
+   fail-open or `passThroughOnException`. Keep the more specific
+   [Draft route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+   `old-sparky.com/draft*` on `old-sparky-draft`. Any additional route outside
+   the exact maintenance binding stops automation.
+2. Require exclusive, stable, globally routable production egress in both
+   address families, direct Cloudflare client IP headers and unmodified
+   HTML and JSON responses. No shared proxy, IP rewriting or bypass header
+   is supported. Only activation uses the existing `PROD_SSH_HOST`,
+   `PROD_SSH_USER` and `PROD_SSH_KEY` with the pinned SSH host key.
+   The controller drops privileges for bounded IPv4 and IPv6 HTTPS reads of
+   `https://old-sparky.com/cdn-cgi/trace`. Each must give HTTP 200, the exact
+   host and one canonical public address of that family. A literal SSH address
+   must match. Both addresses stay in memory and go only into Worker
+   `secret_text` bindings. Never record the values, their hashes or trace
+   bodies. A missing family stops setup. Worker subrequests cannot use the
+   production exception.
+3. For an asset change, review the exact source SHA and compare
+   `git show "$SHA:platform/deploy/maintenance/index.html" | sha256sum`
+   and the equivalent digest for each path in `platform_maintenance.py`
+   against its file pins. Review the pinned SSH transport the same way.
+   Bind the reviewed controller digest in the caller-only workflow and its
+   final digest in `test_platform_secret_job_isolation.py`. Require
+   the offline controller and Worker contracts and exact-SHA Security before
+   deployment. The controller fetches digest-bound bytes without a checkout.
+
+### Verify and recover
+
+Use the exact deploy run ID and attempt. Inspect only job and step states
+with `gh api "repos/StrayForest/old_sparky/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[] | [.name,.status,.conclusion] | @tsv'`.
+Repeat with the authorized post-deploy run and attempt. Require all of the
+following evidence for the same source.
+
+1. `Cover production / Guard maintenance route` records the route ID,
+   `osa-maint-<run>-<attempt>-<short-sha>` and the full owner identity.
+   The successful binding step commits to that route, script metadata,
+   rendered module and source. Both `/` and `/api/` from a hosted runner
+   must return the exact 503 body, `Retry-After: 60`, `no-store` and
+   `X-Old-Sparky-Maintenance: <run>.<attempt>.<full-sha>`. A failed setup
+   can restore the prior route or remove a new one only before host work,
+   with exact unchanged ownership. Uncertain writes stop for inspection.
+2. Require the exact authorized [QA sequence](csp-live-qa-runbook.md#automatic-post-deployment-qa-and-explicit-diagnostics).
+   `Confirm maintenance at handoff` checks the same binding and 503 responses.
+   Only successful Public QA, authenticated UserQA and cleanup let
+   `Reopen after verified cleanup` recheck the owner, remove the route and
+   script, verify the remaining Draft route and confirm a public 200 with
+   no maintenance marker. Keep install and reopening results separate.
+3. On failure retain cover. Record the fixed stage, HTTP status if present
+   and non-secret owner evidence. Correct the underlying cause through the
+   [release procedure](deployment-runbook.md). A fresh automatic deployment
+   can replace the same route in one write only after proof of the older
+   terminal deployment, no active QA children, failed or cancelled matching
+   QA following a successful install, identical coverage and unchanged binding.
+   The new source must equal or descend from the owner. Late runs cannot
+   release the replacement.
+4. For missing evidence, drift, partial setup, failed removal or a foreign
+   route, stop. Have the account owner compare the read-only route and script
+   inventory, timestamps and deployment evidence under independent review.
+   Retain any still-active protection. Require a reviewed, exact-owner repair
+   plan before changes, including cleanup of any proven detached script.
+   Never delete a route by pattern, retry a lost write or bypass QA to reopen.
+
 ## Origin protection
 
 - DONE: UFW permits 80/443 only from managed Cloudflare IPv4/IPv6 ranges and

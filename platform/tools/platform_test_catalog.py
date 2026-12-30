@@ -364,6 +364,7 @@ KNOWN_TEST_MODULES = frozenset(
     test_platform_live_qa_runtime_install
     test_platform_live_qa_wrappers
     test_platform_live_user_qa_browser_gate_evidence
+    test_platform_maintenance
     test_platform_maintenance_qa_evidence
     test_platform_load_acceptance
     test_platform_load_runtime
@@ -596,6 +597,7 @@ TOOL_MODULES = frozenset(
         "test_platform_install_nginx",
         "test_platform_host_tools_bundle",
         "test_platform_incident_deploy_baseline",
+        "test_platform_maintenance",
         "test_platform_maintenance_qa_evidence",
         "test_platform_source_binding_dispatch",
         "test_platform_media_hard_delete",
@@ -791,12 +793,12 @@ TEST_CONTOUR_OVERRIDES: Mapping[tuple[str, str, str], str] = {
 # the sorted current IDs to these digests; a new test therefore needs an
 # explicit catalog update instead of silently inheriting a module default.
 EXPECTED_SNAPSHOT: Mapping[str, object] = {
-    "module_count": 202,
-    "module_digest": "69591f3b036672b28e01562902a3beb8714f0baffc94538c9666ecdb7226c666",
-    "test_count": 3023,
-    "test_id_digest": "6ae1fd920a4c7261af21bc8e945eb73fc74df869b6907a4b69fdb4f235e3c732",
-    "backend_test_count": 2932,
-    "backend_test_id_digest": "f9c16d140c489ecc48cc0771fb069c685fb60ed5bba1c544a873b31d669106b9",
+    "module_count": 203,
+    "module_digest": "5162a9f3934cf1f2cf67d18ab3e0af8e64f9ec66fddd57f110f1e7191724074a",
+    "test_count": 3033,
+    "test_id_digest": "43afd01baf1b6fc91f56ad5827dc57e62faff714da9fdb0cdf009433070927cf",
+    "backend_test_count": 2942,
+    "backend_test_id_digest": "4bce17200ee0fbb3f7e367de8ab017a77418d94fce6161eac16a4c213a30e52b",
     "verification_test_count": 91,
     "verification_test_id_digest": "ecb0ea57831573dbc9b7a1b25392f56597ba9024f573362e0a6241ae62c156c1",
     "verification_classifier_test_count": 46,
@@ -824,10 +826,10 @@ EXPECTED_CONTOUR_SNAPSHOT: Mapping[str, Mapping[str, object]] = {
         "test_id_digest": "c829468255f294954a6fed5620afe6b11822c07e2e8c27cd9437a72dce4060e6",
     },
     "backend-tool-contract": {
-        "module_count": 73,
-        "module_digest": "f9e0890f104a9f37a048ea9b59b7ad523f7887c808597f17148a6d522b6d9208",
-        "test_count": 1023,
-        "test_id_digest": "1ea40721a166716ad725bfdfeb4fcb91cbf636ad32f2adcf71eb66b6dc7b09ce",
+        "module_count": 74,
+        "module_digest": "fa5403e08801c03c3d8f8da5a94417bc454cf89328cbf61a0288272313f07de9",
+        "test_count": 1033,
+        "test_id_digest": "b4060938ef3d3aa66a2ec2545222047c238a75da5431c66d68126c30d8e6961a",
     },
     "backend-integration": {
         "module_count": 43,

@@ -25,6 +25,7 @@ from unittest import mock
 import yaml
 
 from tests import platform_test_lock_support as lock_support
+from tests.test_platform_secret_job_isolation import _assert_maintenance_boundary, _maintenance_sources
 
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
@@ -1863,6 +1864,8 @@ class ReleaseHardeningContractTests(unittest.TestCase):
             )
 
     def test_all_workflow_ssh_secrets_are_scoped_to_trusted_run_steps(self) -> None:
+        maintenance = _maintenance_sources()
+        _assert_maintenance_boundary(self, maintenance)
         secret_names = {"PROD_SSH_HOST", "PROD_SSH_USER", "PROD_SSH_KEY"}
         secret_assignment = re.compile(
             r"^\s+(?P<name>PROD_SSH_(?:HOST|USER|KEY)):\s*"
@@ -1930,6 +1933,13 @@ class ReleaseHardeningContractTests(unittest.TestCase):
                 job = job_match.group("body")
                 ssh_material_created = False
                 ssh_material_cleanup_seen = False
+                if path.name == "platform-production-deploy.yml" and job_name == "maintenance":
+                    # The verified local workflow call forwards exactly three
+                    # named expressions. It has no executable runner of its own.
+                    self.assertEqual(source, maintenance["deploy"])
+                    forwarded = [match.group("name") for match in secret_assignment.finditer(job)]
+                    self.assertCountEqual(forwarded, secret_names)
+                    workflow_expression_count += len(forwarded)
                 job_env = re.search(
                     r"^    env:\n(?P<body>.*?)(?=^    steps:\n|\Z)",
                     job,
@@ -1957,6 +1967,14 @@ class ReleaseHardeningContractTests(unittest.TestCase):
                         match.group("name")
                         for match in secret_assignment.finditer(step)
                     }
+                    if path.name == "platform-maintenance.yml" and job_name == "guard" and step_index == 0:
+                        self.assertEqual(source, maintenance["callee"])
+                        self.assertFalse(step_secrets, location)
+                        self.assertIn("id: guard", step)
+                        for name in secret_names:
+                            binding = name + ": ${{ inputs.phase == 'activate' && secrets." + name + " || '' }}"
+                            self.assertEqual(step.count(binding), 1, location)
+                            step_secrets.add(name)
                     uses_match = re.search(
                         r"^        uses:\s*([^\s#]+)", step, re.MULTILINE
                     )

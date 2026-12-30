@@ -471,6 +471,30 @@ test("pencil preview stays out of debounce, focus changes and pagehide until exp
   expect(writes.slice(1)).toEqual([{ display_name: "NextPlayer" }, { show_discord: true }]);
 });
 
+test("profile card fits whole hero portraits and reserves empty slots", async ({ page }, testInfo) => {
+  if (testInfo.project.name === "desktop") await page.setViewportSize({ width: 1440, height: 768 });
+  await authenticateTestUser(page);
+  await page.goto("/profile/me?tab=heroes");
+  const slots = page.locator(".profile-card-heroes > div");
+  const names = ["Abrams", "Apollo", "Bebop"];
+  await expect(slots.locator("span")).toHaveText(names);
+  await slots.first().scrollIntoViewIfNeeded();
+  const sizes = () => slots.evaluateAll((items) => items.map((slot) => [slot.clientWidth, slot.clientHeight]));
+  const filled = await sizes();
+  for (const [index, [width, height]] of filled.entries()) {
+    const image = slots.nth(index).locator("img");
+    await expect(image).toHaveCSS("object-fit", "contain");
+    await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+    expect(await image.evaluate((img) => [img.clientWidth, img.clientHeight])).toEqual([width, height]);
+    expect(width / height).toBeCloseTo(14 / 19, 1);
+  }
+  for (const name of names) {
+    await page.getByRole("button", { name: "Убрать " + name, exact: true }).click();
+  }
+  await expect(slots.locator("img")).toHaveCount(0);
+  expect(await sizes()).toEqual(filled);
+});
+
 test("profile card keeps its dimensions with hidden and long handles and shared copy feedback", async ({ page }) => {
   await authenticateTestUser(page);
   await page.goto("/profile/me");

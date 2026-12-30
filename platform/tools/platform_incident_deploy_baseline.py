@@ -28,7 +28,9 @@ from platform_backup_success_guard import (  # noqa: E402
     BackupBinding, BackupProofError, GitHubBackupProofApi, validate_receipt_archive,
 )
 from platform_live_qa_sequence import validate_actual_deploy_receipt  # noqa: E402
-from platform_candidate_acceptance_receipt import ReceiptError, validate_receipt as validate_candidate_receipt  # noqa: E402
+from platform_candidate_acceptance_receipt import (  # noqa: E402
+    ReceiptError, validate_baseline_compatibility_value, validate_receipt as validate_candidate_receipt,
+)
 from platform_production_classifier_artifact import validate_manifest  # noqa: E402
 from platform_workflow_provenance import (  # noqa: E402
     validate_autodeploy_dispatch, validate_failed_report_deployment,
@@ -647,12 +649,111 @@ RA8B_HOST_DIGESTS = MappingProxyType({
 # The canonical output includes the recovered operation ID and no timestamps.
 RA8B_HOST_OUTPUT_SHA256 = "70162453047b78a9a97d58ea47183d02953efb5d4e72a6224815cacd973c8608"
 
-_RECOVERED_JOB_DIGESTS = MappingProxyType({RC7_PROFILE: RC7_JOB_DIGESTS, RA8B_PROFILE: RA8B_JOB_DIGESTS})
-_RECOVERED_HOST_DIGESTS = MappingProxyType({RC7_PROFILE: RC7_HOST_DIGESTS, RA8B_PROFILE: RA8B_HOST_DIGESTS})
+R2A9_HOST_TOOLS_SHA = "06f091310f276bcd1cea6a430a3bfad72b49ad74"
+R2A9_PROFILE = FrozenIncidentProfile(
+    name="r2a9", source_sha="2a9e17dd6d5cb24e3deec6b252908b00443d576f",
+    deploy_run_id="52730588491", deploy_attempt="1",
+    release_slug="gha-52730588491-1-2a9e17dd6d5c",
+    failed_job_id=163207624151, failed_job_name="Deploy production",
+    failed_step="Run production preflight or deployment", failed_step_number=26,
+    security_run_id="52728920801", security_attempt="1",
+    security_route=_pin("52728920801", 18230669264,
+        "platform-ci-route-52728920801-1",
+        "sha256:54b93bdc8d86ea077a5dd9ab15670026b3c41d2668001a4be9e3aa29450a632c",
+        602),
+    security_runtime=_pin("52728920801", 18232380150,
+        "platform-release-runtime-proof-52728920801-1",
+        "sha256:72ccb63cda2e3e40f41901629ec4554af4ae76491887d5a77625c5986122029a",
+        2_392),
+    security_job_count=26, autodeploy_run_id="52730158911", autodeploy_attempt="1",
+    backup_run_id="52730250406", backup_attempt="1", backup_job_id=163197677039,
+    backup_artifact=_pin("52730250406", 18232472786,
+        "platform-backup-success-52730250406-1",
+        "sha256:7583a2a6c2b2c1bfdfa8f0bc1e0f1d270a8a3e45623f809a16f2b5dc1e686d56",
+        986),
+    deploy_input=_pin("52730588491", 18232677238,
+        "platform-production-deploy-input-52730588491-1",
+        "sha256:25f8eb8a83c3b6c30ca177d0473ecc055d95e20cb7c31ebedd841aecc2bbd12f",
+        419),
+    host_handoff=_pin("52730588491", 18233260362,
+        "platform-host-tools-handoff-52730588491-1",
+        "sha256:ec18f6a13bb2092e6f552022bfbf567b187c87c9198ab1a723d9b5fd9e8d1eeb",
+        746),
+    host_handoff_producer_job_id="163198995789", host_verifier_job_id="163199142247",
+    host_bundle=_pin("52730588491", 18232146854,
+        "platform-host-tools-bundle-52730588491-1",
+        "sha256:95297e76d2322ce8f648611f0f9f59147b3f05daeb355db9124809675970eb3c",
+        515_616, 8 * 1024 * 1024),
+    release_artifact=_pin("52730588491", 18231683674,
+        "platform-release-artifact-52730588491-1",
+        "sha256:cb79bb49f58073a46c5e164471c3fd261655bb73fed3dd6489fb7c3d60db099d",
+        76_430_368, MAX_RELEASE_ARTIFACT_BYTES),
+    target_acceptance=_pin("52730588491", 18233375192,
+        "platform-candidate-acceptance-52730588491-1",
+        "sha256:b1342e937a1883ec2f468c92e7c8904586cbc37221a28e028e5291c5cdc2fc98",
+        1_021),
+    baseline_acceptance=_pin("52730588491", 18234016147,
+        "platform-baseline-candidate-acceptance-52730588491-1",
+        "sha256:5433af2b9b5f7fe5ee68dc344a2de689f8b5a3c6b528f0006fd90344e52cf0d5",
+        2_775),
+    candidate_handoff=_pin("52730588491", 18232491377,
+        "platform-candidate-acceptance-inputs-52730588491-1",
+        "sha256:22084b40409258754e407922608344b7de7d63fb2eebd245d71b49560ee5b692",
+        152_925_434, 256 * 1024 * 1024),
+    previous_source_sha="f8eedbd95c4807eda83e13f25cec26b3b0b6754b",
+    previous_release_slug="gha-52642119062-1-f8eedbd95c48", previous_run_id="52642119062",
+    previous_release_artifact=_pin("52642119062", 18194928136,
+        "platform-release-artifact-52642119062-1",
+        "sha256:62c2c39cb550abd6829f0e23a2643220c587f5701f67c01e49da4d46209edad4",
+        76_429_848, MAX_RELEASE_ARTIFACT_BYTES),
+    incident_host_tools_sha=R2A9_HOST_TOOLS_SHA, verifier_host_tools_sha=R2A9_HOST_TOOLS_SHA,
+    proof_kind="platform-incident-active-baseline-r2a9-input",
+    proof_member="r2a9-baseline-input.json",
+    proof_artifact_prefix="platform-incident-active-baseline-r2a9-",
+    proof_steps=("Verify exact active 2a9 baseline on the live host",
+                 "Create exact 2a9 predecessor baseline proof",
+                 "Publish exact 2a9 predecessor baseline proof"),
+    sealer_auth_step="Authenticate exact a8b predecessor baseline proof",
+    sealer_auth_conclusion="skipped",
+    incident_keys=F39_INCIDENT_KEYS,
+)
+
+# These checksums bind the original attempts, including every job identity
+# and ordered step outcome. The fresh verifier must reproduce the receipt hashes.
+R2A9_JOB_DIGESTS = MappingProxyType({
+    "security": "51fabfae1267c0328e90ae954af26941e5a717c34ec601d8435f5364bdb0319a",
+    "auto": "c0d9c4ae2a1d3c6f360c63ce4b70f238389520bca4b7b3f066552bfd2c655591",
+    "backup": "289e177e01bbc9f3bb0b9d8b0e1c5c3bfeec5a19c3b2c117a961b383da059112",
+    "deploy": "5f1eb1d8cfab6efc4bb13a0aad651179ccb38f91cad628dda3e0a603ee7c5454",
+})
+R2A9_HOST_DIGESTS = MappingProxyType({
+    "release_json_sha256": "92727d53304161fb682829682f3e26e391e15f4b70828a9370d7d220c9556bfb",
+    "archive_sha256": "bf202d990052f8ebb1978504fb67f26ffcc08d83a3534dc3a3c555f55f0c0469",
+    "baseline_release_json_sha256": "f9378d53c60bf8024e0946597d2224932d16f62360a1da14145a06ce05bf7a61",
+    "candidate_unit_config_sha256": "a02c80eb06d6d7220150d3b037a92246a8370196f588839160aaaa071b1134b5",
+    "candidate_receipt_sha256": "a236b27448fa452c438cca35f69ac69aef5e896f1b82f7330f501f7d8dcfdf18",
+    "baseline_receipt_sha256": "61eaf266801b18a68f35e93dfc29706ea8ad078dca4634598f3118b0b6bb137d",
+    "baseline_compatibility_receipt_sha256": "d2f1d85889d38cf0e4316956081fadfd7538a6b95a185473331eb15fe7740b2e",
+    "host_proof_sha256": "66b15976ec13a2ebc5a7e697562500c99fb9525f219cc2fcba6162e4cd37891b",
+    "opened_receipt_sha256": "85b68ae008d00c044b060aed24c62d2373e2d1d338ab1368f94a7eeb708041cb",
+})
+R2A9_HOST_OUTPUT_SHA256 = "267536a79fc79989a82bcc02d7703081115c831c174b61f575205c85ede9917a"
+R2A9_RELEASE_TIMING = _pin(
+    "52730588491", 18232864061, "platform-release-timing-52730588491-1",
+    "sha256:0ea34a3728356d1717064e3e05cad51fbfd5ee52d6b4fe91c79ebca9544eca04", 935,
+)
+
+_RECOVERED_JOB_DIGESTS = MappingProxyType({
+    RC7_PROFILE: RC7_JOB_DIGESTS, RA8B_PROFILE: RA8B_JOB_DIGESTS, R2A9_PROFILE: R2A9_JOB_DIGESTS,
+})
+_RECOVERED_HOST_DIGESTS = MappingProxyType({
+    RC7_PROFILE: RC7_HOST_DIGESTS, RA8B_PROFILE: RA8B_HOST_DIGESTS, R2A9_PROFILE: R2A9_HOST_DIGESTS,
+})
 
 FROZEN_PROFILES = MappingProxyType({
     "f39": F39_PROFILE, "e61": E61_PROFILE, "r4ed": R4ED_PROFILE, "rc7": RC7_PROFILE,
     "ra8b": RA8B_PROFILE,
+    "r2a9": R2A9_PROFILE,
 })
 
 
@@ -665,6 +766,8 @@ def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
         return FROZEN_PROFILES["rc7"]
     if command in {"create-ra8b-proof", "verify-ra8b-proof-artifact"}:
         return FROZEN_PROFILES["ra8b"]
+    if command in {"create-r2a9-proof", "verify-r2a9-proof-artifact"}:
+        return FROZEN_PROFILES["r2a9"]
     if command in {"create-r4ed-proof", "verify-r4ed-proof-artifact"}:
         return FROZEN_PROFILES["r4ed"]
     return None
@@ -842,6 +945,8 @@ def validate_frozen_host_readonly_proof(
         raise IncidentBaselineError("host_tools_generation_invalid")
     if profile is RA8B_PROFILE and hashlib.sha256(_canonical(value)).hexdigest() != RA8B_HOST_OUTPUT_SHA256:
         raise IncidentBaselineError("ra8b_host_output_invalid")
+    if profile is R2A9_PROFILE and hashlib.sha256(_canonical(value)).hexdigest() != R2A9_HOST_OUTPUT_SHA256:
+        raise IncidentBaselineError("r2a9_host_output_invalid")
     return dict(value)
 
 
@@ -1018,6 +1123,8 @@ def validate_frozen_proof(
                       for key, digest in _RECOVERED_HOST_DIGESTS[profile].items()})
     if profile is RA8B_PROFILE:
         fixed["host_readonly_output_sha256"] = RA8B_HOST_OUTPUT_SHA256
+    if profile is R2A9_PROFILE:
+        fixed["host_readonly_output_sha256"] = R2A9_HOST_OUTPUT_SHA256
     if profile.nested_proof_pin is not None:
         fixed.update({
             "verifier_host_tools_sha": profile.verifier_host_tools_sha,
@@ -1377,6 +1484,10 @@ def _validate_frozen_deploy_jobs(
         _assert_step(sealer, "Authenticate exact 4ed predecessor baseline proof", "skipped")
     if profile is RA8B_PROFILE:
         _assert_step(sealer, "Authenticate exact 1e61 predecessor baseline proof", "skipped")
+    if profile is R2A9_PROFILE:
+        _assert_step(sealer, "Authenticate exact c7 predecessor baseline proof", "skipped")
+        _assert_step(sealer, "Authenticate exact 1e61 predecessor baseline proof", "skipped")
+        _assert_step(failed, "Upload opened-release reconciliation evidence", "skipped")
     target_acceptance = by_name["Exact target artifact acceptance"]
     for name in (
         "Authenticate sealed inputs independently for target acceptance",
@@ -1527,7 +1638,7 @@ def _validate_frozen_acceptance_artifacts(
         raise IncidentBaselineError(f"{prefix}_baseline_archive_digest_invalid")
     try:
         validate_candidate_receipt(
-            baseline_raw,
+            baseline_raw, allow_database_binding=profile is R2A9_PROFILE,
             expected=_receipt_expected(
                 source_sha=F39_PREVIOUS_SOURCE_SHA, release_slug=F39_PREVIOUS_RELEASE_SLUG,
                 archive_sha=baseline_archive_sha,
@@ -1561,6 +1672,31 @@ def _validate_frozen_acceptance_artifacts(
         "outer_artifact_digest": F39_RELEASE_ARTIFACT_DIGEST,
         "run_id": F39_DEPLOY_RUN_ID, "run_attempt": F39_DEPLOY_ATTEMPT,
     }
+    if profile is R2A9_PROFILE:
+        # This predecessor alone used the database-bound E gate and ran E
+        # again on the schema migrated by the authenticated candidate.
+        if (compatibility_doc.get("schema_version") != 2 or compatibility_doc.get("alembic") != {
+            "baseline_head": "20261228_0060", "candidate_head": "20261228_0061",
+            "revision_count": 61, "candidate_revision_count": 62,
+            "baseline_revisions_sha256": "cb2ffd8384f03cb18cbd556bda57f16f0239231a986a1c219f8225722fcfeb0e",
+            "candidate_revisions_sha256": "0715c16f548032ff42afaae3e72627dcb09a97eeca3794c42e503f6f32c3b081",
+            "added_revision": {
+                "down_revision": ["20261228_0060"], "revision": "20261228_0061",
+                "path": "alembic/versions/20261228_0061_profile_banner_removed.py",
+                "sha256": "4bd9b633dbc18d7dc0f6bb06b3d0cb439e76b1b7929c880dbba51d41077e27d0",
+            },
+        }):
+            raise IncidentBaselineError("r2a9_baseline_migration_invalid")
+        try:
+            validate_baseline_compatibility_value(
+                compatibility_doc, compatibility_sha, baseline=expected_baseline_identity,
+                candidate=expected_candidate_identity, baseline_receipt=baseline_doc,
+                baseline_receipt_sha256=baseline_receipt_sha, candidate_receipt=target_doc,
+            )
+        except ReceiptError:
+            raise IncidentBaselineError("r2a9_baseline_compatibility_invalid") from None
+        return target_receipt_sha, baseline_receipt_sha, baseline_archive_sha
+
     expected_compatibility_keys = {"schema_version", "kind", "status", "baseline", "candidate", "alembic", "checks"}
     if (set(compatibility_doc) != expected_compatibility_keys
             or type(compatibility_doc.get("schema_version")) is not int
@@ -1876,6 +2012,8 @@ def authenticate_frozen_incident_and_build_fields(
         api, run_id=F39_DEPLOY_RUN_ID,
         name=f"platform-actual-deployment-reconciliation-{F39_DEPLOY_RUN_ID}-{F39_DEPLOY_ATTEMPT}",
     )
+    if profile is R2A9_PROFILE:
+        _validate_r2a9_deploy_artifacts(api)
 
     manifest_digest = route_manifest.get("digest")
     if not isinstance(manifest_digest, str) or _HEX_RE.fullmatch(manifest_digest) is None:
@@ -2366,6 +2504,25 @@ def _verify_frozen_current_artifact(
     _atomic_private_write(args.output_proof, proof_raw)
 
 
+def _validate_r2a9_deploy_artifacts(api: GitHubBackupProofApi) -> None:
+    """Close the failed child's inventory, including timing and no success or QA receipt."""
+    p = R2A9_PROFILE
+    pins = (p.deploy_input, p.host_handoff, p.host_bundle, p.release_artifact,
+            p.target_acceptance, p.baseline_acceptance, p.candidate_handoff, R2A9_RELEASE_TIMING)
+    rows = api.backup_artifacts(p.deploy_run_id)
+    if len(rows) != len(pins) or any(not isinstance(row, dict) for row in rows):
+        raise IncidentBaselineError("r2a9_deploy_artifact_inventory_invalid")
+    for pin in pins:
+        matches = [row for row in rows if row.get("id") == pin.artifact_id]
+        if len(matches) != 1 or matches[0].get("name") != pin.name:
+            raise IncidentBaselineError("r2a9_deploy_artifact_inventory_invalid")
+    timing = _artifact(api, run_id=p.deploy_run_id, artifact_id=R2A9_RELEASE_TIMING.artifact_id,
+                       name=R2A9_RELEASE_TIMING.name, digest=R2A9_RELEASE_TIMING.digest,
+                       expected_size=R2A9_RELEASE_TIMING.size, source_sha=p.source_sha)
+    if timing["workflow_run"].get("run_attempt", 1) != 1:
+        raise IncidentBaselineError("r2a9_artifact_attempt_invalid")
+
+
 def _revalidate_recovered_artifacts(api: GitHubBackupProofApi, *, profile: FrozenIncidentProfile) -> None:
     """Recheck the original evidence at materialization, without downloading archives."""
     for pin in (
@@ -2383,6 +2540,8 @@ def _revalidate_recovered_artifacts(api: GitHubBackupProofApi, *, profile: Froze
     for prefix in ("platform-actual-deployment", "platform-actual-deployment-reconciliation"):
         _assert_artifact_name_absent(api, run_id=profile.deploy_run_id,
                                      name=f"{prefix}-{profile.deploy_run_id}-{profile.deploy_attempt}")
+    if profile is R2A9_PROFILE:
+        _validate_r2a9_deploy_artifacts(api)
 
 
 def _validate_recovered_consumer_runs(
@@ -2437,6 +2596,14 @@ def load_ra8b_predecessor(
 ) -> dict[str, str] | None:
     return _load_predecessor(active, consumer, env=env, mode=mode,
                              host_tools_sha=host_tools_sha, profile=RA8B_PROFILE)
+
+
+def load_r2a9_predecessor(
+    active: Mapping[str, Any], consumer: Mapping[str, str], *,
+    env: Mapping[str, str], mode: str, host_tools_sha: str,
+) -> dict[str, str] | None:
+    return _load_predecessor(active, consumer, env=env, mode=mode,
+                             host_tools_sha=host_tools_sha, profile=R2A9_PROFILE)
 
 
 def _load_predecessor(
@@ -2510,6 +2677,7 @@ def _parser() -> argparse.ArgumentParser:
         "create-e61-proof", "verify-e61-proof-artifact",
         "create-rc7-proof", "verify-rc7-proof-artifact",
         "create-ra8b-proof", "verify-ra8b-proof-artifact",
+        "create-r2a9-proof", "verify-r2a9-proof-artifact",
         "create-r4ed-proof", "verify-r4ed-proof-artifact",
     ):
         child = sub.add_parser(name)
@@ -2529,7 +2697,7 @@ def _parser() -> argparse.ArgumentParser:
     verify_f39.add_argument("--artifact-id", required=True, type=int)
     verify_f39.add_argument("--artifact-digest", required=True)
     verify_f39.add_argument("--output-proof", required=True, type=Path)
-    for profile_name in ("e61", "r4ed", "rc7", "ra8b"):
+    for profile_name in ("e61", "r4ed", "rc7", "ra8b", "r2a9"):
         create_profile = sub.choices[f"create-{profile_name}-proof"]
         create_profile.add_argument("--incident-source-sha", required=True)
         create_profile.add_argument("--host-proof-path", required=True, type=Path)
@@ -2573,7 +2741,7 @@ def main(argv: list[str] | None = None) -> int:
     profile = _profile_for_command(args.command)
     try:
         consumer = validate_consumer_binding(args, env)
-        if (profile is not None and profile.name in {"e61", "r4ed", "rc7", "ra8b"}
+        if (profile is not None and profile.name in {"e61", "r4ed", "rc7", "ra8b", "r2a9"}
                 and args.incident_source_sha != profile.source_sha):
             raise IncidentBaselineError("incident_source_binding_invalid")
         expected_host_tools_sha = (
@@ -2583,7 +2751,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.host_tools_sha != expected_host_tools_sha):
             raise IncidentBaselineError("host_tools_generation_invalid")
         if args.command in {"create-proof", "create-f39-proof", "create-e61-proof", "create-r4ed-proof",
-                            "create-rc7-proof", "create-ra8b-proof"}:
+                            "create-rc7-proof", "create-ra8b-proof", "create-r2a9-proof"}:
             host, host_raw = _read_closed_json(args.host_proof_path, max_bytes=16_384)
             if host_raw != _canonical(host):
                 prefix = f"{profile.name}_" if profile is not None else ""
