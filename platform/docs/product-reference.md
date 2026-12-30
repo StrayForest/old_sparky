@@ -47,6 +47,10 @@ advertising consent. Session cookies and request protections remain in use.
   Game, teammate and visibility changes autosave after a pause. Each queue
   serializes confirmed changes and offers a retry after a failed write.
   Writes from an editor opened for another account fail with HTTP 409.
+- The profile’s Instructions tab (`/profile/me?tab=instructions`) explains
+  when gameplay data is fixed, captain preferences, contact visibility and
+  substitutions. Each topic expands independently. The tab links to the
+  relevant settings without changing them or requiring public contacts.
 - The player card starts with the site's default artwork. Removing the
   background, including the default, leaves a plain backdrop across reloads
   until a replacement is ready.

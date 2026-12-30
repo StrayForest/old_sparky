@@ -27,6 +27,7 @@ import {
   getTournamentSummaries,
   getTournamentWorkspace,
   PlatformApiError,
+  platformApiMessage,
   platformApiRequest,
   prewarmPlatformCsrfToken,
   resetPlatformCsrfToken,
@@ -471,6 +472,20 @@ test("delayed user refreshes cannot replace a later login, logout or invalidatio
     } else {
       Reflect.deleteProperty(globalThis, "window");
     }
+  }
+});
+
+test("ready vote errors show Russian participation messages and preserve API details", () => {
+  for (const [status, detail, message] of [
+    [409, "Ready Check has not started yet.", "Подтверждение участия ещё не началось."],
+    [409, "Ready Check has ended.", "Подтверждение участия завершено."],
+    [409, "Deadlock ready-check is not active.", "Подтверждение участия сейчас недоступно."],
+    [403, "You are not eligible for the active ready-check.", "Вы не можете подтвердить участие в этом турнире."],
+    [409, "This tournament has an invalid Ready Check window.", "Проверьте время начала и окончания подтверждения участия."],
+  ] as const) {
+    const error = new PlatformApiError(detail, status);
+    expect(platformApiMessage(error, "Ошибка")).toBe(message);
+    expect(error.message).toBe(detail);
   }
 });
 

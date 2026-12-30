@@ -800,8 +800,33 @@ const tournamentConflictKeys = new Map([
   ["The result cannot be reopened because of an overlapping team commitment.", "tournament.resultConflict"]
 ]);
 
+const readyCheckErrorKeys = new Map([
+  ["Deadlock ready-check is already closed.", "deadlock.readyCheckClosed"],
+  ["Deadlock ready-check is already active.", "admin.test.stageReadyActive"],
+  ["Ready Check requires both starts_at and ends_at.", "tournament.readyInvalidWindow"],
+  ["No participants are available for ready-check.", "tournament.readyUnavailable"],
+  ["Ready Check has not started yet.", "tournament.readyNotStarted"],
+  ["Ready Check has ended.", "deadlock.readyCheckClosed"],
+  ["Deadlock ready-check is not active.", "tournament.readyUnavailable"],
+  ["Deadlock ready-check is no longer active.", "deadlock.readyCheckClosed"],
+  ["This tournament has no scheduled Ready Check window.", "tournament.readyUnavailable"],
+  ["This tournament has an invalid Ready Check window.", "tournament.readyInvalidWindow"],
+  ["An administrator must start Ready Check for this test tournament.", "tournament.readyNotStarted"],
+  ["No participants are available for Ready Check.", "tournament.readyUnavailable"],
+  ["Only joined participants can vote in deadlock ready-check.", "deadlock.joinForReadyCheck"],
+  ["You are not eligible for the active ready-check.", "tournament.readyNotEligible"],
+  ["Complete your Deadlock profile before confirming ready status.", "info.guide.profile.title"]
+]);
+for (const action of ["Deadlock ready-check", "Deadlock ready-check voting", "Deadlock ready-check closure"]) {
+  readyCheckErrorKeys.set(`${action} is unavailable after a Deadlock roster is locked.`, "deadlock.lockedHandoffReady");
+  readyCheckErrorKeys.set(`${action} is available only after registration is closed.`, "deadlock.readyStageClosed");
+  readyCheckErrorKeys.set(`${action} is unavailable after the tournament has started.`, "deadlock.readyCheckClosed");
+}
+
 export function platformApiMessage(error: unknown, fallback: string, conflictFallback?: string): string {
   if (error instanceof PlatformApiError) {
+    const readyKey = readyCheckErrorKeys.get(error.message);
+    if (readyKey) return translate(readyKey);
     if (error.status === 409) {
       const key = tournamentConflictKeys.get(error.message);
       return key ? translate(key) : conflictFallback ?? error.message;

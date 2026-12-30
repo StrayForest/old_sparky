@@ -168,7 +168,7 @@ async def add_admin_tournament_test_players(
         TournamentDeadlockReadyRound.tournament_id == tournament.id
     ).order_by(TournamentDeadlockReadyRound.id.desc()).limit(1))
     if latest is None or latest.status != "closed":
-        raise HTTPException(status_code=409, detail="Добавляйте тестовых игроков после закрытия Ready Check.")
+        raise HTTPException(status_code=409, detail="Добавляйте тестовых игроков после завершения подтверждения участия.")
     existing = int(await db.scalar(select(func.count()).select_from(AdminTournamentTestPlayer).where(
         AdminTournamentTestPlayer.fixture_id == fixture.id
     )) or 0)
@@ -270,7 +270,7 @@ async def generate_admin_tournament_test_teams(
         ).order_by(TournamentDeadlockAssignmentRun.created_at.desc()).limit(1))
         return AdminTournamentTestGenerateResponse(**summary.model_dump(), assignment_run_id=run.id, teams=run.result_snapshot.get("teams", []))
     if summary.stage != "ready_check_closed":
-        raise HTTPException(status_code=409, detail="Закройте Ready Check перед формированием команд.")
+        raise HTTPException(status_code=409, detail="Завершите подтверждение участия перед формированием команд.")
     if any(blocker.code == "human_profiles_missing" for blocker in summary.blockers):
         raise HTTPException(status_code=409, detail={"code": "human_profiles_missing"})
     if summary.counts.filler_needed:

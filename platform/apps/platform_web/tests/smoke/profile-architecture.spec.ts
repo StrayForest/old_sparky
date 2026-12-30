@@ -89,6 +89,61 @@ test("profile workspace model preserves captain priority and normalizes six drea
   });
   expect(captainPreferenceFromApi("no")).toBe("Понизить");
   expect(parseProfileTab("captain")).toBe("captain");
+  expect(parseProfileTab("instructions")).toBe("instructions");
+});
+
+test("profile instructions expand independently and link to settings without editing the profile", async ({ page }) => {
+  await authenticateTestUser(page);
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "GET" && new URL(request.url()).pathname.startsWith("/api/v1/profiles/me")) {
+      writes.push(request.method());
+    }
+  });
+  await page.goto("/profile/me?tab=instructions");
+  const tab = page.getByRole("tab", { name: "Инструкции" });
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await expect(tab).toHaveAccessibleDescription("Обязательно к ознакомлению");
+  const danger = "rgb(251, 113, 133)";
+  for (const selector of ["svg", "small"]) {
+    await expect(tab.locator(selector)).toBeVisible();
+    await expect(tab.locator(selector)).toHaveCSS("color", danger);
+  }
+  await expect(tab).not.toHaveCSS("color", danger);
+  await expect(page.locator(".profile-card")).toBeVisible();
+  const panel = page.getByRole("tabpanel", { name: "Инструкции" });
+  const headings = panel.locator("summary");
+  await expect(headings).toHaveText(["Игровые данные", "Капитан", "Личные данные", "Замена"]);
+  await expect(panel.getByText(/в момент завершения этапа «Подтверждение участия» на странице турнира\./)).toBeVisible();
+  await headings.nth(1).press("Enter");
+  await headings.nth(2).click();
+  await headings.nth(3).click();
+  await expect(panel.locator("details[open]")).toHaveCount(4);
+  await expect(panel.locator("p > strong")).toHaveText([
+    /Данные игрока фиксируются/,
+    "Система автоматически назначает капитана каждой команды.",
+    /на первом месте будет баланс команд$/,
+    "Ради соблюдения баланса не все пожелания могут быть соблюдены",
+    "Каждая команда автоматически получает одного запасного игрока.",
+  ]);
+  await expect(panel.locator("p > em")).toHaveText([
+    "Держите игровые данные актуальными.",
+    "Даже при пониженной вероятности вы можете стать капитаном.",
+  ]);
+  await expect(panel.getByText(/задаст случайное название для команды$/)).toBeVisible();
+  await expect(panel.getByText("Других замен не предусмотрено.", { exact: true })).toBeVisible();
+  await headings.first().click();
+  await expect(panel.locator("details[open]")).toHaveCount(3);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+  for (const [label, id] of [["Игровые данные", "tournament"], ["Капитан", "captain"], ["Личные данные", "personal"]]) {
+    await panel.getByRole("button", { name: label }).click();
+    await expect(page).toHaveURL("/profile/me?tab=" + id);
+    await expect(page.getByRole("tab", { name: label })).toBeFocused();
+    await page.goBack();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+  }
+  expect(writes).toEqual([]);
 });
 
 test("captain tab is server seeded and saves through one atomic endpoint", async ({

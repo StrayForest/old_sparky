@@ -168,10 +168,11 @@ Repeat with the authorized post-deploy run and attempt. Require all of the
 following evidence for the same source.
 
 1. Before any activation write, require complete same-account Worker and
-   same-zone route inventories. Require each `osa-maint-*` script to be
-   bound to the proven prior apex route except for the single recovery
-   described below. An uncovered apex must answer a
-   fresh visitor GET with HTTP 200 and no maintenance header before setup.
+   same-zone route inventories. Stop before any write if an `osa-maint-*`
+   script is detached. An uncovered apex must have only the Draft route
+   and no maintenance scripts. Require a fresh visitor GET with HTTP 200
+   and no maintenance header before setup. Recheck both inventories
+   unchanged before uploading the new Worker.
    `Cover production / Guard maintenance route` records the route ID,
    `osa-maint-<run>-<attempt>-<short-sha>` and the full owner identity.
    The successful binding step commits to that route, script metadata,
@@ -185,7 +186,12 @@ following evidence for the same source.
    Only successful Public QA, authenticated UserQA and cleanup let
    `Reopen after verified cleanup` recheck the owner and remove the exact
    route and Worker. Require HTTP 200 and provider success without errors.
-   A DELETE payload can omit the ID. A conflicting ID stops the job.
+   For [route deletion](https://developers.cloudflare.com/api/workers/routes/methods/delete/),
+   require any nonempty result ID to match the exact route ID.
+   [Worker deletion](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/)
+   has no guaranteed script-name echo. An opaque receipt ID alone cannot
+   prove deletion. Stop for a malformed receipt, an explicit conflicting
+   name, or an ID naming another inventoried Worker or maintenance script.
    After each change, read both inventories up to six times, two seconds
    apart. Only the exact unchanged prior state allows another read. Require
    the complete expected change before proceeding. A route DELETE must
@@ -211,43 +217,6 @@ following evidence for the same source.
    absent and whether the script remains detached. Require a reviewed
    exact-owner repair plan for any detached Worker. Never delete by pattern,
    retry DELETE or replay QA to repair the workflow conclusion.
-
-#### Single detached Worker recovery
-
-Only the first automatic `mode=deploy` on the single-parent successor of
-`fc70d027c5f43616560b17449e48ffc23c489ff5` may finish this removal. Require
-that successor at `dev`, one deployment dispatch on its exact SHA, attempt 1,
-the bot caller and successful candidate acceptance. The sole parent of
-`fc70d027` must be `e75cedce526ce1ad30ae99677f09bc998324b910`.
-
-For `fc70d027`, verify the exact completed Security push and subsequent
-`workflow_run` on `dev`. Require the same user identity for both runs and
-their triggers. Check the production deployment workflow across all events
-and branches with
-`gh api 'repos/StrayForest/old_sparky/actions/workflows/platform-production-deploy.yml/runs?head_sha=fc70d027c5f43616560b17449e48ffc23c489ff5&per_page=100' --jq '[.total_count, (.workflow_runs | length)]'`.
-Require `[0,0]` and all of the following authenticated evidence before repair.
-
-| Evidence | Required result |
-| --- | --- |
-| Security `52769878476/1` | 26 jobs, with failures only at desktop-mobile smoke step 7, Web hermetic step 4 and status-final step 2 |
-| AUTO `52771363421/1` | Skipped, with all four jobs skipped and no steps |
-| Deployment `52761478994/1` | Success, activation job `163306424154` and authorized handoff |
-| Sequencer `52763387658/1` | Confirmation `163309593136` and sequence `163309741654` successful, including cleanup |
-| Public `52763501244/1` and UserQA `52764270256/1` | Both successful, with no pending QA |
-| Reopen job `163313640031` | Only the policy step failed. Route confirmation stopped before the Worker DELETE |
-
-With the apex route absent, require HTTP 200 without the marker and only
-`osa-maint-52761478994-1-e75cedce526c` among maintenance scripts. Its
-ETag, creation and modification times, rendered module, zone and historical
-route `14e3e046a5f84bd88b8b813221a01486` must reproduce activation binding
-`0ca449e9f48a406739c3891fd6a1e744e091928412090c560ab28614f3790bdb`.
-After a second public check and unchanged inventories, the controller sends
-one Worker DELETE. Require the exact remaining inventories and public HTTP
-200 without the marker before new setup. A still-bound route follows the
-existing takeover checks. If neither remains, use normal activation.
-Any mismatch, missing evidence, uncertain response or timeout stops the
-repair. Preserve the evidence for independent review. A second dispatch,
-rerun or later commit cannot repeat this repair.
 
 #### Confirm public availability
 

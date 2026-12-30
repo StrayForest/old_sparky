@@ -368,22 +368,22 @@ test("admin manual tournament test resumes, includes non-ready humans, and clean
   await page.getByRole("button", { name: "Создать и открыть регистрацию" }).click();
   await expect(page.getByRole("heading", { name: session.name, exact: true })).toBeVisible();
   await expect(page.getByText("TESTJOIN123", { exact: true })).toBeVisible();
-  await expect(page.getByText("В этом тестовом режиме все активные реальные участники попадут в команды независимо от ready-ответа. Их фактические ответы не меняются.")).toBeVisible();
+  await expect(page.getByText("В этом тестовом режиме все активные реальные участники попадут в команды, даже если они не подтвердили участие. Их фактические ответы не меняются.")).toBeVisible();
 
-  await page.getByRole("button", { name: "Начать ready-check" }).click();
+  await page.getByRole("button", { name: "Начать подтверждение участия" }).click();
   await expect(page.getByText("Временно недоступно, повторите запуск.", { exact: true })).toBeVisible();
   await page.reload();
   await page.getByLabel("Навигация админ-панели").getByRole("button", { name: /Ручное тестирование/ }).click();
   await expect(page.getByTestId("admin-manual-testing")).toBeVisible();
   await expect(page.getByText("Регистрация открыта", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Начать ready-check" }).click();
-  await expect(page.getByText("Ready-check активен", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Начать подтверждение участия" }).click();
+  await expect(page.getByText("Идёт подтверждение участия", { exact: true })).toBeVisible();
   expect(readyStartKeys).toHaveLength(2);
   expect(readyStartKeys[0]).toBeTruthy();
   expect(readyStartKeys[1]).toBe(readyStartKeys[0]);
 
-  await page.getByRole("button", { name: "Завершить ready-check" }).click();
-  await expect(page.getByText("Ready-check завершён", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Завершить подтверждение участия" }).click();
+  await expect(page.getByText("Подтверждение участия завершено", { exact: true })).toBeVisible();
   await page.getByLabel("Добавить тестовых игроков").fill("13");
   await page.getByRole("button", { name: "Добавить игроков" }).click();
   await expect(page.getByText("Тестовые участники")).toBeVisible();
@@ -624,7 +624,7 @@ test("admin roster resets local controls and permissions on selection switch", a
   await expect(addButton).toBeEnabled();
   for (const [detail, message] of [
     ["The selected player has an overlapping team commitment.", "На эти даты игрок уже состоит в команде другого турнира."],
-    ["The selected player needs a confirmed Ready Check profile for this roster.", "У игрока нет подтверждённого профиля на момент закрытия Ready Check."],
+    ["The selected player needs a confirmed Ready Check profile for this roster.", "На момент завершения подтверждения участия у игрока не было подтверждённого профиля."],
     ["State changed.", "Состояние турнира изменилось. Обновите данные и повторите операцию."]
   ]) {
     await page.route("**/admin/tournaments/admin-roster-a/roster/*", (route) =>

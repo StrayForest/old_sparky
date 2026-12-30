@@ -340,6 +340,19 @@ export async function expectRenderedPatchChangeList(
   headingLevel: 3 | 4 = 3,
 ): Promise<void> {
   const rows = list.locator(":scope > :not(.patch-change-references)");
+  const expectStandaloneText = async (row: Locator, index: number) => {
+    const source = changes[index];
+    let expected = source;
+    if (index === changes.length - 1 && source.trimEnd().endsWith(":") && !/(?:^|\s)https?:\/\/\S+$/iu.test(source.trimEnd())) {
+      const hasContinuation = await row.evaluate((element) => (
+        element.nextElementSibling?.classList.contains("patch-change-references")
+        || element.parentElement?.nextElementSibling?.classList.contains("patch-abilities")
+      ));
+      const label = source.trimEnd().slice(0, -1).trimEnd();
+      if (!hasContinuation && label && !label.endsWith(":")) expected = label;
+    }
+    await expect(row).toHaveText(expected);
+  };
   const orderedHeadings = groups.map((group) => group.heading_index);
   expect(orderedHeadings).toEqual([...orderedHeadings].sort((left, right) => left - right));
   expect(headings).toEqual([...headings].sort((left, right) => left - right));
@@ -373,7 +386,7 @@ export async function expectRenderedPatchChangeList(
       await expect(rows.nth(rowIndex)).toHaveClass(/(?:^|\s)patch-change-heading(?:\s|$)/u);
       await expect(rows.nth(rowIndex).evaluate((node) => node.tagName.toLowerCase()))
         .resolves.toBe(`h${headingLevel}`);
-      await expect(rows.nth(rowIndex)).toHaveText(changes[sourceIndex]);
+      await expectStandaloneText(rows.nth(rowIndex), sourceIndex);
       sourceIndex += 1;
     } else if (lists.some((item) => item.start === sourceIndex)) {
       const descriptor = lists.find((item) => item.start === sourceIndex)!;
@@ -396,7 +409,7 @@ export async function expectRenderedPatchChangeList(
         await expect(rows.nth(rowIndex).locator(":scope > img")).toHaveAttribute("src", changes[sourceIndex]);
       } else {
         await expect(rows.nth(rowIndex)).toHaveClass(/(?:^|\s)patch-change-paragraph(?:\s|$)/u);
-        await expect(rows.nth(rowIndex)).toHaveText(changes[sourceIndex]);
+        await expectStandaloneText(rows.nth(rowIndex), sourceIndex);
       }
       sourceIndex += 1;
     }

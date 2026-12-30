@@ -55,6 +55,21 @@ async function expectNoHorizontalOverflow(page: import("@playwright/test").Page)
   expect(overflow).toBeLessThanOrEqual(2);
 }
 
+async function expectUnframedPatch(article: Locator) {
+  const framed = await article.evaluate((element) => {
+    const blocks = element.querySelectorAll(
+      ".patch-section, .patch-section-header, .patch-change-group, .patch-ability, .patch-ability-stat, .patch-ability-tier",
+    );
+    return [element, ...blocks].filter((block) => {
+      const style = getComputedStyle(block);
+      return style.borderLeftWidth !== "0px" || style.borderRightWidth !== "0px"
+        || style.boxShadow !== "none" || style.backgroundImage !== "none"
+        || style.backgroundColor !== "rgba(0, 0, 0, 0)";
+    }).map((block) => block.className);
+  });
+  expect(framed).toEqual([]);
+}
+
 async function savePatchCardScreenshot(
   locator: Locator,
   filename: string,
@@ -300,6 +315,26 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     }
     : fixture);
   const fixturesById = new Map(fixturesWithBlockMetadata.map((fixture) => [fixture.id, fixture]));
+  const hotfix = "Хотфикс «Уличная потасовка»:";
+  fixturesById.set("synthetic-hotfix", {
+    ...acceptanceTemplate!,
+    id: "synthetic-hotfix",
+    sections: [{
+      kind: "general", title: "Общие изменения", hero_name: null,
+      changes: [hotfix], abilities: [],
+    }, {
+      kind: "item", title: "Restorative Locket", hero_name: null,
+      changes: ["Лечение: 20 → 30.", "Изменения заряда:  "], change_headings: [1], abilities: [],
+    }, {
+      kind: "hero", title: "Abrams", hero_name: "Abrams",
+      changes: ["Изменены способности:"],
+      abilities: [{
+        name: "Плечевой удар", icon_url: null,
+        changes: ["Новые значения:", "Урон: 90.", "Перезарядка: 15 с."],
+        change_lists: [{ start: 1, end: 3, ordered: false }],
+      }],
+    }],
+  });
   fixturesById.set("synthetic-format", {
     ...acceptanceTemplate!,
     id: "synthetic-format",
@@ -712,6 +747,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
     }
 
     await expectNoHorizontalOverflow(page);
+    await expectUnframedPatch(page.locator(".patch-article"));
     const mobileMain = await page.locator("main.patch-page-main").boundingBox();
     const mobileArticle = await page.locator(".patch-article").boundingBox();
     expect(mobileMain).not.toBeNull();
@@ -721,6 +757,7 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
 
     await page.setViewportSize({ width: 1440, height: 1000 });
     await expectNoHorizontalOverflow(page);
+    await expectUnframedPatch(page.locator(".patch-article"));
     const desktopMain = await page.locator("main.patch-page-main").boundingBox();
     const desktopArticle = await page.locator(".patch-article").boundingBox();
     expect(desktopMain).not.toBeNull();
@@ -863,6 +900,21 @@ test("four parsed patch DTOs render correct hero and ability ownership at mobile
   await page.setViewportSize({ width: 1440, height: 1000 });
   await expectNoHorizontalOverflow(page);
   await savePatchCardScreenshot(locketSection, "item-reference-desktop.png", artifactDirectory);
+
+  await page.goto("/patches/synthetic-hotfix");
+  const hotfixChanges = page.locator(".general-patch-section > .patch-change-content");
+  await expect(hotfixChanges).toHaveText("Хотфикс «Уличная потасовка»");
+  await expectRenderedPatchChangeList(hotfixChanges, [hotfix]);
+  await expect(page.locator(".item-patch-section .patch-change-paragraph")).toHaveText("Лечение: 20 → 30.");
+  await expect(page.locator(".item-patch-section .patch-change-heading")).toHaveText("Изменения заряда");
+  const heroChanges = page.locator(".hero-patch-section > .patch-change-content");
+  await expect(heroChanges).toHaveText("Изменены способности:");
+  await expectRenderedPatchChangeList(heroChanges, ["Изменены способности:"]);
+  await expect(page.locator(".patch-ability .patch-change-paragraph")).toHaveText("Новые значения:");
+  await savePatchCardScreenshot(page.locator(".patch-article"), "patch-hotfix-desktop.png", artifactDirectory);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectNoHorizontalOverflow(page);
+  await savePatchCardScreenshot(page.locator(".patch-article"), "patch-hotfix-mobile.png", artifactDirectory);
 
   let releasePatch!: () => void;
   const heldPatch = new Promise<void>((resolve) => { releasePatch = resolve; });

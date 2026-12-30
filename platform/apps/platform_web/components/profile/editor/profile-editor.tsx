@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Crown, Gamepad2, MapPin, ShieldCheck, Swords, UserRound } from "lucide-react";
+import { BookOpen, Crown, Gamepad2, MapPin, ShieldCheck, Swords, UserRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { EditorTabs } from "@/components/editor/editor-tabs";
 import { useI18n } from "@/components/i18n-provider";
@@ -16,13 +16,14 @@ import { parseProfileTab, profileTabs, type CaptainPreference, type ProfileTabId
 import type { PlayerProfile } from "@/lib/types";
 import { AccountProfileTab } from "./account-profile-tab";
 import { CaptainProfileTab, validSlot } from "./captain-profile-tab";
+import { InstructionsProfileTab } from "./instructions-profile-tab";
 import { EditableField, HeroImage, HeroSlots, RoleIcon, type Portrait } from "./profile-editor-shared";
 import { ProfileImage, ProfileUpload, type ProfileMedia } from "./profile-media";
 import { RankImage, subranks, TournamentProfileTab } from "./tournament-profile-tab";
 import { useProfileAutosave } from "./use-profile-autosave";
 import "./profile-editor.css";
 
-const icons = { tournament: Gamepad2, heroes: Swords, captain: Crown, personal: UserRound, account: ShieldCheck };
+const icons = { tournament: Gamepad2, heroes: Swords, captain: Crown, personal: UserRound, account: ShieldCheck, instructions: BookOpen };
 
 type EditorProps = {
   initialTab?: ProfileTabId;
@@ -156,10 +157,11 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
     captain: (preview.teamName ?? captain.draft.teamName) || t("profile.teamSummary", { count: captain.draft.slots.filter((slot) => slot.allowed_roles.length).length }),
     personal: nickname,
     account: t("profile.securitySummary"),
+    instructions: t("profile.instructionsSummary"),
   };
   const queues = { tournament: game, captain, personal };
   const sections = profileTabs.map((id) => {
-    const queue = id === "heroes" || id === "account" ? null : queues[id];
+    const queue = id === "heroes" || id === "account" || id === "instructions" ? null : queues[id];
     return { id, Icon: icons[id], label: t("profile." + id), summary: summaries[id],
       invalid: (id === "personal" && invalidNickname) || queue?.status === "invalid" || queue?.status === "error" };
   });
@@ -232,6 +234,7 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
               </>}
               {tab === "account" && active === tab && <AccountProfileTab handle={profile.handle} steamAuthStatus={steamAuthStatus}
                 settleEdits={settleEdits} setLeaving={setLeaving} />}
+              {tab === "instructions" && <InstructionsProfileTab onSelect={selectTab} />}
             </section>
           ))}
           <div className="profile-save-status" role="status" data-testid="profile-save-status">

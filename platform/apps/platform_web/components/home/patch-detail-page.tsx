@@ -127,6 +127,7 @@ export function PatchDetailPage({ patchId }: { patchId: string }) {
                     headings={section.change_headings}
                     lists={section.change_lists}
                     references={section.change_references}
+                    hasFollowingAbilities={section.abilities.length > 0}
                     allowAbilityDescriptions={isNewHeroIntroduction}
                   /> : null}
                   {section.abilities.length ? (
@@ -316,11 +317,11 @@ function ObjectiveIcon({ iconUrl }: { iconUrl: string | null }) {
   );
 }
 
-function ChangeList({ changes, groups = [], headings = [], lists = [], references = [], allowAbilityDescriptions = false, headingLevel = 3 }: { changes: string[]; groups?: Array<{
+function ChangeList({ changes, groups = [], headings = [], lists = [], references = [], hasFollowingAbilities = false, allowAbilityDescriptions = false, headingLevel = 3 }: { changes: string[]; groups?: Array<{
   heading_index: number;
   description_start: number;
   description_end: number;
-}>; headings?: number[]; lists?: Array<{ start: number; end: number; ordered: boolean }>; references?: PlatformPatchChangeReference[]; allowAbilityDescriptions?: boolean; headingLevel?: 3 | 4 }) {
+}>; headings?: number[]; lists?: Array<{ start: number; end: number; ordered: boolean }>; references?: PlatformPatchChangeReference[]; hasFollowingAbilities?: boolean; allowAbilityDescriptions?: boolean; headingLevel?: 3 | 4 }) {
   const groupByHeading = new Map(groups.map((group) => [group.heading_index, group]));
   const headingIndexes = new Set(headings);
   const listByStart = new Map(lists.map((list) => [list.start, list]));
@@ -330,6 +331,12 @@ function ChangeList({ changes, groups = [], headings = [], lists = [], reference
   const referenceContent = (index: number) => (
     <PatchChangeReferences entities={referencesByIndex.get(index) ?? []} allowAbilityDescriptions={allowAbilityDescriptions} />
   );
+  const standaloneText = (index: number) => {
+    const text = changes[index];
+    if (index < changes.length - 1 || hasFollowingAbilities || referencesByIndex.get(index)?.length) return text;
+    if (/(?:^|\s)https?:\/\/\S+\s*$/iu.test(text)) return text;
+    return text.replace(/([^:\s])\s*:\s*$/u, "$1");
+  };
   for (let index = 0; index < changes.length;) {
     const group = groupByHeading.get(index);
     if (group && group.description_start > index && group.description_end <= changes.length) {
@@ -350,7 +357,7 @@ function ChangeList({ changes, groups = [], headings = [], lists = [], reference
       index = group.description_end;
     } else if (headingIndexes.has(index)) {
       rendered.push(<Fragment key={`heading-${index}`}>
-        <HeadingTag className="patch-change-heading">{changes[index]}</HeadingTag>
+        <HeadingTag className="patch-change-heading">{standaloneText(index)}</HeadingTag>
         {referenceContent(index)}
       </Fragment>);
       index += 1;
@@ -375,7 +382,7 @@ function ChangeList({ changes, groups = [], headings = [], lists = [], reference
           {referenceContent(index)}
         </Fragment>
         : <Fragment key={`paragraph-${index}`}>
-          <p className="patch-change-paragraph">{changes[index]}</p>
+          <p className="patch-change-paragraph">{standaloneText(index)}</p>
           {referenceContent(index)}
         </Fragment>);
       index += 1;

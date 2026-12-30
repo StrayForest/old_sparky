@@ -93,7 +93,7 @@ def _assert_maintenance_boundary(case: unittest.TestCase, sources: dict[str, str
     # Pin bootstrap, permissions, inputs and handler as a unit. The controller
     # independently checks its source inputs and transport before execution.
     case.assertEqual(hashlib.sha256(callee.encode()).hexdigest(),
-                     "924e42569840d06ad31d0647938e32c2244433d5ea61d203cd94f2b6a4dca633")
+                     "625dbf939012eb3e99ebc23fb17509c86967164066fdbbe665ae7f2c25163b22")
     case.assertIn('expected = "' + hashlib.sha256(controller.encode()).hexdigest() + '"', callee)
     case.assertIn('digest(raw) == "' + hashlib.sha256(transport.encode()).hexdigest() + '"', controller)
     for guard in (

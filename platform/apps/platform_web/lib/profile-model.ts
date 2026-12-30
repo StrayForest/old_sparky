@@ -6,7 +6,7 @@ import type {
 } from "@/lib/platform-types";
 import type { PlayerProfile } from "@/lib/types";
 
-export const profileTabs = ["tournament", "heroes", "captain", "personal", "account"] as const;
+export const profileTabs = ["tournament", "heroes", "captain", "personal", "account", "instructions"] as const;
 export type ProfileTabId = (typeof profileTabs)[number];
 export type CaptainPreference = "Повысить" | "Нейтрально" | "Понизить";
 

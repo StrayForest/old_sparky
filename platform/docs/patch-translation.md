@@ -71,7 +71,11 @@ The web renders marked headings at the detail-page subheading level, list
 ranges as ordered or unordered lists, and remaining changes as paragraphs.
 Unordered patch lists have no marker dots or extra left indent; ordered lists
 retain numbering. Inline bold remains inline prose and is not promoted to a
-heading.
+heading. On a patch detail page, omit the final colon from an isolated
+paragraph or ungrouped subheading at the end of a section or ability. Keep it
+when a reference or ability follows in that section. Preserve URLs, list
+entries, group titles and internal punctuation. This is a display rule only.
+Keep the original change strings in the API and translation cache.
 
 For item sections, a Steam list introduced by an item-owned lead-in remains a
 group under that item. Its child changes stay in source order, and later item
@@ -464,12 +468,18 @@ replacements include only catalog-backed descriptions/stats, image URLs are
 not translation segments, new heroes retain image/name metadata, and each
 objective change remains grouped with its identity/image. Verify nested item
 changes remain under their item owner, every child appears once in source order,
-follow-up text stays with the item, and entity reference cards point to the
+follow-up text stays with the item, and entity references point to the
 correct ordered change after Russian translation. Reference icons and optional
 metadata must come from the validated catalog; do not duplicate the referenced
 entity's patch body in another section. Reparse cached details only through the
 separate exact-ID repair procedure; a source-only parser test does not repair
 cached patch structures.
+
+Check desktop and mobile patch details as one continuous article. Use spacing
+and section dividers to distinguish general changes, objectives, items and
+heroes. Abilities, stats and upgrades should have no separate frames. Verify a
+general hotfix line immediately before items ends without a colon and that a
+lead-in followed by a list keeps its colon.
 
 Pay particular attention to movement speed, cooldown, spirit power/scaling, bullet/spirit/melee resistance, bullet/spirit/melee lifesteal, range/radius, duration and common upgrade wording.
 

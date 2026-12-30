@@ -133,48 +133,6 @@ class Owner:
         return f"osa-maint-{self.run}-{self.attempt}-{self.sha[:12]}"
 
 
-# This exact reopen stopped at route confirmation, before issuing a Worker DELETE.
-DETACHED = Owner("52761478994", "1", "e75cedce526ce1ad30ae99677f09bc998324b910")
-DETACHED_ROUTE = "14e3e046a5f84bd88b8b813221a01486"
-DETACHED_BINDING = "0ca449e9f48a406739c3891fd6a1e744e091928412090c560ab28614f3790bdb"
-UNDEPLOYED = "fc70d027c5f43616560b17449e48ffc23c489ff5"
-# Exact job IDs, names, conclusions and step counts on the undeployed commit.
-SECURITY_JOBS = [
-    (163331647533, "status-start", "success", 3),
-    (163331648068, "CI route classifier", "success", 10),
-    (163331651165, "Authenticate internal baseline runtime proof", "skipped", 0),
-    (163331854046, "Exact-source host-tools pin preflight", "success", 7),
-    (163332007953, "Backend DB-free contours", "success", 12),
-    (163332008023, "Backend PostgreSQL and Redis integration", "success", 13),
-    (163332008073, "Security gates", "success", 8),
-    (163332008076, "Conditional release runtime fixture", "success", 12),
-    (163332008085, "Backend privileged ephemeral contour (recovery-first)", "success", 19),
-    (163332008088, "Python quality", "success", 8),
-    (163332008102, "Backend privileged ephemeral contour (remaining)", "success", 19),
-    (163332008115, "web-quality", "success", 8),
-    (163332008135, "Documentation consistency", "success", 5),
-    (163332008146, "Migration scenarios", "success", 11),
-    (163332008169, "Web hermetic build", "success", 11),
-    (163332008176, "Backend privileged ephemeral contour (rollback-restore)", "success", 19),
-    (163332008302, "Backend privileged ephemeral contour (recovery-second)", "success", 19),
-    (163332008508, "Verification contract", "success", 13),
-    (163332011602, "Trusted dev immutable release runtime", "skipped", 0),
-    (163332444215, "Web hermetic smoke (desktop-mobile)", "failure", 13),
-    (163332444274, "Web hermetic core", "success", 19),
-    (163332444348, "Web hermetic smoke (wide-tablet)", "success", 13),
-    (163335792839, "Web hermetic", "failure", 8),
-    (163336341493, "Backend aggregate", "success", 8),
-    (163336523497, "status-final", "failure", 6),
-    (163336650281, "Dispatch exact baseline proof finalizer", "skipped", 0),
-]
-AUTO_JOBS = [
-    (163336690582, "dispatch", "skipped", 0),
-    (163336692406, "Wait for exact host-tools generation readiness", "skipped", 0),
-    (163336692804, "Revalidate exact source and dispatch normal production child", "skipped", 0),
-    (163336787866, "Verify exact source-bound restore-verified backup", "skipped", 0),
-]
-
-
 def actions_run(owner, path, *, parent=False):
     run = github("/actions/runs/" + owner.run)
     require(run["id"] == int(owner.run) and run["run_attempt"] == int(owner.attempt)
@@ -249,7 +207,6 @@ def require_delivery(parent, parent_jobs, jobs):
                  "Require exact public success and dispatch UserQA", "Upload exact UserQA child receipt",
                  "Require exact UserQA and cleanup success"):
         require_pass(sequence["steps"], step)
-    return handoff, sequence
 
 
 def render(files, owner):
@@ -407,117 +364,6 @@ def require_terminal_qa(prior, run):
                 "missing terminal failed QA evidence")
 
 
-def require_detached_history():
-    parent = actions_run(DETACHED, DEPLOY)
-    parent_jobs = inventory(DETACHED)
-    require(len(parent_jobs) == 20 and all(
-        job["status"] == "completed" and job["conclusion"] in ("success", "skipped") for job in parent_jobs
-    ), "unexpected historical deployment")
-    activation = require_pass(parent_jobs, "Cover production / Guard maintenance route")
-    require(activation["id"] == 163306424154
-            and require_pass(parent_jobs, "Candidate acceptance required gate")["id"] == 163306320150
-            and require_pass(parent_jobs, "Deploy production")["id"] == 163306697173,
-            "wrong historical deployment")
-    require_pass(activation["steps"], "Apply exact maintenance policy")
-    require_pass(activation["steps"], "Maintenance binding " + DETACHED_BINDING)
-
-    sequencer = Owner("52763387658", "1", DETACHED.sha)
-    run = actions_run(sequencer, QA)
-    jobs = inventory(sequencer)
-    require(run["display_title"] == f"Automatic post-deploy QA parent=52761478994.1 source={DETACHED.sha}"
-            and run["status"] == "completed" and run["conclusion"] == "failure" and len(jobs) == 3,
-            "wrong historical QA run")
-    handoff, sequence = require_delivery(parent, parent_jobs, jobs)
-    confirm = require_pass(jobs, "Confirm maintenance at handoff / Guard maintenance route")
-    require(handoff["id"] == 163309411229 and confirm["id"] == 163309593136 and sequence["id"] == 163309741654,
-            "wrong historical handoff")
-    require_pass(confirm["steps"], "Apply exact maintenance policy")
-    reopen = [job for job in jobs if job["name"] == "Reopen after verified cleanup / Guard maintenance route"]
-    require(len(reopen) == 1 and reopen[0]["id"] == 163313640031 and reopen[0]["status"] == "completed"
-            and reopen[0]["conclusion"] == "failure" and [
-                (step["number"], step["name"], step["status"], step["conclusion"]) for step in reopen[0]["steps"]
-            ] == [
-                (1, "Set up job", "completed", "success"),
-                (2, "Apply exact maintenance policy", "completed", "failure"),
-                (3, "Maintenance binding ", "completed", "skipped"),
-                (4, "Complete job", "completed", "success"),
-            ], "wrong historical reopen failure")
-    for run_id, workflow, job_ids in (
-        ("52763501244", "platform-live-launch.yml", {163309972692, 163310214687, 163312339751}),
-        ("52764270256", "platform-live-user-qa.yml", {163312575936, 163312793929}),
-    ):
-        child = Owner(run_id, "1", DETACHED.sha)
-        result = actions_run(child, ".github/workflows/" + workflow)
-        rows = inventory(child)
-        require(result["status"] == "completed" and result["conclusion"] == "success"
-                and len(rows) == len(job_ids) and {row["id"] for row in rows} == job_ids
-                and all(row["status"] == "completed" and row["conclusion"] == "success" for row in rows),
-                "historical QA child unconfirmed")
-    require_terminal_qa(DETACHED, parent)
-
-
-def require_undeployed_parent():
-    # These are two frozen observations on the same push. The Actions run
-    # endpoint does not expose a workflow_run parent ID.
-    actor_id = None
-    failures = []
-    for run_id, workflow_id, path, event, result, created, updated in (
-        ("52769878476", 339062797, "platform-security.yml", "push", "failure",
-         "2026-12-30T14:27:04Z", "2026-12-30T14:35:21Z"),
-        ("52771363421", 340729517, "platform-production-autodeploy.yml", "workflow_run", "skipped",
-         "2026-12-30T14:35:24Z", "2026-12-30T14:35:25Z"),
-    ):
-        run = github("/actions/runs/" + run_id)
-        require(run["id"] == int(run_id) and run["workflow_id"] == workflow_id
-                and type(run["run_attempt"]) is int and run["run_attempt"] == 1
-                and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
-                and run["path"] == ".github/workflows/" + path and run["event"] == event
-                and run["head_sha"] == run["head_commit"]["id"] == UNDEPLOYED and run["head_branch"] == "dev"
-                and run["status"] == "completed" and run["conclusion"] == result
-                and run["created_at"] == created and run["updated_at"] == updated, "wrong undeployed run")
-        for actor in (run["actor"], run["triggering_actor"]):
-            require(actor["type"] == "User" and type(actor["id"]) is int and actor["id"] > 0
-                    and actor_id in (None, actor["id"]), "wrong undeployed actor")
-            actor_id = actor["id"]
-        jobs = inventory(Owner(run_id, "1", UNDEPLOYED))
-        require(all(job["status"] == "completed" and job["head_branch"] == "dev" and isinstance(job["steps"], list)
-                    for job in jobs), "incomplete undeployed jobs")
-        for job in jobs:
-            for step in job["steps"]:
-                require(step["status"] == "completed" and step["conclusion"] in ("success", "skipped", "failure"),
-                        "incomplete undeployed step")
-                if step["conclusion"] == "failure":
-                    failures.append((job["id"], step["number"], step["name"]))
-        observed = sorted((job["id"], job["name"], job["conclusion"], len(job["steps"])) for job in jobs)
-        require(observed == (SECURITY_JOBS if event == "push" else AUTO_JOBS), "changed undeployed job inventory")
-    require(sorted(failures) == [
-        (163332444215, 7, "Run exact smoke project pair on isolated runner"),
-        (163335792839, 4, "Require every Web build, core and smoke shard to succeed"),
-        (163336523497, 2, "Report platform security build result"),
-    ], "wrong Security failure")
-    page = github(f"/actions/workflows/platform-production-deploy.yml/runs?head_sha={UNDEPLOYED}&per_page=100")
-    require(type(page["total_count"]) is int and page["total_count"] == 0 and page["workflow_runs"] == [],
-            "intervening deployment cannot be excluded")
-
-
-def require_first_successor(owner):
-    # A rerun, a second dispatch or a later commit must never retry an uncertain DELETE.
-    require(owner.attempt == "1" and int(owner.run) > 52771363421 and os.environ["DEPLOY_MODE"] == "deploy",
-            "not the first deployment")
-    for sha, parent in ((owner.sha, UNDEPLOYED), (UNDEPLOYED, DETACHED.sha)):
-        commit = github("/git/commits/" + sha)
-        require(commit["sha"] == sha and [item["sha"] for item in commit["parents"]] == [parent],
-                "not the immediate successor")
-    require_undeployed_parent()
-    page = github("/actions/workflows/platform-production-deploy.yml/runs"
-                  f"?head_sha={owner.sha}&branch=dev&event=workflow_dispatch&per_page=100")
-    runs = page["workflow_runs"]
-    require(len(runs) == page["total_count"] == 1 and runs[0]["id"] == int(owner.run)
-            and runs[0]["head_sha"] == owner.sha and runs[0]["run_attempt"] == 1
-            and runs[0]["path"] == DEPLOY and runs[0]["event"] == "workflow_dispatch"
-            and validate_caller("activate") == owner, "ambiguous successor deployment")
-
-
 class Maintenance:
     def __init__(self, owner):
         self.owner = owner
@@ -581,15 +427,35 @@ class Maintenance:
         self.require_bound(*state)
         return state
 
-    def wait_inventory(self, before, matches, *, deleted=None, result=None):
+    @staticmethod
+    def check_worker_receipt(result, name, scripts):
+        # A Worker DELETE has no documented script-name echo. Its receipt
+        # cannot establish removal, but it can contradict the bound target.
+        if result is None or result is True:
+            return
+        require(isinstance(result, dict) and result.get("success", True) is True
+                and result.get("deleted", True) is True and result.get("errors", []) == []
+                and result.get("status", "ok") in ("ok", "success", "deleted"),
+                "invalid Worker deletion receipt")
+        for field in ("name", "script", "script_name", "worker", "worker_name"):
+            require(field not in result or result[field] == name, "conflicting Worker deletion name")
+        token = result.get("id")
+        if token not in (None, "", name):
+            require(isinstance(token, str) and re.fullmatch(r"[!-~]{1,256}", token)
+                    and token not in scripts and not token.startswith("osa-maint-"),
+                    "conflicting Worker deletion identity")
+
+    def wait_inventory(self, before, matches, *, deleted_route=None, deleted_worker=None, result=None):
         # Only an intact pre-write snapshot permits another read. Never retry
         # writes or wait through a partial, malformed or contradictory state.
         for attempt in range(6):
             if attempt:
                 time.sleep(2)
             observed = self.snapshot()
-            if deleted and isinstance(result, dict):
-                require(result.get("id") in (None, "", deleted), "conflicting deletion identity")
+            if deleted_route and isinstance(result, dict):
+                require(result.get("id") in (None, "", deleted_route), "conflicting route deletion identity")
+            if deleted_worker:
+                self.check_worker_receipt(result, deleted_worker, before[1])
             if observed != before:
                 require(matches(observed), "unexpected maintenance inventory change")
                 return observed
@@ -627,7 +493,7 @@ class Maintenance:
         require(self.snapshot() == (route, scripts), "route removal ownership changed")
         result = cf(self.routes + "/" + route[0], "DELETE")
         self.wait_inventory((route, scripts), lambda state: state == (None, scripts),
-                            deleted=route[0], result=result)
+                            deleted_route=route[0], result=result)
 
     def remove_script(self, owner, scripts, remaining_route):
         before = remaining_route, scripts
@@ -637,27 +503,11 @@ class Maintenance:
         self.require_bound(remaining_route, remaining)
         result = cf(self.scripts + "/" + owner.script, "DELETE")
         self.wait_inventory(before, lambda state: state == (remaining_route, remaining),
-                            deleted=owner.script, result=result)
-        return remaining
-
-    def activation_inventory(self):
-        route, scripts = self.snapshot()
-        if route is None and DETACHED.script in scripts:
-            self.require_bound(None, {name: row for name, row in scripts.items() if name != DETACHED.script})
-            require(self.draft_id != DETACHED_ROUTE and self.binding(
-                DETACHED, (DETACHED_ROUTE, DETACHED.script), scripts[DETACHED.script],
-            ) == DETACHED_BINDING, "detached Worker binding mismatch")
-            verify_public()
-            require_detached_history()
-            require_first_successor(self.owner)
-            verify_public()
-            scripts = self.remove_script(DETACHED, scripts, None)
-        self.require_bound(route, scripts)
-        return route, scripts
+                            deleted_worker=owner.script, result=result)
 
     def activate(self):
         owner = self.owner
-        previous, initial = self.activation_inventory()
+        previous, initial = self.bound_inventory()
         require(owner.script not in initial, "Worker name already exists")
         if previous:
             prior = previous_owner(previous[1], owner)

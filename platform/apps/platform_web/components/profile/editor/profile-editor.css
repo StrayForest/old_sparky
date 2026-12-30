@@ -1,4 +1,39 @@
 .profile-workspace { --muted-line: var(--ui-border-strong); }
+.profile-workspace #tab-instructions :is(svg,small) { display: block; color: var(--ui-danger); }
+.profile-workspace #tab-instructions small { white-space: normal; }
+.profile-instructions details { border-bottom: 1px solid var(--muted-line); }
+.profile-instructions summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  color: var(--ui-text);
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+}
+.profile-instructions summary::-webkit-details-marker { display: none; }
+.profile-instructions summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.profile-instructions summary svg { color: var(--dim); }
+.profile-instructions details[open] summary svg { transform: rotate(180deg); color: var(--accent); }
+.profile-instructions p { margin: 0 0 12px; color: var(--ui-text-soft); font-size: 15px; line-height: 1.55; }
+.profile-instructions p:last-child { margin-bottom: 18px; }
+.profile-instructions strong { color: var(--ui-text); }
+.profile-instructions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  vertical-align: middle;
+  color: var(--accent);
+  cursor: pointer;
+}
+.profile-instructions button:hover { text-decoration: underline; }
 .profile-workspace :is(.profile-field,.profile-media,.profile-switches,.profile-save-status,.profile-teammate) button {
   border: 0;
   background: none;
@@ -319,6 +354,15 @@
 .profile-card-contacts button.copied { cursor: default; opacity: 1; }
 .profile-card-contacts button.copied svg { color: #55dfae; }
 
+@media (max-width:1079px) {
+  .profile-workspace .creation-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .profile-workspace .creation-tabs button:nth-child(n) { grid-column: auto; }
+}
+@media (max-width:759px) {
+  .profile-workspace .creation-tabs { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .profile-workspace #tab-instructions { gap: 5px; }
+  .profile-workspace #tab-instructions small { font-size: 11px; }
+}
 @container editor (max-width:535px) {
   .profile-media { grid-template-columns: 66px minmax(0,1fr) auto; gap: 11px; }
   .profile-media-actions { gap: 4px; }
