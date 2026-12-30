@@ -1322,7 +1322,8 @@ test("site header ignores obsolete client auth snapshots", async ({ page }) => {
   await page.goto("/tournaments");
 
   const banner = page.getByRole("banner");
-  await expect(banner.getByRole("link", { name: /Saved Player/ })).toHaveCount(0);
+  await expect(banner).not.toContainText("Saved Player");
+  await expect(banner.getByRole("button", { name: "Меню профиля" })).toHaveCount(0);
   await expect(banner.getByText("Проверяем...")).toHaveCount(0);
   await expect(banner.getByLabel("Проверяем сессию")).toHaveCount(0);
   await expect(banner.getByRole("link", { name: "Войти" })).toBeVisible();
@@ -4739,6 +4740,15 @@ test("password reset uses one Turnstile challenge before code entry", async ({ p
 test("registration requiring email verification changes inline to a code form", async ({ page }) => {
   await page.clock.install({ time: new Date("2026-08-13T12:00:00Z") });
   await authenticateTestUser(page);
+  // Match the SSR profile selected by non-admin-principal-smoke on confirmation.
+  const player = {
+    id: "u_non_admin",
+    email: "player-only@example.test",
+    display_name: "Player Only",
+    created_at: "2026-05-20T00:00:00Z",
+    roles: ["authenticated_user", "player"],
+    can_create_public_tournaments: false
+  };
   const csrfTokenRequests = await trackCsrfTokenRequests(page);
   let verificationPayload: Record<string, unknown> | null = null;
   let verificationResendPayload: Record<string, unknown> | null = null;
@@ -4779,15 +4789,7 @@ test("registration requiring email verification changes inline to a code form", 
       status: 201,
       contentType: "application/json",
       body: JSON.stringify({
-        user: {
-          id: "u_pending",
-          email: "pending@example.test",
-          display_name: "Pending Player",
-          status: "pending_verification",
-          created_at: "2026-05-20T00:00:00Z",
-          roles: ["authenticated_user", "player"],
-          can_create_public_tournaments: false
-        },
+        user: { ...player, status: "pending_verification" },
         expires_at: null,
         verification_required: true
       })
@@ -4800,17 +4802,9 @@ test("registration requiring email verification changes inline to a code form", 
     await route.fulfill({
       status: 200,
       contentType: "application/json",
+      headers: { "Set-Cookie": "non-admin-principal-smoke=1; Path=/; SameSite=Lax" },
       body: JSON.stringify({
-        user: {
-          id: "u_pending",
-          email: "pending@example.test",
-          display_name: "Pending Player",
-          status: "active",
-          created_at: "2026-05-20T00:00:00Z",
-          roles: ["authenticated_user", "player"],
-          can_create_public_tournaments: false,
-          has_password: true
-        },
+        user: { ...player, status: "active", has_password: true },
         expires_at: "2026-05-21T00:00:00Z"
       })
     });
@@ -4826,30 +4820,38 @@ test("registration requiring email verification changes inline to a code form", 
   });
 
   await page.goto("/auth/register");
-  await expect(page.getByRole("banner").getByRole("link", { name: /lisalexy/u })).toBeVisible();
+  const banner = page.getByRole("banner");
+  const profileMenu = banner.getByRole("button", { name: "Меню профиля" });
+  const operations = banner.getByRole("link", { name: "Operations" });
+  await expect(profileMenu).toBeVisible();
+  await expect(operations).toBeVisible();
   await expect(page.locator(".auth-turnstile")).toHaveCount(0);
-  await page.getByLabel("Отображаемое имя").fill("Pending Player");
-  await page.getByLabel("Email").fill("pending@example.test");
+  await page.getByLabel("Отображаемое имя").fill(player.display_name);
+  await page.getByLabel("Email").fill(player.email);
   await page.getByLabel("Пароль").fill("long-password");
   await page.getByRole("button", { name: "Создать аккаунт", exact: true }).click();
   await expect(page).toHaveURL(/\/auth\/register$/u);
   await expect(page.getByText(/Введите его в течение 10 минут/)).toBeVisible();
-  await expect(page.getByRole("banner").getByRole("link", { name: /lisalexy/u })).toHaveCount(0);
-  await expect(page.getByRole("banner").getByRole("link", { name: "Войти", exact: true })).toBeVisible();
+  await expect(profileMenu).toHaveCount(0);
+  await expect(operations).toHaveCount(0);
+  await expect(banner.getByRole("link", { name: "Войти", exact: true })).toBeVisible();
   await expect(page.locator(".auth-turnstile")).toHaveCount(0);
   await page.clock.fastForward(60_100);
   const resendVerification = page.getByRole("button", { name: "Отправить ещё раз", exact: true });
   await expect(resendVerification).toBeEnabled();
   await resendVerification.click();
-  await expect.poll(() => verificationResendPayload).toEqual({ email: "pending@example.test" });
+  await expect.poll(() => verificationResendPayload).toEqual({ email: player.email });
   await page.getByLabel("Код подтверждения").fill("234567");
   const confirmClick = page.getByRole("button", { name: "ОК" }).click();
-  await expect.poll(() => verificationPayload).toEqual({ email: "pending@example.test", code: "234567" });
+  await expect.poll(() => verificationPayload).toEqual({ email: player.email, code: "234567" });
   await expect(page.getByRole("button", { name: /^Отправить ещё раз/u })).toBeDisabled();
   await expect(page.getByLabel("Код подтверждения")).toBeDisabled();
   releaseVerification();
   await confirmClick;
   await expect(page).toHaveURL(/\/profile\/me$/u);
+  await expect(profileMenu).toBeVisible();
+  await expect(operations).toHaveCount(0);
+  await expect(page.locator(".profile-card-name strong")).toHaveText(player.display_name);
   expect(csrfTokenRequests).toEqual([]);
 });
 
