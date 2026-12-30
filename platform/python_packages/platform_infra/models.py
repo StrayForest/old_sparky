@@ -521,6 +521,7 @@ class PlayerProfile(TimestampMixin, Base):
     handle: Mapped[str | None] = mapped_column(String(40), unique=True, nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     banner_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    banner_removed: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     avatar_asset_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("platform.media_assets.id", ondelete="SET NULL"),

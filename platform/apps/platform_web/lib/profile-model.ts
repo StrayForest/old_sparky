@@ -91,6 +91,7 @@ export function mapProfileWorkspacePayload(
     avatarUrl: item.avatar_url ?? null,
     avatarMedia: item.avatar_media ?? null,
     bannerUrl: item.banner_url ?? null,
+    bannerRemoved: item.banner_removed ?? false,
     bannerMedia: item.banner_media ?? null,
     accountEmail: item.account_email ?? "",
     rank,

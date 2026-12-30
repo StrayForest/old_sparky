@@ -1,13 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Crown, Gamepad2, MapPin, Send, ShieldCheck, Swords, UserRound } from "lucide-react";
+import { Crown, Gamepad2, MapPin, ShieldCheck, Swords, UserRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { EditorTabs } from "@/components/editor/editor-tabs";
 import { useI18n } from "@/components/i18n-provider";
-import { DiscordIcon } from "@/components/icons/brand-icons";
+import { DiscordIcon, TelegramIcon } from "@/components/icons/brand-icons";
 import { ProfileAccessState } from "@/components/profile/profile-access-state";
-import { ProfileContact } from "@/components/profile/public-profile-view";
+import { CopyButton } from "@/components/editor/copy-button";
 import { playtimeOptions, rankOptions, roleOptions } from "@/lib/deadlock";
 import { updateCurrentAccountProfile, type AccountProfileUpdatePayload } from "@/lib/platform-api";
 import type { PlatformDeadlockDreamSlot } from "@/lib/platform-types";
@@ -16,7 +16,7 @@ import { parseProfileTab, profileTabs, type CaptainPreference, type ProfileTabId
 import type { PlayerProfile } from "@/lib/types";
 import { AccountProfileTab } from "./account-profile-tab";
 import { CaptainProfileTab, validSlot } from "./captain-profile-tab";
-import { EditableField, HeroImage, HeroSlots, type Portrait } from "./profile-editor-shared";
+import { EditableField, HeroImage, HeroSlots, RoleIcon, type Portrait } from "./profile-editor-shared";
 import { ProfileImage, ProfileUpload, type ProfileMedia } from "./profile-media";
 import { RankImage, subranks, TournamentProfileTab } from "./tournament-profile-tab";
 import { useProfileAutosave } from "./use-profile-autosave";
@@ -52,7 +52,7 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
   const { updateUser } = useAuth();
   const [active, setActive] = useState(initialTab);
   const [avatar, setAvatar] = useState<ProfileMedia>({ descriptor: profile.avatarMedia, fallbackUrl: profile.avatarUrl });
-  const [banner, setBanner] = useState<ProfileMedia>({ descriptor: profile.bannerMedia, fallbackUrl: profile.bannerUrl });
+  const [banner, setBanner] = useState<ProfileMedia>({ descriptor: profile.bannerMedia, fallbackUrl: profile.bannerUrl, removed: profile.bannerRemoved });
   const [teamAvatar, setTeamAvatar] = useState<ProfileMedia>({ descriptor: profile.teamAvatarMedia ?? null });
   const contact = (label: string) => profile.contacts.find((item) => item.label === label)?.value ?? "";
   const initialPerson = {
@@ -124,18 +124,20 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
     game.update(next, !rolesValid ? t("profile.roleMissing") : !valid ? t("profile.gameIncomplete") : "");
   }
 
-  const person = personal.draft;
+  const [preview, setPreview] = useState<Partial<typeof initialPerson & { teamName: string }>>({});
+  const hasPreview = Object.keys(preview).length > 0;
+  const person = { ...personal.draft, ...preview };
   const nickname = person.nickname;
   const invalidNickname = Array.from(nickname.trim()).length < 2;
   const gameplay = game.draft;
   const handles = [
     { label: "Discord", field: "discord", flag: "showDiscord", Icon: DiscordIcon },
-    { label: "Telegram", field: "telegram", flag: "showTelegram", Icon: Send },
+    { label: "Telegram", field: "telegram", flag: "showTelegram", Icon: TelegramIcon },
   ] as const;
   const summaries = {
     tournament: [gameplay.rank, gameplay.subrank, gameplay.hoursRange].filter(Boolean).join(" · ") || t("profile.gameSummary"),
     heroes: gameplay.heroes.slice(0, 3).join(", ") || t("profile.chooseHeroes"),
-    captain: captain.draft.teamName || t("profile.teamSummary", { count: captain.draft.slots.filter((slot) => slot.allowed_roles.length).length }),
+    captain: (preview.teamName ?? captain.draft.teamName) || t("profile.teamSummary", { count: captain.draft.slots.filter((slot) => slot.allowed_roles.length).length }),
     personal: nickname,
     account: t("profile.securitySummary"),
   };
@@ -153,18 +155,18 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
   const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
-    if (!pending && !issue && !unsavedNickname) return;
+    if (!pending && !issue && !unsavedNickname && !hasPreview) return;
     function warn(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = true;
     }
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [pending, issue, unsavedNickname]);
+  }, [pending, issue, unsavedNickname, hasPreview]);
 
   async function settleEdits() {
     const results = await Promise.all(saves.map((save) => save.settle()));
-    return !unsavedNickname && results.every(Boolean);
+    return !hasPreview && !unsavedNickname && results.every(Boolean);
   }
 
   return (
@@ -179,8 +181,10 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
                 onChange={(heroes) => editGame({ ...gameplay, heroes })} />}
               {tab === "captain" && <>
                 <ProfileUpload ownerId={profile.id} kind="team-avatar" media={teamAvatar} onChange={setTeamAvatar} />
-                <CaptainProfileTab value={captain.draft} options={heroOptions} onChange={(next) =>
-                  captain.update(next, next.slots.every(validSlot) ? "" : t("profile.slotError"))} />
+                <CaptainProfileTab value={captain.draft} options={heroOptions}
+                  onPreview={(teamName) => setPreview(teamName === null ? {} : { teamName })}
+                  onChange={(next) => captain.update(next, next.slots.every(validSlot) ? "" : t("profile.slotError"),
+                    next.teamName !== captain.draft.teamName)} />
               </>}
               {tab === "personal" && <>
                 <ProfileUpload ownerId={profile.id} kind="avatar" media={avatar} onChange={setAvatar} />
@@ -191,17 +195,18 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
                   ...handles.map((handle) => ({ ...handle, limit: 64 })),
                 ].map(({ field, Icon, label, limit }) => (
                   <EditableField key={field} label={label} testId={"profile-" + field} icon={<Icon size={18} />}
-                    value={person[field]}
-                    limit={limit} onChange={(value) => personal.update({ ...person, [field]: value })} />
+                    value={personal.draft[field]} limit={limit}
+                    onPreview={(value) => setPreview(value === null ? {} : { [field]: value })}
+                    onChange={(value) => personal.update({ ...personal.draft, [field]: value }, "", true)} />
                 ))}
                 {invalidNickname && <div role="alert">{t("profile.nickInvalid")}</div>}
                 <div>
                   <div className="creation-caption">{t("profile.visibility")}</div>
                   <div className="profile-switches">
-                    {handles.map(({ label, flag }) => (
+                    {handles.map(({ label, flag, Icon }) => (
                       <button key={flag} type="button" role="switch" aria-checked={person[flag]}
-                        onClick={() => personal.update({ ...person, [flag]: !person[flag] })}>
-                        <span aria-hidden="true" />{label}
+                        onClick={() => personal.update({ ...personal.draft, [flag]: !personal.draft[flag] })}>
+                        <Icon size={19} aria-hidden="true" />{label}<span aria-hidden="true" />
                       </button>
                     ))}
                   </div>
@@ -217,7 +222,7 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
                 {t("profile." + id)} · {queue.message}
                 {queue.status === "error" && <button type="button" onClick={queue.retry}>{t("common.retry")}</button>}
               </div>)}
-            {pending ? t("profile.pending") : saved && !issue && !invalidNickname ? t("profile.saved") : null}
+            {pending ? t("profile.pending") : saved && !issue && !invalidNickname && !hasPreview ? t("profile.saved") : null}
           </div>
         </div>
       </div>
@@ -225,29 +230,43 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
         <div className="creation-preview">
           <h2 className="creation-caption">{t("profile.card")}</h2>
           <div className="profile-card">
-            <ProfileImage media={banner} banner />
             <div className="profile-card-name">
+              <ProfileImage media={banner} banner />
               <ProfileImage media={avatar} />
               <div>
                 <strong>{nickname.trim() || t("profile.empty")}</strong>
-                <small><MapPin size={14} aria-hidden="true" />{person.region.trim() || t("profile.empty")}</small>
+                <small><MapPin size={14} aria-hidden="true" />{person.region.trim() || t("profile.regionEmpty")}</small>
               </div>
             </div>
             <div className="profile-card-stats">
               {gameplay.rank && <RankImage rank={gameplay.rank} />}
-              <strong>{gameplay.rank || t("profile.empty")} {gameplay.subrank}</strong>
-              <span>{gameplay.hoursRange && t("profile.hoursValue", { value: gameplay.hoursRange })}</span>
+              <div><small>{t("profile.rank")}</small><strong>{gameplay.rank || t("profile.empty")} {gameplay.subrank}</strong></div>
+              <div><small>{t("profile.hours")}</small><strong>{gameplay.hoursRange || t("profile.empty")}</strong></div>
             </div>
-            <div className="profile-card-roles">{gameplay.roles.map((role) => <span key={role}>{role}</span>)}</div>
+            <div className="profile-card-roles">
+              {roleOptions.filter((role) => gameplay.roles.includes(role)).map((role) => (
+                <span key={role}><RoleIcon role={role} size={15} />{role}</span>
+              ))}
+              {!gameplay.roles.length && t("profile.rolesEmpty")}
+            </div>
             <div className="profile-card-heroes">
               {[0, 1, 2].map((index) => {
                 const hero = gameplay.heroes[index];
                 return <div key={index}>{hero && <><HeroImage name={hero} options={heroOptions} /><span>{hero}</span></>}</div>;
               })}
             </div>
-            {handles.map(({ label, field, flag }) => (
-              <ProfileContact key={field} contact={{ label, value: person[flag] ? person[field] : "" }} />
-            ))}
+            <div className="profile-card-contacts">
+              {handles.map(({ label, field, flag, Icon }) => {
+                const value = person[flag] ? person[field].trim() : "";
+                return (
+                  <div key={field} role="group" aria-label={label}>
+                    <Icon size={19} aria-hidden="true" />
+                    {value ? <CopyButton value={value} showValue label={t("profile.copy", { label })}
+                      copiedLabel={t("profile.copied", { label })} /> : <span>{t("profile.contactEmpty")}</span>}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       </aside>

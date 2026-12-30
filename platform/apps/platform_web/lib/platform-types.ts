@@ -252,6 +252,7 @@ export type PlatformProfile = {
   handle: string | null;
   avatar_url: string | null;
   banner_url: string | null;
+  banner_removed?: boolean;
   avatar_media?: PlatformMediaDescriptor | null;
   banner_media?: PlatformMediaDescriptor | null;
   bio: string | null;

@@ -27,9 +27,11 @@ const resetFormIdentity: Record<Exclude<PasswordResetMode, "verified">, string> 
 
 export function PasswordResetForm({
   returnTo,
+  account,
   variant = "reset"
 }: {
   returnTo?: string;
+  account?: { email: string; onComplete: () => void };
   variant?: "reset" | "verification";
 } = {}) {
   const { setUser } = useAuth();
@@ -92,7 +94,9 @@ export function PasswordResetForm({
             })
           });
           setUser(authResponse.user);
-          if (variant === "verification") {
+          if (account) {
+            account.onComplete();
+          } else if (variant === "verification") {
             setMode("verified");
           } else {
             router.replace(safeAuthReturnPath(returnTo) === "/" ? "/profile/me" : safeAuthReturnPath(returnTo));
@@ -109,7 +113,7 @@ export function PasswordResetForm({
           });
           setMode("password");
         } else {
-          const normalizedEmail = email.trim().toLowerCase();
+          const normalizedEmail = (account?.email ?? email).trim().toLowerCase();
           const response = await platformApiRequest<AcceptedResponse>("/auth/password-reset/request", {
             method: "POST",
             csrfPolicy: "origin-only",
@@ -195,7 +199,7 @@ export function PasswordResetForm({
     >
       <p className="description-text">
         {t(mode === "request"
-          ? variant === "verification" ? "auth.verificationPendingCopy" : "auth.resetRequestCopy"
+          ? account ? "auth.verificationCodeCopy" : variant === "verification" ? "auth.verificationPendingCopy" : "auth.resetRequestCopy"
           : mode === "code"
             ? variant === "verification" ? "auth.verificationCodeCopy" : "auth.resetCodeCopy"
             : variant === "verification" ? "auth.pendingRecoveryPasswordCopy" : "auth.resetConfirmCopy")}
@@ -214,7 +218,8 @@ export function PasswordResetForm({
             onChange={(event) => setEmail(event.target.value)}
             required
             type="email"
-            value={email}
+            readOnly={Boolean(account)}
+            value={account?.email ?? email}
           />
         </label>
       ) : mode === "code" ? (
@@ -296,7 +301,7 @@ export function PasswordResetForm({
                 ? t("auth.verificationResendCountdown", { seconds: resendCooldown.secondsRemaining })
                 : t("auth.resetSendAgain")}
           </button>
-        ) : (
+        ) : !account && (
           <Link className="secondary-button" href="/auth/login" prefetch={false}>{t("common.backToLogin")}</Link>
         )}
       </div>

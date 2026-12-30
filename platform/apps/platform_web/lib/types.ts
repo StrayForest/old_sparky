@@ -215,6 +215,7 @@ export type PlayerProfile = {
   avatarUrl: string | null;
   avatarMedia: PlatformMediaDescriptor | null;
   bannerUrl: string | null;
+  bannerRemoved?: boolean;
   bannerMedia: PlatformMediaDescriptor | null;
   accountEmail: string;
   rank: string;

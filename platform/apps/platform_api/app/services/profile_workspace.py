@@ -13,6 +13,7 @@ from apps.platform_api.app.api.profile_schemas import (
 from apps.platform_api.app.api.schemas import (
     DeadlockDreamSlotResponse,
     DeadlockProfileResponse,
+    MediaDescriptorResponse,
     MyProfileResponse,
     ProfileUpdateRequest,
 )
@@ -51,6 +52,18 @@ def public_profile_contacts(profile) -> dict[str, str | None]:
     return {
         "discord_account": profile.discord_account if profile.show_discord else None,
         "telegram_account": profile.telegram_account if profile.show_telegram else None,
+    }
+
+
+def profile_banner_fields(profile, banner: MediaDescriptorResponse | None) -> dict:
+    # A worker from before 0061 can bind a new asset without clearing the flag.
+    # Conversely a cached descriptor may outlive the asset's removal.
+    if profile.banner_asset_id is None:
+        banner = None
+    return {
+        "banner_removed": profile.banner_asset_id is None and profile.banner_removed,
+        "banner_media": banner,
+        "banner_url": compatibility_media_url(banner, preferred_variant="banner-1920"),
     }
 
 
@@ -96,12 +109,8 @@ async def serialize_my_profile(
             avatar_media,
             preferred_variant="avatar-256",
         ),
-        banner_url=compatibility_media_url(
-            banner_media,
-            preferred_variant="banner-1920",
-        ),
+        **profile_banner_fields(profile, banner_media),
         avatar_media=avatar_media,
-        banner_media=banner_media,
         team_avatar_media=team_avatar_media,
         bio=profile.bio,
         contact_email=profile.contact_email,

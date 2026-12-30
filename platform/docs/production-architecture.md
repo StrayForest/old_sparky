@@ -325,21 +325,21 @@ checks, an empty profile key from a successful pipeline saves one Redis
 again to catch concurrent fills. An unavailable pipeline falls back to the
 database for access and retains the initial profile cache check.
 
-After authorization, one PostgreSQL statement reads the current captain name, contacts, visibility flags and frozen gameplay.
-Cold builds, expired lock waits and Redis outages include the live profile and media in that statement.
-Both paths bind the tournament and same player ID for the snapshot key and yes vote. Published or locked assignments
-identify the source Ready Check. Earlier reads use the latest round. Missing votes or snapshot entries retain live gameplay.
+After authorization, one PostgreSQL query reads the current captain name, contacts, visibility flags, banner ID, removal preference and frozen gameplay.
+Cold builds, expired lock waits and Redis outages include live profile and media in that query. Cache hits drop unlinked banners and rebuild the card if the active asset differs.
+Snapshot and yes-vote lookups bind the same tournament and player. Published or locked assignments identify the source Ready Check. Earlier reads use the latest round. Missing votes or snapshots retain live gameplay.
 
-The builder releases its connection before writing the user cache and answers from its own read even if a newer revision wins.
-Missing profiles return 404 and use the short negative cache only for absent keys. Shared bytes omit snapshots and private
-assignment inputs and set Discord and Telegram to null. The [tournament card](product-reference.md#tournament-contract)
-overlays frozen gameplay and current permitted contacts. Rollback and database restore also purge and verify `platform:profile:read-model:v1:*` within the profile access purge limits.
+The builder releases its connection before caching and answers from its own read even if a newer revision wins. Missing profiles return 404 and use a short negative cache only for absent keys.
+Shared bytes omit snapshots and private assignment inputs and set Discord and Telegram to null. The [tournament card](product-reference.md#tournament-contract) overlays frozen gameplay and current permitted contacts.
+Rollback and database restore purge and verify `platform:profile:read-model:v1:*` within the profile access purge limits.
 
-The profile editor sends `X-Profile-Owner`. A mismatch with the authenticated user returns HTTP 409. Legacy clients may omit it.
-Personal edits apply only supplied fields under the shared user lock. Contact and gameplay saves skip catalog refreshes. Owner reads share one serializer.
-Migration `20261228_0060` stores hidden Discord values in `hidden_discord_account` and enforces a null legacy column through app rollback.
-Profile audits omit both handles. Schema downgrade refuses to discard contact settings or retained team avatars.
-After a rollback, keep schema `0060`. The `0059` worker cannot clean up replaced team avatars after the grace period. If players uploaded team avatars, restore cleanup through a compatible forward release and verify media reconciliation.
+The editor sends `X-Profile-Owner`. A mismatch with the authenticated user returns HTTP 409. Legacy clients may omit it. Personal edits apply supplied fields only under the shared user lock.
+Contact and gameplay saves skip catalog refreshes. Owner reads share one serializer. Profile audits omit both handles.
+Migration `20261228_0060` stores hidden Discord values in `hidden_discord_account` and keeps the legacy column null through rollback. Downgrade refuses to discard contact settings or retained team avatars.
+
+Migration `20261228_0061` defaults `player_profiles.banner_removed` to false for existing and new profiles. Under the profile lock, deletion sets the flag even for bundled art. Only attaching a ready upload clears it.
+Keep the migrated schema on rollback. Downgrade refuses to discard removal preferences. The `0060` app cannot record new removals and its worker leaves the flag unchanged, so active assets take precedence on all reads.
+The `0059` worker cannot clean up replaced team avatars after the grace period. If players uploaded team avatars, restore cleanup through a compatible forward release and verify media reconciliation.
 
 Migration `20261223_0058` groups inserted or deleted roster members by
 tournament using PostgreSQL statement transition tables. Each statement

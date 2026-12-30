@@ -11,13 +11,14 @@ type CopyProps = {
   className?: string;
   testId?: string;
   showCode?: boolean;
+  showValue?: boolean;
 };
 
 export function CopyButton(props: CopyProps) {
   return <CopyValue key={props.value} {...props} />;
 }
 
-function CopyValue({ value, label, copiedLabel, className = "", testId, showCode }: CopyProps) {
+function CopyValue({ value, label, copiedLabel, className = "", testId, showCode, showValue }: CopyProps) {
   const [copied, setCopied] = useState(false);
   const generation = useRef(0);
 
@@ -38,6 +39,7 @@ function CopyValue({ value, label, copiedLabel, className = "", testId, showCode
   return (
     <button aria-label={copied ? copiedLabel : label} type="button" disabled={copied || !value}
       data-testid={testId} className={copied ? className + " copied" : className} onClick={() => void copy()}>
+      {showValue && <span title={value}>{value}</span>}
       <Icon aria-hidden="true" size={showCode ? 16 : 17} />
       {showCode && <span>{value}</span>}
     </button>

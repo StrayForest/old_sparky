@@ -187,6 +187,7 @@ type ApiPlayerProfile = {
   display_name?: string | null;
   avatar_url?: string | null;
   banner_url?: string | null;
+  banner_removed?: boolean;
   avatar_media?: PlatformMediaDescriptor | null;
   banner_media?: PlatformMediaDescriptor | null;
   rank?: string | null;
@@ -1594,6 +1595,7 @@ function mapPlayerProfile(
     avatarUrl: item.avatar_url ?? null,
     avatarMedia: item.avatar_media ?? null,
     bannerUrl: item.banner_url ?? null,
+    bannerRemoved: item.banner_removed ?? false,
     bannerMedia: item.banner_media ?? null,
     accountEmail: scope === "personal" ? item.account_email ?? "" : "",
     rank,

@@ -3,10 +3,11 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useTransition } from "react";
-import { HeartHandshake, KeyRound, LogOut, Mail, Save } from "lucide-react";
+import { Info, KeyRound, LockKeyhole, LogOut, Save } from "lucide-react";
+import { PasswordResetForm } from "@/components/auth/auth-lifecycle-forms";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
-import { AccountEmailIdentity, AccountSteamIdentity } from "@/components/profile/account-identities";
+import { AccountEmailIdentity, AccountSteamIdentity, SecurityLine } from "@/components/profile/account-identities";
 import { platformApiMessage, platformApiRequest, updateCurrentAccountSecurity } from "@/lib/platform-api";
 
 export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLeaving }: {
@@ -18,6 +19,7 @@ export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLea
   const { clearUser, setUser, user } = useAuth();
   const { t } = useI18n();
   const router = useRouter();
+  const [expanded, setExpanded] = useState(false);
   const [securitySaveState, setSecuritySaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [securityMessage, setSecurityMessage] = useState("");
   const [logoutError, setLogoutError] = useState("");
@@ -130,6 +132,7 @@ export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLea
   }
 
   function resetSecurityFeedback() {
+    if (securitySaveState === "saving") return;
     if (securitySaveState !== "idle") {
       setSecuritySaveState("idle");
     }
@@ -139,7 +142,7 @@ export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLea
   }
 
   return (
-    <div className="profile-security account-form-grid">
+    <div className="profile-security">
       <AccountEmailIdentity email={user?.email ?? null} hasPassword={user?.has_password === true} onLinked={setUser} />
       <AccountSteamIdentity
         canUnlinkSteam={user?.can_unlink_steam === true}
@@ -147,185 +150,135 @@ export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLea
         steamId={user?.steam_id ?? null}
         steamLinked={user?.steam_linked === true}
       />
-      {user?.has_password === false ? (
-        <div className="account-security-card account-passwordless-card">
-          <div>
-            <h3 className="panel-title">
-              {t("profile.accountLoginTitle")}
-            </h3>
-            <p className="description-text">
-              {t("profile.passwordlessCopy")}
-            </p>
-            {user.email ? (
-              <p className="description-text">
-                {t("profile.passwordlessEmailCopy")}
-              </p>
-            ) : null}
-          </div>
-          {user.email ? (
-            <Link
-              className="secondary-button"
-              href="/reset-password?returnTo=%2Fprofile%2Fme%3Ftab%3Daccount"
-              prefetch={false}
-            >
-              {t("profile.setPassword")}
-            </Link>
-          ) : null}
-        </div>
-      ) : (
-        <form
-          autoComplete="on"
-          className="account-security-card"
-          id="account-password-change-form"
-          method="post"
-          name="account-password-change-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void requestSecuritySave(event.currentTarget);
-          }}
-        >
-          <input
-            autoComplete="username"
-            className="sr-only"
-            defaultValue={user?.email ?? handle}
-            id="account-username"
-            name="username"
-            tabIndex={-1}
-            type="text"
-          />
-          <div className="account-security-fields">
-            <label className="field account-field" htmlFor="current-password">
-              <span className="label">{t("profile.currentPassword")}</span>
-              <span className="account-input-wrap">
-                <KeyRound aria-hidden="true" size={18} />
-                <input
-                  autoComplete="current-password"
-                  className="input account-input"
-                  id="current-password"
-                  maxLength={128}
-                  name="current_password"
-                  onInput={resetSecurityFeedback}
-                  required
-                  type="password"
-                />
-              </span>
-            </label>
-            <label className="field account-field" htmlFor="new-password">
-              <span className="label">{t("auth.newPassword")}</span>
-              <span className="account-input-wrap">
-                <KeyRound aria-hidden="true" size={18} />
-                <input
-                  autoComplete="new-password"
-                  className="input account-input"
-                  id="new-password"
-                  maxLength={128}
-                  minLength={10}
-                  name="new_password"
-                  onInput={resetSecurityFeedback}
-                  placeholder={t("profile.passwordMinimum")}
-                  required
-                  type="password"
-                />
-              </span>
-            </label>
-            <label className="field account-field" htmlFor="confirm-password">
-              <span className="label">{t("auth.confirmNewPassword")}</span>
-              <span className="account-input-wrap">
-                <KeyRound aria-hidden="true" size={18} />
-                <input
-                  autoComplete="new-password"
-                  className="input account-input"
-                  id="confirm-password"
-                  maxLength={128}
-                  minLength={10}
-                  name="confirm_password"
-                  onInput={resetSecurityFeedback}
-                  required
-                  type="password"
-                />
-              </span>
-            </label>
-          </div>
-          {securityMessage && securitySaveState === "error" ? (
-            <div role="alert" data-testid="profile-security-validation">{securityMessage}</div>
-          ) : null}
-          {securitySaveState === "saved" ? (
-            <div
-              aria-live="polite"
-              className="account-help"
-              data-testid="profile-password-change-success"
-              role="status"
-            >
-              {t("profile.passwordChanged")}.
-            </div>
-          ) : null}
-          <div className="profile-footer-actions account-card-actions">
-            <button
-              className="primary-button"
-              data-testid="profile-save-security-button"
-              disabled={securitySaveState === "saving"}
-              type="submit"
-            >
-              <Save size={18} />
-              {securitySaveState === "saving"
-                ? t("common.saving")
-                : securitySaveState === "saved"
-                  ? t("profile.passwordChanged")
-                  : t("auth.resetPassword")}
-            </button>
-          </div>
-        </form>
-      )}
-
-      <div className="account-signoff-card">
-        <div className="account-signoff-copy">
-          <span
-            className="account-signoff-icon"
-            aria-hidden="true"
-          >
-            <HeartHandshake size={24} />
-          </span>
-          <div>
-            <h3>{t("profile.communityTitle")}</h3>
-            <p>{t("profile.communityThanks")}</p>
-            <p className="account-support-message">
-              <span>{t("profile.communitySupportQuestion")}</span>
-              <span>{t("profile.communitySupportAction")}</span>
-            </p>
-            <a
-              className="account-support-link"
-              href="/info#support"
-            >
-              <Mail aria-hidden="true" size={15} />
-              {t("profile.communitySupportLink")}
-            </a>
-          </div>
-        </div>
-        <div className="account-signoff-actions">
-          <button
-            className="secondary-button account-signoff-logout"
-            data-testid="profile-logout-button"
-            disabled={isLoggingOut}
-            onClick={() => logout()}
-            type="button"
-          >
-            <LogOut size={17} aria-hidden="true" />
-            {isLoggingOut
-              ? t("profile.loggingOut")
-              : t("profile.logout")}
+      <SecurityLine icon={<LockKeyhole size={20} aria-hidden="true" />} title={t("auth.password")}
+        value={t(user?.has_password === undefined ? "common.loading" : user.has_password ? "profile.passwordSet" : "profile.passwordMissing")}
+        action={
+          <button type="button" data-testid="profile-edit-password" aria-expanded={expanded}
+            disabled={securitySaveState === "saving" || user?.has_password === undefined || (!user.has_password && !user.email)}
+            aria-label={t(expanded ? "common.cancel" : user?.has_password ? "auth.resetPassword" : "profile.setPassword")}
+            onClick={() => { resetSecurityFeedback(); setExpanded(!expanded); }}>
+            {t(expanded ? "common.cancel" : user?.has_password ? "common.edit" : "profile.add")}
           </button>
-          {offerImmediateLogout && <button className="secondary-button" type="button" disabled={isLoggingOut}
-            onClick={() => logout(true)}>{t("profile.logoutAnyway")}</button>}
-          {logoutError ? (
-            <span
-              className="account-signoff-error"
-              role="alert"
-            >
-              {logoutError}
-            </span>
-          ) : null}
-        </div>
+        }>
+        {user?.has_password === false && !user.email && <small>{t("profile.passwordlessCopy")}</small>}
+        {expanded && user?.has_password === false && user.email &&
+          <PasswordResetForm account={{ email: user.email, onComplete: () => setExpanded(false) }} />}
+        {expanded && user?.has_password && (
+          <form
+            autoComplete="on"
+            id="account-password-change-form"
+            method="post"
+            name="account-password-change-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void requestSecuritySave(event.currentTarget);
+            }}
+          >
+            <input
+              autoComplete="username"
+              className="sr-only"
+              defaultValue={user?.email ?? handle}
+              id="account-username"
+              name="username"
+              tabIndex={-1}
+              type="text"
+            />
+            <div className="account-security-fields">
+              <label className="field account-field" htmlFor="current-password">
+                <span className="label">{t("profile.currentPassword")}</span>
+                <span className="account-input-wrap">
+                  <KeyRound aria-hidden="true" size={18} />
+                  <input
+                    autoComplete="current-password"
+                    className="input account-input"
+                    id="current-password"
+                    maxLength={128}
+                    name="current_password"
+                    onInput={resetSecurityFeedback}
+                    required
+                    type="password"
+                  />
+                </span>
+              </label>
+              <label className="field account-field" htmlFor="new-password">
+                <span className="label">{t("auth.newPassword")}</span>
+                <span className="account-input-wrap">
+                  <KeyRound aria-hidden="true" size={18} />
+                  <input
+                    autoComplete="new-password"
+                    className="input account-input"
+                    id="new-password"
+                    maxLength={128}
+                    minLength={10}
+                    name="new_password"
+                    onInput={resetSecurityFeedback}
+                    placeholder={t("profile.passwordMinimum")}
+                    required
+                    type="password"
+                  />
+                </span>
+              </label>
+              <label className="field account-field" htmlFor="confirm-password">
+                <span className="label">{t("auth.confirmNewPassword")}</span>
+                <span className="account-input-wrap">
+                  <KeyRound aria-hidden="true" size={18} />
+                  <input
+                    autoComplete="new-password"
+                    className="input account-input"
+                    id="confirm-password"
+                    maxLength={128}
+                    minLength={10}
+                    name="confirm_password"
+                    onInput={resetSecurityFeedback}
+                    required
+                    type="password"
+                  />
+                </span>
+              </label>
+            </div>
+            {securityMessage && securitySaveState === "error" ? (
+              <div role="alert" data-testid="profile-security-validation">{securityMessage}</div>
+            ) : null}
+            {securitySaveState === "saved" ? (
+              <div
+                aria-live="polite"
+                className="account-help"
+                data-testid="profile-password-change-success"
+                role="status"
+              >
+                {t("profile.passwordChanged")}.
+              </div>
+            ) : null}
+            <div className="security-actions">
+              <button
+                data-testid="profile-save-security-button"
+                disabled={securitySaveState === "saving"}
+                type="submit"
+              >
+                <Save size={18} />
+                {securitySaveState === "saving"
+                  ? t("common.saving")
+                  : securitySaveState === "saved"
+                    ? t("profile.passwordChanged")
+                    : t("auth.resetPassword")}
+              </button>
+            </div>
+          </form>
+        )}
+      </SecurityLine>
+      <div className="security-actions">
+        <Link href="/info#support" prefetch={false}>
+          <Info aria-hidden="true" size={17} />{t("profile.communitySupportLink")}
+        </Link>
+        <button className="security-logout" data-testid="profile-logout-button" disabled={isLoggingOut}
+          onClick={() => logout()} type="button">
+          <LogOut size={17} aria-hidden="true" />
+          {t(isLoggingOut ? "profile.loggingOut" : "profile.logout")}
+        </button>
       </div>
+      {logoutError && <span role="alert">{logoutError}</span>}
+      {offerImmediateLogout && <button type="button" disabled={isLoggingOut}
+        onClick={() => logout(true)}>{t("profile.logoutAnyway")}</button>}
     </div>
   );
 }

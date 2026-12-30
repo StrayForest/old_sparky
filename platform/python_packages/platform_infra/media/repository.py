@@ -155,6 +155,9 @@ class MediaRepository:
 
         old_asset_id = getattr(target, field_name)
         setattr(target, field_name, asset.id)
+        if asset.purpose == "profile_banner":
+            # Staging and failed uploads must preserve the owner's choice.
+            target.banner_removed = False
         if legacy_field is not None:
             setattr(target, legacy_field, None)
 
@@ -371,9 +374,12 @@ class MediaRepository:
                 select(PlayerProfile)
                 .where(PlayerProfile.user_id == owner_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if target is None:
                 return None
+            if purpose == "profile_banner":
+                target.banner_removed = True
             field_name, legacy_field = _PROFILE_FIELDS[purpose]
             owner_filter = MediaAsset.owner_user_id == owner_id
         elif purpose == "tournament_banner":
@@ -525,6 +531,7 @@ class MediaRepository:
                 select(PlayerProfile)
                 .where(PlayerProfile.user_id == asset.owner_user_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if target is None:
                 raise RuntimeError("Media profile owner no longer exists")

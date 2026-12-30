@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { KeyRound, Mail, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { KeyRound, Mail } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useAuthSecurityConfig } from "@/components/auth/use-auth-security-config";
 import { SteamIcon } from "@/components/icons/brand-icons";
@@ -36,6 +36,25 @@ function isSimpleValidEmail(value: string) {
   return value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value);
 }
 
+export function SecurityLine({ icon, title, value, action, children }: {
+  icon: ReactNode;
+  title: string;
+  value: string;
+  action: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="security-line">
+      <div className="security-summary">
+        {icon}
+        <div><strong>{title}</strong><small>{value}</small></div>
+        {action}
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export function AccountEmailIdentity({
   email,
   hasPassword,
@@ -46,6 +65,7 @@ export function AccountEmailIdentity({
   onLinked: (user: PlatformUser) => void;
 }) {
   const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
   const [emailStep, setEmailStep] = useState<EmailStep>("idle");
   const [candidateEmail, setCandidateEmail] = useState(email ?? "");
   const [code, setCode] = useState("");
@@ -62,10 +82,11 @@ export function AccountEmailIdentity({
   const emailChanged = normalizedCandidateEmail !== currentEmail;
   const emailIsValid = isSimpleValidEmail(normalizedCandidateEmail);
   const validationMessage = emailTouched && emailChanged && !emailIsValid
-    ? "Введите корректную почту."
+    ? t("profile.emailInvalid")
     : "";
 
   const resetEmailDraft = useCallback(() => {
+    setExpanded(false);
     setCandidateEmail(email ?? "");
     setEmailStep("idle");
     setCode("");
@@ -81,20 +102,14 @@ export function AccountEmailIdentity({
     resetEmailDraft();
   }, [email, resetEmailDraft]);
 
-  function closeEmailDialog() {
-    setEmailStep("idle");
-    setCode("");
-    setMessage("");
-  }
-
   const requestEmailCode = useCallback(async (submittedCurrentPassword = "") => {
     if (!emailIsValid || isSubmitting) {
       setEmailTouched(true);
-      setMessage("Введите корректную почту.");
+      setMessage(t("profile.emailInvalid"));
       return;
     }
     if (emailMode === "change" && !submittedCurrentPassword) {
-      setMessage("Введите текущий пароль.");
+      setMessage(t("profile.confirmCurrentPasswordRequired"));
       return;
     }
 
@@ -115,11 +130,11 @@ export function AccountEmailIdentity({
       setEmailStep("code");
       resendCooldown.start(response.retry_after_seconds ?? 60);
     } catch (error) {
-      setMessage(platformApiMessage(error, "Не удалось отправить код на почту."));
+      setMessage(platformApiMessage(error, t("profile.emailLinkSendFailed")));
     } finally {
       setIsSubmitting(false);
     }
-  }, [emailIsValid, emailMode, isSubmitting, normalizedCandidateEmail, resendCooldown]);
+  }, [emailIsValid, emailMode, isSubmitting, normalizedCandidateEmail, resendCooldown, t]);
 
   const beginEmailSave = useCallback(async () => {
     if (!emailChanged || isSubmitting) {
@@ -127,12 +142,12 @@ export function AccountEmailIdentity({
     }
     setEmailTouched(true);
     if (!emailIsValid) {
-      setMessage("Введите корректную почту.");
+      setMessage(t("profile.emailInvalid"));
       return;
     }
     if (emailMode === "change") {
       if (!hasPassword) {
-        setMessage("Чтобы изменить почту, сначала установите пароль.");
+        setMessage(t("profile.emailRequiresPassword"));
         return;
       }
       setCode("");
@@ -141,7 +156,7 @@ export function AccountEmailIdentity({
       return;
     }
     await requestEmailCode();
-  }, [emailChanged, emailIsValid, emailMode, hasPassword, isSubmitting, requestEmailCode]);
+  }, [emailChanged, emailIsValid, emailMode, hasPassword, isSubmitting, requestEmailCode, t]);
 
   async function resendEmailCode() {
     if (isResending || resendCooldown.isCoolingDown) {
@@ -161,7 +176,7 @@ export function AccountEmailIdentity({
       if (error instanceof PlatformApiError && error.status === 429 && error.retryAfterSeconds) {
         resendCooldown.start(error.retryAfterSeconds);
       } else {
-        setMessage(platformApiMessage(error, "Не удалось повторно отправить код."));
+        setMessage(platformApiMessage(error, t("profile.emailLinkResendFailed")));
       }
     } finally {
       setIsResending(false);
@@ -170,7 +185,7 @@ export function AccountEmailIdentity({
 
   async function confirmEmailCode() {
     if (!/^\d{6}$/u.test(code) || isSubmitting) {
-      setMessage("Введите шестизначный код.");
+      setMessage(t("profile.emailLinkCodeRequired"));
       return;
     }
     setIsSubmitting(true);
@@ -188,168 +203,96 @@ export function AccountEmailIdentity({
       setCode("");
       setMessage("");
     } catch (error) {
-      setMessage(platformApiMessage(error, "Код недействителен или устарел."));
+      setMessage(platformApiMessage(error, t("profile.emailLinkCodeInvalid")));
     } finally {
       setIsSubmitting(false);
     }
   }
 
+  const busy = isSubmitting || isResending;
   return (
-    <>
-      <label className="field account-field account-email-identity">
-        <span className="label">{t("profile.email")}</span>
-        <span className="account-input-wrap">
-          <Mail aria-hidden="true" size={18} />
-          <input
-            aria-invalid={emailTouched && emailChanged && !emailIsValid}
-            aria-label={t("profile.email")}
-            autoComplete="email"
-            className="input account-input"
-            data-testid="profile-account-email"
-            maxLength={254}
-            onBlur={() => setEmailTouched(true)}
-            onChange={(event) => {
-              setCandidateEmail(event.target.value);
-              setMessage("");
-            }}
-            placeholder="Не заполнено"
-            type="email"
-            value={candidateEmail}
-          />
-        </span>
-        <span aria-hidden="true" className="account-identity-button sr-only">{candidateEmail}</span>
-        {emailStep === "idle" && (message || validationMessage) ? (
-          <span className="account-identity-message" role="alert">{message || validationMessage}</span>
-        ) : null}
-        <IdentityStyles />
-      </label>
-
-      <button type="button" className="secondary-button" data-testid="profile-confirm-email"
-        disabled={!emailChanged || isSubmitting || isResending} onClick={() => void beginEmailSave()}>
-        {t(emailMode === "change" ? "profile.emailLinkChange" : "profile.emailLinkAction")}
-      </button>
-
-      {emailStep === "password" ? (
-        <div className="account-confirm-backdrop" role="presentation">
-          <form
-            aria-labelledby="email-password-confirm-title"
-            aria-modal="true"
-            autoComplete="on"
-            className="panel account-confirm-dialog"
-            id="account-email-change-password-form"
-            method="post"
-            name="account-email-change-password-form"
-            role="dialog"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const formData = new FormData(event.currentTarget);
-              void requestEmailCode(
-                String(formData.get("current_password") ?? "")
-              );
-            }}
-          >
-            <input
-              autoComplete="username"
-              className="sr-only"
-              defaultValue={currentEmail}
-              id="email-change-username"
-              name="username"
-              tabIndex={-1}
-              type="email"
-            />
-            <div>
-              <h3 className="panel-title" id="email-password-confirm-title">Подтвердите смену почты</h3>
-              <p className="description-text">Введите текущий пароль аккаунта.</p>
-            </div>
-            <label className="field account-field" htmlFor="email-change-current-password">
-              <span className="label">Текущий пароль</span>
-              <span className="account-input-wrap">
-                <KeyRound aria-hidden="true" size={18} />
-                <input
-                  autoComplete="current-password"
-                  autoFocus
-                  className="input account-input"
-                  id="email-change-current-password"
-                  maxLength={128}
-                  name="current_password"
-                  onInput={() => setMessage("")}
-                  required
-                  type="password"
-                />
-              </span>
-            </label>
-            {message ? <span className="account-identity-message" role="alert">{message}</span> : null}
-            <div className="account-confirm-actions">
-              <button className="ghost-button" disabled={isSubmitting} onClick={closeEmailDialog} type="button">Отмена</button>
-              <button className="primary-button" disabled={isSubmitting} type="submit">
-                {isSubmitting ? "Проверяем..." : "Продолжить"}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {emailStep === "code" ? (
-        <div className="account-confirm-backdrop" role="presentation">
-          <form
-            aria-labelledby="email-code-confirm-title"
-            aria-modal="true"
-            className="panel account-confirm-dialog"
-            role="dialog"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void confirmEmailCode();
-            }}
-          >
-            <div>
-              <h3 className="panel-title" id="email-code-confirm-title">Подтвердите новую почту</h3>
-              <p className="description-text">Код отправлен на {normalizedCandidateEmail}</p>
-            </div>
-            <label className="field account-field">
-              <span className="label">{t("auth.verificationCode")}</span>
-              <span className="account-input-wrap">
-                <Mail aria-hidden="true" size={18} />
-                <input
-                  aria-label={t("auth.verificationCode")}
-                  autoComplete="one-time-code"
-                  autoFocus
-                  className="input account-input"
-                  disabled={isSubmitting || isResending}
-                  inputMode="numeric"
-                  maxLength={6}
-                  onChange={(event) => {
-                    setCode(event.target.value.replace(/\D/gu, "").slice(0, 6));
-                    setMessage("");
-                  }}
-                  pattern="[0-9]{6}"
-                  placeholder="000000"
-                  value={code}
-                />
-              </span>
-            </label>
-            {message ? <span className="account-identity-message" role="alert">{message}</span> : null}
-            <div className="account-confirm-actions email-code-actions">
-              <button className="ghost-button" disabled={isSubmitting || isResending} onClick={closeEmailDialog} type="button">Отмена</button>
-              <button
-                className="secondary-button"
-                disabled={isSubmitting || isResending || resendCooldown.isCoolingDown}
-                onClick={() => void resendEmailCode()}
-                type="button"
-              >
-                {isResending
-                  ? t("auth.verificationResending")
-                  : resendCooldown.isCoolingDown
-                    ? t("auth.verificationResendCountdown", { seconds: resendCooldown.secondsRemaining })
-                    : t("auth.verificationSendAgain")}
-              </button>
-              <button className="primary-button" disabled={code.length !== 6 || isSubmitting} type="submit">
-                {isSubmitting ? "Проверяем..." : "Подтвердить"}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-    </>
+    <SecurityLine icon={<Mail size={20} aria-hidden="true" />} title={t("profile.emailTitle")}
+      value={email || t("profile.emailMissing")} action={
+        <button type="button" disabled={busy} aria-expanded={expanded} data-testid="profile-edit-email"
+          aria-label={t(expanded ? "common.cancel" : email ? "profile.emailLinkChange" : "profile.emailLinkAction")}
+          onClick={() => expanded ? resetEmailDraft() : setExpanded(true)}>
+          {t(expanded ? "common.cancel" : email ? "common.edit" : "profile.link")}
+        </button>
+      }>
+      {expanded && emailStep === "idle" && (
+        <form method="post" noValidate onSubmit={(event) => {
+          event.preventDefault();
+          void beginEmailSave();
+        }}>
+          <label>
+            <span>{t("profile.email")}</span>
+            <input autoFocus aria-invalid={emailTouched && emailChanged && !emailIsValid}
+              autoComplete="email" data-testid="profile-account-email" maxLength={254}
+              disabled={busy} onBlur={() => setEmailTouched(true)}
+              onChange={(event) => { setCandidateEmail(event.target.value); setMessage(""); }}
+              placeholder={t("profile.emailPlaceholder")} type="email" value={candidateEmail} />
+          </label>
+          <button type="submit" data-testid="profile-confirm-email" disabled={!emailChanged || busy}>
+            {t(emailMode === "change" ? "profile.emailLinkChange" : "profile.emailLinkAction")}
+          </button>
+        </form>
+      )}
+      {emailStep === "password" && (
+        <form aria-label={t("profile.emailPasswordTitle")} autoComplete="on"
+          id="account-email-change-password-form" method="post" name="account-email-change-password-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const formData = new FormData(event.currentTarget);
+            void requestEmailCode(String(formData.get("current_password") ?? ""));
+          }}>
+          <input autoComplete="username" className="sr-only" defaultValue={currentEmail}
+            id="email-change-username" name="username" tabIndex={-1} type="email" />
+          <label htmlFor="email-change-current-password">
+            <span>{t("profile.currentPassword")}</span>
+            <span className="account-input-wrap">
+              <KeyRound aria-hidden="true" size={18} />
+              <input autoComplete="current-password" autoFocus id="email-change-current-password"
+                maxLength={128} name="current_password" onInput={() => setMessage("")}
+                disabled={busy} required type="password" />
+            </span>
+          </label>
+          <button disabled={busy} type="submit">
+            {t(busy ? "profile.emailLinkChecking" : "profile.continue")}
+          </button>
+        </form>
+      )}
+      {emailStep === "code" && (
+        <form aria-label={t("profile.emailCodeTitle")} method="post" onSubmit={(event) => {
+          event.preventDefault();
+          void confirmEmailCode();
+        }}>
+          <small>{t("profile.emailLinkSent", { email: normalizedCandidateEmail })}</small>
+          <label>
+            <span>{t("auth.verificationCode")}</span>
+            <input autoComplete="one-time-code" autoFocus disabled={busy}
+              inputMode="numeric" maxLength={6} pattern="[0-9]{6}" required
+              onChange={(event) => {
+                setCode(event.target.value.replace(/\D/gu, "").slice(0, 6));
+                setMessage("");
+              }}
+              value={code} />
+          </label>
+          <div className="security-actions">
+            <button disabled={busy || resendCooldown.isCoolingDown}
+              onClick={() => void resendEmailCode()} type="button">
+              {isResending ? t("auth.verificationResending")
+                : resendCooldown.isCoolingDown
+                  ? t("auth.verificationResendCountdown", { seconds: resendCooldown.secondsRemaining })
+                  : t("auth.verificationSendAgain")}
+            </button>
+            <button disabled={code.length !== 6 || busy} type="submit">
+              {t(isSubmitting ? "profile.emailLinkChecking" : "profile.confirm")}
+            </button>
+          </div>
+        </form>
+      )}
+      {(message || validationMessage) && <span role="alert">{message || validationMessage}</span>}
+    </SecurityLine>
   );
 }
 
@@ -399,7 +342,7 @@ export function AccountSteamIdentity({
   }
 
   async function unlinkSteam() {
-    if (isSubmitting) {
+    if (isSubmitting || !canUnlinkSteam || !currentSteamLinked) {
       return;
     }
     setIsSubmitting(true);
@@ -409,7 +352,7 @@ export function AccountSteamIdentity({
       setUser(updatedUser);
       setConfirmUnlink(false);
     } catch (error) {
-      setMessage(platformApiMessage(error, "Не удалось отвязать Steam."));
+      setMessage(platformApiMessage(error, t("profile.steamUnlinkFailed")));
       setConfirmUnlink(false);
     } finally {
       setIsSubmitting(false);
@@ -417,193 +360,33 @@ export function AccountSteamIdentity({
   }
 
   return (
-    <>
-      <div className="field account-field account-steam-identity">
-        <span className="label">Steam</span>
-        {currentSteamLinked ? (
-          <div className="account-identity-linked-row">
-            <SteamIcon aria-hidden="true" size={20} />
-            <span className="account-identity-value">{currentSteamId ?? t("profile.steamLinked")}</span>
-            {canUnlinkSteam ? (
-              <button
-                aria-label="Отвязать Steam"
-                className="account-identity-unlink"
-                onClick={() => setConfirmUnlink(true)}
-                type="button"
-              >
-                <X aria-hidden="true" size={20} />
-              </button>
-            ) : null}
-          </div>
-        ) : steamLinkEnabled ? (
-          <button
-            className="account-steam-link-button"
-            disabled={isStarting}
-            onClick={() => void startLink()}
-            type="button"
-          >
-            <SteamIcon aria-hidden="true" size={20} />
-            <span>{isStarting ? t("auth.steamStarting") : t("profile.steamLinkAction")}</span>
-          </button>
-        ) : (
-          <div className="account-identity-linked-row" aria-disabled="true">
-            <SteamIcon aria-hidden="true" size={20} />
-            <span className="account-identity-value">{t("profile.steamNotLinked")}</span>
-          </div>
-        )}
-        {currentSteamLinked && !canUnlinkSteam ? (
-          <span className="account-identity-hint">{t("profile.steamUnlinkRequiresPassword")}</span>
-        ) : null}
-        {steamAuthStatus === "success" && currentSteamLinked ? (
-          <span className="sr-only" role="status">{t("profile.steamLinkSuccess")}</span>
-        ) : null}
-        {message ? <span className="account-identity-message" role="alert">{message}</span> : null}
-        <IdentityStyles />
-      </div>
-
-      {confirmUnlink ? (
-        <div className="account-confirm-backdrop" role="presentation">
-          <div aria-modal="true" className="panel account-confirm-dialog" role="dialog">
-            <div>
-              <h3 className="panel-title">Отвязать Steam?</h3>
-              <p className="description-text">
-                После отвязки вход через Steam перестанет работать для этого аккаунта.
-              </p>
-            </div>
-            <div className="account-confirm-actions">
-              <button className="ghost-button" disabled={isSubmitting} onClick={() => setConfirmUnlink(false)} type="button">Нет</button>
-              <button className="primary-button" disabled={isSubmitting} onClick={() => void unlinkSteam()} type="button">
-                {isSubmitting ? "Сохранение..." : "Да"}
-              </button>
-            </div>
+    <SecurityLine icon={<SteamIcon size={20} aria-hidden="true" />} title={t("profile.steamTitle")}
+      value={currentSteamLinked ? currentSteamId ?? t("profile.steamLinked") : t("profile.steamNotLinked")}
+      action={currentSteamLinked ? canUnlinkSteam && (
+        <button type="button" aria-label={t(confirmUnlink ? "common.cancel" : "profile.steamUnlinkAction")} aria-expanded={confirmUnlink}
+          disabled={isSubmitting} onClick={() => setConfirmUnlink(!confirmUnlink)}>
+          {t(confirmUnlink ? "common.cancel" : "profile.unlink")}
+        </button>
+      ) : (
+        <button type="button" aria-label={t("profile.steamLinkAction")} disabled={isStarting || !steamLinkEnabled}
+          onClick={() => void startLink()}>
+          {t(isStarting ? "auth.steamStarting" : "profile.link")}
+        </button>
+      )}>
+      {currentSteamLinked && !canUnlinkSteam && <small>{t("profile.steamUnlinkRequiresPassword")}</small>}
+      {currentSteamLinked && canUnlinkSteam && confirmUnlink && (
+        <div>
+          <small>{t("profile.steamUnlinkWarning")}</small>
+          <div className="security-actions">
+            <button disabled={isSubmitting} onClick={() => setConfirmUnlink(false)} type="button">{t("common.no")}</button>
+            <button disabled={isSubmitting} onClick={() => void unlinkSteam()} type="button">
+              {t(isSubmitting ? "common.saving" : "common.yes")}
+            </button>
           </div>
         </div>
-      ) : null}
-    </>
-  );
-}
-
-function IdentityStyles() {
-  return (
-    <style jsx global>{`
-      .account-email-identity,
-      .account-steam-identity {
-        min-width: 0;
-      }
-
-      .account-email-identity .account-input-wrap {
-        width: 100%;
-        box-sizing: border-box;
-      }
-
-      .account-email-identity .account-input {
-        color: var(--ui-text, var(--text-main));
-        background: transparent;
-      }
-
-      .account-steam-link-button,
-      .account-identity-linked-row {
-        width: 100%;
-        min-height: 48px;
-        box-sizing: border-box;
-        display: flex;
-        align-items: center;
-        gap: 11px;
-        padding: 0 14px;
-        color: var(--ui-text-soft, var(--text-soft));
-        background: var(--bg-input);
-        border: 1px solid var(--border-main);
-        border-radius: var(--ui-radius-md, 0);
-      }
-
-      .account-steam-link-button {
-        justify-content: flex-start;
-        font: inherit;
-        text-align: left;
-        cursor: pointer;
-        transition: border-color .16s ease, background .16s ease, color .16s ease, box-shadow .16s ease;
-      }
-
-      .account-steam-link-button:hover,
-      .account-steam-link-button:focus-visible {
-        color: var(--ui-text, var(--text-main));
-        background: var(--ui-surface-hover, var(--bg-card-soft));
-        border-color: rgba(167, 139, 250, .52);
-        box-shadow: 0 0 0 3px rgba(139, 92, 246, .08);
-        outline: none;
-      }
-
-      .account-steam-link-button:disabled {
-        cursor: wait;
-        opacity: .7;
-      }
-
-      .account-steam-link-button svg,
-      .account-identity-linked-row > svg {
-        flex: 0 0 auto;
-      }
-
-      .account-identity-linked-row {
-        padding-right: 6px;
-      }
-
-      .account-identity-value {
-        min-width: 0;
-        flex: 1 1 auto;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        color: var(--ui-text, var(--text-main));
-        font-variant-numeric: tabular-nums;
-      }
-
-      .account-identity-unlink {
-        width: 38px;
-        height: 38px;
-        flex: 0 0 38px;
-        display: grid;
-        place-items: center;
-        padding: 0;
-        color: var(--ui-danger, var(--red));
-        background: transparent;
-        border: 0;
-        cursor: pointer;
-        transition: color .16s ease, background .16s ease;
-      }
-
-      .account-identity-unlink:hover,
-      .account-identity-unlink:focus-visible {
-        color: #fff;
-        background: rgba(251, 113, 133, .16);
-        outline: none;
-      }
-
-      .account-identity-message {
-        display: block;
-        margin-top: 8px;
-        color: var(--red);
-        font-size: 12px;
-        line-height: 1.4;
-      }
-
-      .account-identity-hint {
-        display: block;
-        margin-top: 8px;
-        color: var(--text-muted, var(--ui-muted, #8e8a82));
-        font-size: 12px;
-        line-height: 1.4;
-      }
-
-      .email-code-actions {
-        flex-wrap: wrap;
-      }
-
-      @media (max-width: 720px) {
-        .email-code-actions {
-          align-items: stretch;
-          flex-direction: column;
-        }
-      }
-    `}</style>
+      )}
+      {steamAuthStatus === "success" && currentSteamLinked && <span role="status">{t("profile.steamLinkSuccess")}</span>}
+      {message && <span role="alert">{message}</span>}
+    </SecurityLine>
   );
 }

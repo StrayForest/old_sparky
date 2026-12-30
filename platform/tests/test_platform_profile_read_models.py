@@ -293,7 +293,11 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         payload = json.dumps({
             "profile": {
                 "user_id": "target-1", "display_name": "Old", "handle": None,
-                "avatar_url": None, "banner_url": None, "bio": None, "region": None,
+                "avatar_url": None, "banner_url": "https://media.example.test/old.webp",
+                "banner_media": {
+                    "asset_id": "old", "purpose": "profile_banner", "status": "ready",
+                },
+                "bio": None, "region": None,
                 "steam_id": None, "discord_account": "legacy-discord",
                 "telegram_account": "old-telegram", "updated_at": "2026-10-01T00:00:00Z",
             },
@@ -301,6 +305,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         }).encode()
         db = AsyncMock()
         row = SimpleNamespace(
+            banner_asset_id=None, banner_removed=True,
             show_discord=False, discord_account=None, show_telegram=False,
             telegram_account="private-telegram", captain_team_name="Current", frozen_profile=None,
         )
@@ -337,12 +342,35 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         profile = json.loads(response.body)["profile"]
         self.assertEqual(profile["display_name"], "Old")
         self.assertEqual(profile["captain_team_name"], "Current")
+        self.assertTrue(profile["banner_removed"])
+        self.assertIsNone(profile["banner_url"])
+        self.assertIsNone(profile["banner_media"])
         self.assertIsNone(profile["discord_account"])
         self.assertIsNone(profile["telegram_account"])
         db.execute.assert_awaited_once()
         db.close.assert_awaited_once()
         session_factory.assert_not_called()
         r2_head.assert_not_called()
+
+        # A previous-version worker can attach a banner without resetting
+        # the removal flag. The active asset takes precedence.
+        row.banner_asset_id = "old"
+        restored = await profile_read_models.resolve_cached_tournament_profile(
+            db, payload, tournament_id="cup", user_id="target-1",
+        )
+        self.assertFalse(json.loads(restored)["profile"]["banner_removed"])
+        self.assertEqual(json.loads(restored)["profile"]["banner_media"]["asset_id"], "old")
+
+        row.banner_asset_id = "new"
+        with patch.object(
+            profile_read_models, "_build_and_cache_profile_read_model",
+            AsyncMock(return_value=profile_read_models.TournamentProfileCard(b"updated")),
+        ) as rebuild:
+            refreshed = await profile_read_models.resolve_cached_tournament_profile(
+                db, payload, tournament_id="cup", user_id="target-1",
+            )
+        self.assertEqual(refreshed, b"updated")
+        rebuild.assert_awaited_once_with("target-1", "cup")
 
     async def test_profile_miss_builds_once_after_access_hit(self) -> None:
         payload = b'{"profile":{"user_id":"target-1"},"deadlock_profile":null}'
@@ -584,6 +612,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             banner_url=None,
             avatar_asset_id=None,
             banner_asset_id=None,
+            banner_removed=True,
             bio="bio",
             region="EU",
             steam_id="76561198000000000",
@@ -622,6 +651,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         payload = json.loads(model.payload)
         self.assertEqual(set(payload), {"profile", "deadlock_profile"})
         self.assertEqual(payload["profile"]["user_id"], "user-1")
+        self.assertTrue(payload["profile"]["banner_removed"])
         self.assertIsNone(payload["profile"]["discord_account"])
         self.assertIsNone(payload["profile"]["telegram_account"])
         self.assertEqual(payload["deadlock_profile"]["rank"], "Oracle")
@@ -710,6 +740,7 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
         )
         warm.execute.return_value = SimpleNamespace(
             one_or_none=lambda: SimpleNamespace(
+                banner_asset_id=None, banner_removed=False,
                 show_discord=False, discord_account=None, show_telegram=True,
                 telegram_account="new-value", captain_team_name=None, frozen_profile=None,
             )
@@ -747,11 +778,13 @@ class ProfileReadModelTests(PlatformIsolatedAsyncioTestCase):
             card = json.loads(response.body)
             self.assertEqual(card["deadlock_profile"]["rank"], snapshot["rank"])
             self.assertTrue(card["gameplay_frozen"])
+            self.assertTrue(card["profile"]["banner_removed"])
             self.assertEqual(card["profile"]["discord_account"], "player#1")
             self.assertIsNone(card["profile"]["telegram_account"])
             self.assertNotIn(b"dream_slots", response.body)
         legacy = json.loads(third.body)
         self.assertNotIn("gameplay_frozen", legacy)
+        self.assertFalse(legacy["profile"]["banner_removed"])
         self.assertEqual(legacy["deadlock_profile"]["rank"], "Oracle")
         self.assertIsNone(legacy["profile"]["discord_account"])
         self.assertEqual(legacy["profile"]["telegram_account"], "new-value")

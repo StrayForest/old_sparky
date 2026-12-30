@@ -14,6 +14,10 @@ class MediaModelTests(unittest.TestCase):
         self.assertTrue(PlayerProfile.__table__.c.avatar_asset_id.nullable)
         self.assertTrue(PlayerProfile.__table__.c.team_avatar_asset_id.nullable)
         self.assertTrue(PlayerProfile.__table__.c.banner_asset_id.nullable)
+        banner_removed = PlayerProfile.__table__.c.banner_removed
+        self.assertFalse(banner_removed.nullable)
+        self.assertIs(banner_removed.default.arg, False)
+        self.assertEqual(str(banner_removed.server_default.arg), "false")
         self.assertTrue(Tournament.__table__.c.banner_asset_id.nullable)
 
     def test_assets_have_database_purpose_status_and_ownership_checks(self) -> None:

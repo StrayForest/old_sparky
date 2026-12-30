@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Camera, ImageIcon, Trash2, UserRound } from "lucide-react";
+import { Trash2, Upload, UserRound, X } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
 import { PreparedMedia } from "@/components/media/prepared-media";
@@ -12,15 +12,16 @@ import type { PlatformMediaDescriptor } from "@/lib/platform-types";
 export type ProfileMedia = {
   descriptor: PlatformMediaDescriptor | null;
   fallbackUrl?: string | null;
+  removed?: boolean;
 };
 
 export function ProfileImage({ media, banner = false }: { media: ProfileMedia; banner?: boolean }) {
-  const Placeholder = banner ? ImageIcon : UserRound;
+  const artwork = banner && !media.removed && !media.descriptor && !media.fallbackUrl;
   return (
-    <div className={banner ? "profile-cover" : "profile-photo"}>
+    <div className={banner ? "profile-cover" : "profile-photo"} data-artwork={artwork || undefined}>
       {media.descriptor?.status === "ready" || media.fallbackUrl
         ? <PreparedMedia alt="" {...media} sizes={banner ? "520px" : "96px"} />
-        : <Placeholder aria-hidden="true" size={32} />}
+        : !banner && <UserRound aria-hidden="true" size={32} />}
     </div>
   );
 }
@@ -69,7 +70,7 @@ export function ProfileUpload({ ownerId, kind, media, onChange }: {
         await deleteCurrentProfileMedia(ownerId, kind);
       }
       if (controller.signal.aborted) return;
-      onChange({ descriptor });
+      onChange({ descriptor, removed: !file });
       if (kind === "avatar") updateUser(ownerId, { avatar_media: descriptor, avatar_url: null });
     } catch (reason) {
       if (!controller.signal.aborted) setError(profileMutationMessage(reason, "profile.mediaError"));
@@ -78,26 +79,37 @@ export function ProfileUpload({ ownerId, kind, media, onChange }: {
     }
   }
 
+  const removable = media.descriptor || media.fallbackUrl || (banner && !media.removed);
   return (
     <div aria-busy={busy}>
-      <div className="creation-caption">{label}{banner && <small>{t("profile.backgroundHint")}</small>}</div>
-      <div className={banner ? "profile-media banner" : "profile-media"}>
-        <label className="profile-upload">
+      <div className="profile-media">
+        <div className="profile-thumb">
           <ProfileImage media={media} banner={banner} />
-          <Camera aria-hidden="true" size={20} />
-          <input type="file" aria-label={t("profile.upload", { label })} disabled={busy}
-            data-testid={"profile-" + kind + "-input"} accept="image/jpeg,image/png,image/webp"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void change(file);
-              event.target.value = "";
-            }} />
-        </label>
-        <small>{busy ? t("profile.mediaProcessing") : t("profile.avatarHint")}</small>
-        {(media.descriptor || media.fallbackUrl) && <button type="button" disabled={busy}
-          aria-label={t("profile.remove", { label })} onClick={() => void change()}>
-          <Trash2 size={17} aria-hidden="true" />
-        </button>}
+          {banner && removable && <button className="profile-clear" type="button" disabled={busy}
+            aria-label={t("profile.clearBanner")} onClick={() => void change()}>
+            <X size={14} aria-hidden="true" />
+          </button>}
+        </div>
+        <div>
+          <strong>{label}</strong>
+          <small>{busy ? t("profile.mediaProcessing") : t(banner ? "profile.backgroundHint" : "profile.avatarHint")}</small>
+        </div>
+        <div className="profile-media-actions">
+          <label className="profile-upload">
+            <Upload size={17} aria-hidden="true" />{t("profile.uploadAction")}
+            <input type="file" aria-label={t("profile.upload", { label })} disabled={busy}
+              data-testid={"profile-" + kind + "-input"} accept="image/jpeg,image/png,image/webp"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void change(file);
+                event.target.value = "";
+              }} />
+          </label>
+          {removable && <button type="button" disabled={busy}
+            aria-label={t("profile.remove", { label })} onClick={() => void change()}>
+            <Trash2 size={17} aria-hidden="true" />
+          </button>}
+        </div>
       </div>
       {error && <div role="alert">{error}</div>}
     </div>

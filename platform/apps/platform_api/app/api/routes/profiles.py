@@ -34,6 +34,7 @@ from apps.platform_api.app.services.tournament_catalog_read_models import (
 )
 from apps.platform_api.app.services.profile_read_models import refresh_profile_read_model
 from apps.platform_api.app.services.profile_workspace import (
+    profile_banner_fields,
     profile_media_descriptors,
     public_profile_contacts,
     serialize_my_profile,
@@ -262,12 +263,8 @@ async def get_public_profile(
             avatar_media,
             preferred_variant="avatar-256",
         ),
-        banner_url=compatibility_media_url(
-            banner_media,
-            preferred_variant="banner-1920",
-        ),
+        **profile_banner_fields(profile, banner_media),
         avatar_media=avatar_media,
-        banner_media=banner_media,
         team_avatar_media=team_avatar_media,
         bio=profile.bio,
         region=profile.region,

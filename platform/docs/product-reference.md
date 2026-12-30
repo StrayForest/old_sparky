@@ -39,11 +39,21 @@ advertising consent. Session cookies and request protections remain in use.
   that request and discards the cached token. A delayed `401` from the
   previous session cannot clear the new session.
 - The signed-in player owns the profile, password, media and captain
-  preferences. The editor saves valid changes after a pause and preserves
-  unsaved edits across sections. Writes from an editor opened for another
-  account fail with HTTP 409. Account security actions remain explicit.
-  New-password confirmation is an independent browser field. Only the
-  password manager may fill both fields.
+  preferences. Personal text and team name changes preview immediately.
+  Enter or a click outside the input confirms the text. Escape discards it.
+  Typing, switching windows and leaving the page never confirm a draft.
+  Game, teammate and visibility changes autosave after a pause. Each queue
+  serializes confirmed changes and offers a retry after a failed write.
+  Writes from an editor opened for another account fail with HTTP 409.
+- The player card starts with the site's default artwork. Removing the
+  background, including the default, leaves a plain backdrop across reloads
+  until a replacement is ready.
+- Account actions open inline. Linking an email requires a code. Changing it
+  also requires the current password. Adding a first password uses the linked
+  email and the password recovery flow. Steam linking redirects to Steam and
+  unlinking requires server permission and confirmation. New-password
+  confirmation is an independent browser field. Only the password manager
+  may fill both fields.
 - The player card shows the first three heroes in selection order. The API
   accepts existing pools of up to twelve heroes. Profile and teammate choices
   accept all 44 bundled heroes alongside live catalog additions, including

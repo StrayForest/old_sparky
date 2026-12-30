@@ -11,8 +11,9 @@ export function validSlot(slot: PlatformDeadlockDreamSlot) {
   return slot.desired_heroes.length === 0 || (slot.allowed_roles.length > 0 && slot.desired_heroes.length <= 5);
 }
 
-export function CaptainProfileTab({ value, options, onChange }: {
+export function CaptainProfileTab({ value, options, onChange, onPreview }: {
   value: CaptainDraft;
+  onPreview: (value: string | null) => void;
   options: Portrait[];
   onChange: (next: CaptainDraft) => void;
 }) {
@@ -25,7 +26,7 @@ export function CaptainProfileTab({ value, options, onChange }: {
 
   return <>
     <EditableField label={t("profile.teamName")} icon={<Users size={18} />} value={value.teamName}
-      testId="profile-captain-team-name" limit={15} onChange={(teamName) => onChange({ ...value, teamName })} />
+      testId="profile-captain-team-name" limit={15} onPreview={onPreview} onChange={(teamName) => onChange({ ...value, teamName })} />
     <div>
       {value.slots.map((slot) => {
         const number = slot.slot_number;

@@ -237,7 +237,7 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
         for invalid in (
             {"show_telegram": "true"}, {"show_discord": None}, {"display_name": " a "},
             {"telegram_account": "x" * 65}, {"hidden_discord_account": "bypass"},
-            {"team_avatar_asset_id": new_uuid()},
+            {"team_avatar_asset_id": new_uuid()}, {"banner_removed": True},
         ):
             rejected = await owner.put(
                 "/api/v1/profiles/me", json=invalid, headers=same_origin_request_headers(owner)
@@ -474,6 +474,33 @@ class PlatformProfilesApiTests(PlatformIsolatedAsyncioTestCase):
             public = await anonymous.get(f"/api/v1/profiles/public/{handle}")
             self.assertEqual(public.status_code, 200, public.text)
             self.assertEqual(public.json()["avatar_url"], expected_url)
+            self.assertFalse(public.json()["banner_removed"])
+            self.assertFalse(response.json()["banner_removed"])
+
+            # Deleting the bundled banner is meaningful even without a media row.
+            with patch.object(
+                profile_routes, "api_media_service",
+                side_effect=lambda db: MediaService(
+                    db_session=db, source_store=object(), processor=object(), storage=object(),
+                ),
+            ):
+                for _ in range(2):
+                    deleted = await owner.delete(
+                        "/api/v1/profiles/me/banner",
+                        headers=same_origin_request_headers(owner, extra={"X-Profile-Owner": user_id}),
+                    )
+                    self.assertEqual(deleted.status_code, 202, deleted.text)
+                    self.assertEqual(deleted.json(), {"asset_id": None, "status": "deleted"})
+            for suffix in ("", "/workspace", "/bootstrap"):
+                result = await owner.get(f"/api/v1/profiles/me{suffix}")
+                self.assertEqual(result.status_code, 200, result.text)
+                profile = result.json()["profile"] if suffix else result.json()
+                self.assertTrue(profile["banner_removed"])
+                self.assertIsNone(profile["banner_media"])
+                self.assertEqual(profile["avatar_url"], expected_url)
+            public = await anonymous.get(f"/api/v1/profiles/public/{handle}")
+            self.assertTrue(public.json()["banner_removed"])
+            self.assertIsNone(public.json()["banner_url"])
 
             owned_status = await owner.get(f"/api/v1/media/{asset_id}/status")
             self.assertEqual(owned_status.status_code, 200, owned_status.text)

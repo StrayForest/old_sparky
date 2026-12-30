@@ -31,7 +31,7 @@ from apps.platform_api.app.services.media import (
     media_descriptor_response,
     public_media_url,
 )
-from apps.platform_api.app.services.profile_workspace import public_profile_contacts
+from apps.platform_api.app.services.profile_workspace import profile_banner_fields, public_profile_contacts
 from apps.platform_api.app.services.tournament_profile_access import PROFILE_READ_MODEL_KEY_PREFIX
 from python_packages.platform_infra.db import release_db_connection, session_factory
 from python_packages.platform_infra.media.repository import AssetDescriptor, VariantRecord
@@ -363,6 +363,8 @@ _TOURNAMENT_PROFILE_STATEMENT = _PROFILE_READ_MODEL_STATEMENT.add_columns(
 )
 _TOURNAMENT_LIVE_FIELDS = select(
     PlayerProfile.captain_team_name,
+    PlayerProfile.banner_asset_id,
+    PlayerProfile.banner_removed,
     PlayerProfile.show_discord,
     PlayerProfile.discord_account,
     PlayerProfile.show_telegram,
@@ -378,7 +380,7 @@ async def resolve_cached_tournament_profile(
     tournament_id: str,
     user_id: str,
 ) -> bytes | None:
-    """Recheck contacts with gameplay even on legacy or stale cache hits."""
+    """Recheck banner, contacts and gameplay even on legacy or stale cache hits."""
     row = (
         await db_session.execute(
             _TOURNAMENT_LIVE_FIELDS, ready_user_profile_params(tournament_id, user_id)
@@ -390,7 +392,14 @@ async def resolve_cached_tournament_profile(
     live = TournamentScopedProfileResponse.model_validate_json(payload)
     if live.profile.user_id != user_id:
         raise ValueError("Tournament profile identity mismatch.")
+    banner = live.profile.banner_media
+    if row.banner_asset_id and (banner is None or banner.asset_id != row.banner_asset_id):
+        # A new upload won a race with this cache entry. Rebuild only on
+        # mismatch so ordinary hits and removals retain the single query.
+        refreshed = await _build_and_cache_profile_read_model(user_id, tournament_id)
+        return refreshed.payload if isinstance(refreshed, TournamentProfileCard) else refreshed
     live.profile = live.profile.model_copy(update={
+        **profile_banner_fields(row, banner),
         **public_profile_contacts(row), "captain_team_name": row.captain_team_name,
     })
     return _card_payload(live, row.frozen_profile)
@@ -447,12 +456,8 @@ def _live_profile_from_row(row: Any) -> tuple[ProfileReadModel, TournamentScoped
                 avatar_media,
                 preferred_variant="avatar-256",
             ),
-            "banner_url": compatibility_media_url(
-                banner_media,
-                preferred_variant="banner-1920",
-            ),
+            **profile_banner_fields(profile, banner_media),
             "avatar_media": avatar_media,
-            "banner_media": banner_media,
             "team_avatar_media": _media_descriptor(team_avatar_asset, row.team_avatar_variants),
             **public_profile_contacts(profile),
         }

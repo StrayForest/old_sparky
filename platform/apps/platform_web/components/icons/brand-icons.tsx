@@ -12,6 +12,14 @@ export function DiscordIcon({ size = 24, ...props }: BrandIconProps) {
   );
 }
 
+export function TelegramIcon({ size = 24, ...props }: BrandIconProps) {
+  return (
+    <svg data-brand="telegram" fill="currentColor" height={size} viewBox="0 0 24 24" width={size} {...props}>
+      <path d="M21.7 3.2c.9-.3 1.5.2 1.3 1.5l-3.1 15.1c-.2 1.1-.9 1.4-1.8.8l-7.5-5.5c-.7-.5-.8-1-.1-1.7L18 6.8c.3-.3.1-.5-.3-.3L7.3 13.1c-.6.4-1 .4-1.7.2L1.7 12c-1.1-.4-1.1-1 .2-1.5Z" />
+    </svg>
+  );
+}
+
 export function SteamIcon({ size = 24, ...props }: BrandIconProps) {
   return (
     <svg data-brand="steam" fill="currentColor" height={size} viewBox="0 0 24 24" width={size} {...props}>

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -280,6 +280,35 @@ class MediaServiceIntegrationTests(PlatformIsolatedAsyncioTestCase):
         profile = await self._profile()
         self.assertEqual(profile.avatar_asset_id, accepted.asset_id)
         self.assertIsNone(profile.team_avatar_asset_id)
+        self.assertFalse(profile.banner_removed)
+
+        # A separate request removes the default while this worker still
+        # holds a pre-delete profile object in its identity map.
+        async with session_factory()() as writer:
+            await MediaRepository(writer).unlink_active_asset(
+                purpose="profile_banner", owner_id=self.user_id,
+                now=datetime.now(UTC), cleanup_grace=timedelta(days=1),
+            )
+            await writer.commit()
+        banner = await self.service.accept_upload(
+            chunks=(TINY_PNG,), declared_mime="image/png",
+            purpose="profile_banner", owner_user_id=self.user_id,
+        )
+        async with session_factory()() as reader:
+            pending = await reader.get(PlayerProfile, self.user_id)
+            self.assertTrue(pending.banner_removed)
+            self.assertIsNone(pending.banner_asset_id)
+        self.assertEqual((await self.service.process_asset(banner.asset_id)).status, "ready")
+        profile = await self._profile()
+        self.assertEqual(profile.banner_asset_id, banner.asset_id)
+        self.assertFalse(profile.banner_removed)
+
+        removed = await self.service.unlink_active(purpose="profile_banner", owner_id=self.user_id)
+        self.assertEqual(removed, banner.asset_id)
+        profile = await self._profile()
+        self.assertTrue(profile.banner_removed)
+        self.assertIsNone(profile.banner_asset_id)
+        self.assertEqual(profile.avatar_asset_id, accepted.asset_id)
 
     async def test_account_read_uses_joined_avatar_without_reloading_asset(self) -> None:
         media_settings = patch.object(

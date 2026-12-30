@@ -2622,81 +2622,12 @@ body {
   text-decoration: none;
 }
 
-.account-security-card {
-  justify-content: flex-start;
-}
-
-.account-signoff-card {
-  height: 100%;
-  min-height: 164px;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-start;
-  gap: 22px;
-  background:
-    radial-gradient(circle at 12% 18%, rgba(139, 92, 246, .14), transparent 38%),
-    linear-gradient(145deg, rgba(15, 22, 39, .98), rgba(8, 13, 25, .98));
-}
-
-.account-signoff-icon {
-  color: #d8ccff;
-  background: rgba(124, 58, 237, .16);
-  border: 1px solid rgba(167, 139, 250, .24);
-  box-shadow: 0 0 18px rgba(124, 58, 237, .12);
-}
-
-.account-signoff-copy h3 {
-  color: var(--ui-text);
-}
-
-.account-signoff-copy p {
-  color: var(--ui-text-muted);
-}
-
-.account-signoff-copy {
-  align-self: start;
-}
-
-.account-signoff-logout {
-  width: 100%;
-  min-width: 0;
-}
-
-.account-signoff-actions {
-  align-self: stretch;
-  justify-items: stretch;
-}
-
-@media (min-width: 1101px) {
-  .account-signoff-card {
-    gap: 14px;
-  }
-
-  .account-signoff-copy .account-support-message {
-    font-size: 12px;
-  }
-
-  .account-signoff-logout {
-    padding-inline: 14px;
-  }
-}
-
-.account-signoff-error {
-  color: #f7b5c0;
-}
-
 .account-security-fields {
   gap: 12px;
 }
 
 .account-security-fields {
   grid-template-columns: 1fr;
-}
-
-.account-card-actions {
-  margin-top: auto;
-  padding-top: 14px;
 }
 
 .empty-state {
@@ -3156,10 +3087,6 @@ body {
     grid-template-columns: 1fr;
   }
 
-  .account-signoff-card {
-    height: auto;
-  }
-
   .public-profile-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3298,24 +3225,6 @@ body {
   .bracket-panel .outline-button {
     width: auto;
     justify-self: center;
-  }
-
-  .account-signoff-card {
-    height: auto;
-    align-items: stretch;
-  }
-
-  .account-signoff-copy {
-    align-self: start;
-    padding-bottom: 0;
-  }
-
-  .account-signoff-actions {
-    justify-items: stretch;
-  }
-
-  .account-signoff-logout {
-    width: 100%;
   }
 
 }
@@ -3549,41 +3458,6 @@ body {
   text-align: center;
 }
 
-.account-identity-value {
-  color: var(--ui-text-soft);
-  background: rgba(7, 12, 23, .9);
-  border-color: var(--ui-border-strong);
-  border-radius: var(--ui-radius-sm);
-}
-
-.account-identity-value small,
-.account-identity-message.success {
-  color: var(--ui-success);
-}
-
-.account-identity-action,
-.account-email-link-actions {
-  margin-top: 0;
-}
-
-.account-email-link-actions {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px;
-}
-
-.account-email-link-actions .primary-button,
-.account-email-link-actions .secondary-button {
-  width: 100%;
-  min-width: 0;
-  min-height: 40px;
-  padding-inline: 12px;
-}
-
-.account-passwordless-card .secondary-button {
-  text-decoration: none;
-}
-
 @media (max-width: 820px) {
   .header-inner {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -3682,16 +3556,6 @@ body {
     min-height: 40px;
   }
 
-  .account-identity-value {
-    grid-template-columns: minmax(0, 1fr);
-    align-content: center;
-    padding-top: 8px;
-    padding-bottom: 8px;
-  }
-
-  .account-identity-value small {
-    white-space: normal;
-  }
 }
 
 @media (max-width: 520px) {

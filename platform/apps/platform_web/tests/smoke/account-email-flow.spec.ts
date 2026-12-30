@@ -46,6 +46,7 @@ test("account email change uses explicit email confirmation, latest typed value,
 
   await page.goto("/profile/me?tab=account");
 
+  await page.getByTestId("profile-edit-email").click();
   const emailInput = page.getByTestId("profile-account-email");
   const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("player@example.com");
@@ -57,14 +58,15 @@ test("account email change uses explicit email confirmation, latest typed value,
   await expect(profileSaveButton).toBeEnabled();
   await profileSaveButton.click();
 
-  const passwordDialog = page.getByRole("dialog", { name: "Подтвердите смену почты" });
-  await expect(passwordDialog).toBeVisible();
-  await expect(passwordDialog).toHaveAttribute("id", "account-email-change-password-form");
-  await expect(passwordDialog).toHaveAttribute("method", "post");
-  await expect(passwordDialog).toHaveAttribute("autocomplete", "on");
+  const passwordForm = page.getByRole("form", { name: "Подтвердите смену почты" });
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(passwordForm).toBeVisible();
+  await expect(passwordForm).toHaveAttribute("id", "account-email-change-password-form");
+  await expect(passwordForm).toHaveAttribute("method", "post");
+  await expect(passwordForm).toHaveAttribute("autocomplete", "on");
 
-  const username = passwordDialog.locator('input[name="username"]');
-  const currentPassword = passwordDialog.locator('input[name="current_password"]');
+  const username = passwordForm.locator('input[name="username"]');
+  const currentPassword = passwordForm.locator('input[name="current_password"]');
   await expect(username).toHaveAttribute("autocomplete", "username");
   await expect(username).toHaveValue("player@example.com");
   await expect(currentPassword).toHaveAttribute("autocomplete", "current-password");
@@ -75,13 +77,13 @@ test("account email change uses explicit email confirmation, latest typed value,
   await currentPassword.evaluate((input: HTMLInputElement) => {
     input.value = "CurrentPassword123!";
   });
-  await passwordDialog.getByRole("button", { name: "Продолжить", exact: true }).click();
+  await passwordForm.getByRole("button", { name: "Продолжить", exact: true }).click();
 
   await expect.poll(() => requestPayloads[0]).toEqual({
     email: "new-player@example.test",
     current_password: "CurrentPassword123!"
   });
-  await expect(page.getByRole("dialog", { name: "Подтвердите новую почту" })).toBeVisible();
+  await expect(page.getByRole("form", { name: "Подтвердите новую почту" })).toBeVisible();
   await expect(page.getByText("Код отправлен на new-player@example.test")).toBeVisible();
 
   await page.getByLabel("Код подтверждения").fill("654321");
@@ -91,8 +93,9 @@ test("account email change uses explicit email confirmation, latest typed value,
     email: "new-player@example.test",
     code: "654321"
   });
-  await expect(emailInput).toHaveValue("new-player@example.test");
-  await expect(profileSaveButton).toBeDisabled();
+  await expect(page.locator(".security-summary").getByText("new-player@example.test")).toBeVisible();
+  await expect(page.getByTestId("profile-edit-email")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("Steam-only account links optional email through explicit email confirmation", async ({ page }) => {
@@ -129,6 +132,7 @@ test("Steam-only account links optional email through explicit email confirmatio
 
   await page.goto("/profile/me?tab=account");
 
+  await page.getByTestId("profile-edit-email").click();
   const emailInput = page.getByTestId("profile-account-email");
   const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("");
@@ -138,8 +142,8 @@ test("Steam-only account links optional email through explicit email confirmatio
   await expect(profileSaveButton).toBeEnabled();
   await profileSaveButton.click();
 
-  await expect(page.getByRole("dialog", { name: "Подтвердите смену почты" })).toHaveCount(0);
-  await expect(page.getByRole("dialog", { name: "Подтвердите новую почту" })).toBeVisible();
+  await expect(page.getByRole("form", { name: "Подтвердите смену почты" })).toHaveCount(0);
+  await expect(page.getByRole("form", { name: "Подтвердите новую почту" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Отвязать Steam" })).toHaveCount(0);
   await expect(page.getByText("Для отвязки сначала подтвердите почту и установите пароль.")).toBeVisible();
   await expect.poll(() => requestPayloads[0]).toEqual({ email: "linked@example.test" });
@@ -151,8 +155,9 @@ test("Steam-only account links optional email through explicit email confirmatio
     email: "linked@example.test",
     code: "654321"
   });
-  await expect(emailInput).toHaveValue("linked@example.test");
-  await expect(profileSaveButton).toBeDisabled();
+  await expect(page.locator(".security-summary").getByText("linked@example.test")).toBeVisible();
+  await expect(page.getByTestId("profile-edit-email")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("invalid account email is rejected by explicit email confirmation before an API request", async ({ page }) => {
@@ -170,6 +175,7 @@ test("invalid account email is rejected by explicit email confirmation before an
 
   await page.goto("/profile/me?tab=account");
 
+  await page.getByTestId("profile-edit-email").click();
   const emailInput = page.getByTestId("profile-account-email");
   const profileSaveButton = page.getByTestId("profile-confirm-email");
   await emailInput.fill("broken-address@");

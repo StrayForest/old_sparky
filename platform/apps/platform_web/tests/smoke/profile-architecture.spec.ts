@@ -49,6 +49,7 @@ test("profile workspace model preserves captain priority and normalizes six drea
       banner_url: null,
       avatar_media: null,
       banner_media: null,
+      banner_removed: true,
       bio: null,
       contact_email: "profile@example.test",
       region: "EU",
@@ -78,6 +79,7 @@ test("profile workspace model preserves captain priority and normalizes six drea
     ],
   });
 
+  expect(workspace.profile.bannerRemoved).toBe(true);
   expect(workspace.captainPreference).toBe("Повысить");
   expect(workspace.dreamSlots).toHaveLength(6);
   expect(workspace.dreamSlots[2]).toMatchObject({
@@ -123,7 +125,12 @@ test("captain tab is server seeded and saves through one atomic endpoint", async
   const field = page.getByTestId("profile-captain-team-name");
   await expect(field).toHaveValue("OldTeam");
   await expect(field).toHaveAttribute("maxlength", "15");
+  await page.clock.install();
   await field.fill("Atomic Team");
+  await page.clock.fastForward(1000);
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  expect(writes).toEqual([]);
+  await field.press("Enter");
   await expect(page.getByTestId("profile-save-status")).toContainText("Сохранено");
 
   expect(browserReads).toEqual([]);
@@ -165,16 +172,16 @@ test("profile tabs mount lazily and share the security config request", async ({
   });
 
   await page.goto("/profile/me?tab=tournament");
-  await expect(page.getByTestId("profile-confirm-email")).toHaveCount(0);
+  await expect(page.getByTestId("profile-edit-email")).toHaveCount(0);
   expect(securityConfigRequests).toBe(0);
 
   await page.getByRole("tab", { name: "Безопасность", exact: true }).click();
-  await expect(page.getByTestId("profile-confirm-email")).toBeVisible();
+  await expect(page.getByTestId("profile-edit-email")).toBeVisible();
   await expect.poll(() => securityConfigRequests).toBe(1);
 
   await page.getByRole("tab", { name: "Игровые данные", exact: true }).click();
   await page.getByRole("tab", { name: "Безопасность", exact: true }).click();
-  await expect(page.getByTestId("profile-confirm-email")).toBeVisible();
+  await expect(page.getByTestId("profile-edit-email")).toBeVisible();
   expect(securityConfigRequests).toBe(1);
 });
 
@@ -360,6 +367,112 @@ test("contact privacy is independent, retries explicitly and omits unrelated acc
   await expect(card.getByRole("button", { name: "Telegram: скопировано" })).toBeDisabled();
   await expect.poll(() => writes.at(-1)).toEqual({ telegram_account: "@player" });
   expect(writes).toHaveLength(3);
+});
+
+test("pencil preview stays out of debounce, focus changes and pagehide until explicit confirmation", async ({ page }) => {
+  await authenticateTestUser(page);
+  const writes: Record<string, unknown>[] = [];
+  await page.route("**/api/v1/profiles/me", async (route) => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    await route.fulfill({ json: { user_id: "u_lisalexy", display_name: "lisalexy", ...body } });
+  });
+  await page.goto("/profile/me?tab=personal");
+  await page.clock.install();
+  const name = page.getByRole("textbox", { name: "Ник", exact: true });
+  const edit = page.getByRole("button", { name: "Изменить — Ник" });
+  const card = page.locator(".profile-card-name");
+  const original = await name.inputValue();
+  // Activating a lower control can scroll the mobile viewport. Compare
+  // document coordinates so any actual layout movement still fails.
+  const layout = () => name.evaluate((node) => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return { x: x + window.scrollX, y: y + window.scrollY, width, height };
+  });
+  const bounds = await layout();
+  await page.getByRole("switch", { name: "Discord" }).click();
+  await edit.click();
+  expect(await layout()).toEqual(bounds);
+  await expect.poll(() => name.evaluate((node: HTMLInputElement) => [node.selectionStart, node.selectionEnd]))
+    .toEqual([0, original.length]);
+  await name.fill("DraftPlayer");
+  await expect(card).toContainText("DraftPlayer");
+  await name.blur();
+  await page.clock.fastForward(1500);
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes).toEqual([{ show_discord: false }]);
+  await name.press("Escape");
+  await expect(name).toHaveValue(original);
+  await expect(card).toContainText(original);
+  await edit.click();
+  await name.fill("NextPlayer");
+  await page.getByRole("switch", { name: "Discord" }).click();
+  await page.clock.fastForward(1000);
+  await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
+  expect(writes.slice(1)).toEqual([{ display_name: "NextPlayer" }, { show_discord: true }]);
+});
+
+test("profile card keeps its dimensions with hidden and long handles and shared copy feedback", async ({ page }) => {
+  await authenticateTestUser(page);
+  await page.goto("/profile/me");
+  const hours = await page.getByTestId("profile-hours").boundingBox();
+  const subrank = await page.getByTestId("profile-pill-vi").boundingBox();
+  expect(Math.abs(hours!.y + hours!.height / 2 - subrank!.y - subrank!.height / 2)).toBeLessThan(1);
+  await page.getByTestId("profile-pill-semi-support").click();
+  const card = page.locator(".profile-card");
+  await expect(card.locator(".profile-card-roles svg")).toHaveCount(4);
+  await expect(card.locator(".profile-card-heroes span")).toHaveCount(3);
+  await page.getByRole("tab", { name: "Личные данные" }).click();
+  await page.getByRole("switch", { name: "Discord" }).click();
+  await expect(card.getByRole("button")).toHaveCount(0);
+  await expect(card.getByText("не указано", { exact: true })).toHaveCount(2);
+  const size = () => card.evaluate((node) => {
+    const { width, height } = node.getBoundingClientRect();
+    return [width, height];
+  });
+  const empty = await size();
+  await page.getByRole("switch", { name: "Discord" }).click();
+  for (const label of ["Discord", "Telegram"]) {
+    await page.getByRole("button", { name: "Изменить — " + label }).click();
+    const input = page.getByRole("textbox", { name: label });
+    await input.fill(label + "x".repeat(53));
+    await input.press("Enter");
+  }
+  const visible = await size();
+  expect(visible).toEqual(empty);
+  for (const [label, target] of [["Discord", "span"], ["Telegram", "svg"]]) {
+    const group = card.getByRole("group", { name: label });
+    await group.getByRole("button").locator(target).click();
+    await expect(group.getByRole("button", { name: label + ": скопировано" })).toBeDisabled();
+    await expect(group.locator(".lucide-check")).toBeVisible();
+    expect(await size()).toEqual(empty);
+  }
+  console.info("Profile card dimensions", { viewport: page.viewportSize()?.width, empty, visible, copied: await size() });
+  expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+});
+
+test("security keeps Steam unlink confirmation inline and honors cancellation", async ({ page }) => {
+  await authenticateTestUser(page);
+  let unlinks = 0;
+  await page.route("**/api/v1/auth/identities/steam", async (route) => {
+    expect(route.request().method()).toBe("DELETE");
+    unlinks++;
+    await route.fulfill({ json: { id: "u_lisalexy", display_name: "lisalexy", email: "player@example.com",
+      roles: [], has_password: true, steam_linked: false, steam_id: null, can_unlink_steam: false } });
+  });
+  await page.goto("/profile/me?tab=account");
+  const security = page.locator(".profile-security");
+  await expect(security.locator(".security-summary strong")).toHaveText(["Электронная почта", "Steam ID", "Пароль"]);
+  const unlink = security.getByRole("button", { name: "Отвязать Steam" });
+  await unlink.click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await security.getByRole("button", { name: "Нет" }).click();
+  expect(unlinks).toBe(0);
+  await unlink.click();
+  await security.getByRole("button", { name: "Да", exact: true }).click();
+  await expect(security.getByRole("button", { name: "Привязать Steam" })).toBeVisible();
+  expect(unlinks).toBe(1);
 });
 
 test("public profile loads the local hero image when its catalog source fails", async ({ page }) => {

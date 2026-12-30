@@ -1,171 +1,50 @@
-.account-form-grid .account-steam-identity {
-  position: relative;
+.profile-security, .security-line, .profile-security form {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: var(--field-gap);
   min-width: 0;
 }
-
-.account-form-grid .account-steam-identity .account-steam-link-button,
-.account-form-grid .account-steam-identity .account-identity-linked-row {
-  position: relative;
-  width: 100%;
-  min-height: 44px;
-  height: 44px;
-  box-sizing: border-box;
+.security-line { padding-bottom: var(--field-gap); border-bottom: 1px solid var(--ui-border); }
+.security-summary, .security-actions {
   display: flex;
   align-items: center;
-  overflow: hidden;
-  border: 1px solid var(--ui-border-strong, var(--border-main)) !important;
-  border-radius: var(--ui-radius-md, 0) !important;
+  gap: 14px;
 }
-
-.account-form-grid .account-steam-identity .account-steam-link-button {
-  justify-content: center !important;
-  padding: 0 42px !important;
-  color: var(--ui-text-soft, var(--text-soft)) !important;
-  background:
-    radial-gradient(circle at 12% 18%, rgba(139, 92, 246, .14), transparent 38%),
-    linear-gradient(145deg, rgba(15, 22, 39, .98), rgba(8, 13, 25, .98)) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .025) !important;
-  font: inherit;
-  font-weight: 700;
-  text-align: center !important;
-}
-
-.account-form-grid .account-steam-identity .account-steam-link-button > svg {
-  position: absolute !important;
-  left: 13px !important;
-  top: 50% !important;
-  width: 18px !important;
-  height: 18px !important;
-  margin: 0 !important;
-  transform: translateY(-50%) !important;
-  color: var(--ui-text-muted, var(--text-muted));
-}
-
-.account-form-grid .account-steam-identity .account-steam-link-button > span {
-  display: block;
-  width: 100%;
-  line-height: 1.2;
-  text-align: center;
-}
-
-.account-form-grid .account-steam-identity .account-steam-link-button:hover,
-.account-form-grid .account-steam-identity .account-steam-link-button:focus-visible {
-  color: var(--ui-text, var(--text-main)) !important;
-  background:
-    radial-gradient(circle at 12% 18%, rgba(139, 92, 246, .19), transparent 38%),
-    linear-gradient(145deg, rgba(19, 28, 49, .98), rgba(10, 16, 31, .98)) !important;
-  border-color: rgba(167, 139, 250, .48) !important;
-  box-shadow: 0 0 0 3px rgba(139, 92, 246, .08), inset 0 1px 0 rgba(255, 255, 255, .04) !important;
-  outline: none;
-}
-
-.account-form-grid .account-steam-identity .account-steam-link-button:disabled {
-  opacity: .7;
-  cursor: wait;
-}
-
-.account-form-grid .account-steam-identity .account-identity-linked-row {
-  gap: 0 !important;
-  padding: 0 !important;
-  color: var(--ui-text-soft, var(--text-soft));
-  background: var(--bg-input) !important;
-  box-shadow: none !important;
-}
-
-.account-form-grid .account-steam-identity .account-identity-linked-row > svg {
-  position: absolute !important;
-  left: 13px !important;
-  top: 50% !important;
-  width: 18px !important;
-  height: 18px !important;
-  flex: 0 0 18px;
-  margin: 0 !important;
-  transform: translateY(-50%) !important;
-  color: var(--ui-text-muted, var(--text-muted));
-  pointer-events: none;
-}
-
-.account-form-grid .account-steam-identity .account-identity-value {
-  width: 100% !important;
-  min-width: 0 !important;
-  height: 100% !important;
-  flex: 1 1 auto !important;
-  display: flex !important;
-  align-items: center !important;
-  padding: 0 44px 0 42px !important;
-  margin: 0 !important;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ui-text, var(--text-main));
-  background: transparent !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  outline: 0 !important;
-  font: inherit !important;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-  text-align: left !important;
-}
-
-.account-form-grid .account-steam-identity .account-identity-value::before,
-.account-form-grid .account-steam-identity .account-identity-value::after {
-  content: none !important;
-}
-
-.account-form-grid .account-steam-identity .account-identity-unlink {
-  position: absolute !important;
-  top: 50% !important;
-  right: 11px !important;
-  width: 22px !important;
-  height: 22px !important;
-  min-width: 22px !important;
-  min-height: 22px !important;
-  display: grid !important;
-  place-items: center !important;
-  padding: 0 !important;
-  margin: 0 !important;
-  transform: translateY(-50%) !important;
-  color: var(--ui-danger, #ff667a) !important;
-  background: transparent !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
+.security-summary > svg { flex: none; color: var(--accent); }
+.security-summary > div { min-width: 0; }
+.security-summary strong { font-size: 15px; }
+.security-line small { display: block; overflow-wrap: anywhere; }
+.security-summary small { margin-top: 5px; }
+.security-summary button { margin-left: auto; flex: none; }
+.security-actions { justify-content: space-between; flex-wrap: wrap; }
+.profile-security form { gap: 12px; margin: 0; }
+.profile-security form > button { justify-self: start; }
+.profile-security .account-input-wrap input { padding-left: 42px; }
+.profile-security .account-security-fields { grid-template-columns: minmax(0,1fr); }
+.profile-workspace .profile-security :is(button,a) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--ui-text-soft);
+  font-size: 14px;
+  font-weight: 500;
+  box-shadow: none;
+  text-decoration: none;
   cursor: pointer;
 }
-
-.account-form-grid .account-steam-identity .account-identity-unlink > svg {
-  position: static !important;
-  width: 18px !important;
-  height: 18px !important;
-  margin: 0 !important;
-  transform: none !important;
-}
-
-.account-form-grid .account-steam-identity .account-identity-unlink:hover,
-.account-form-grid .account-steam-identity .account-identity-unlink:focus-visible {
-  color: var(--ui-danger-strong, #ff435f) !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  outline: none;
-}
-
-.account-form-grid .account-steam-identity > .account-identity-message {
-  position: absolute;
-  z-index: 8;
-  top: calc(100% + 5px);
-  right: 0;
-  left: 0;
-  margin: 0 !important;
-  padding: 0 !important;
-  pointer-events: none;
-  line-height: 1.35;
-}
-
-@media (max-width: 720px) {
-  .account-form-grid .account-steam-identity > .account-identity-message {
-    top: calc(100% + 4px);
-    font-size: 11px;
-  }
+.profile-workspace .profile-security .security-logout { color: var(--ui-danger); }
+.profile-workspace .profile-security :is(button,a):hover { color: var(--accent); }
+.profile-workspace .profile-security button:disabled { cursor: not-allowed; }
+@container editor (max-width:415px) {
+  .security-summary, .security-actions { gap: 8px; }
+  .security-summary strong { font-size: 14px; }
+  .security-line small { font-size: 12px; }
+  .profile-workspace .profile-security :is(button,a) { font-size: 13px; }
+  .profile-security .auth-actions { display: grid; grid-template-columns: minmax(0,1fr); }
 }

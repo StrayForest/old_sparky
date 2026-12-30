@@ -3721,7 +3721,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
   await page.getByRole("link", { name: /Smoke Player/ }).click();
   await expect(page.locator(".profile-card").getByRole("button", { name: /Выйти/ })).toHaveCount(0);
   await page.getByRole("tab", { name: "Безопасность" }).click();
-  await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти из аккаунта");
+  await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти");
   await page.getByTestId("profile-logout-button").click();
   await expect(page).toHaveURL(/\/$/u);
   expect(csrfIssueCount).toBe(0);
@@ -3775,6 +3775,7 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
   await page.getByRole("tab", { name: "Личные данные" }).click();
   await page.getByRole("button", { name: "Изменить — Ник" }).click();
   await page.getByTestId("profile-nickname").fill("RotatedPlayer");
+  await page.getByTestId("profile-nickname").press("Enter");
   await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
   await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect.poll(() => profileMutationAttemptCount).toBe(2);
@@ -4818,6 +4819,7 @@ test("Steam-only account is immediately usable and attaches optional email only 
   await expect(page.getByRole("button", { name: "Привязать Steam" })).toHaveCount(0);
   await expect(page.getByText(/Почта не обязательна для профиля и участия в турнирах/u)).toBeVisible();
 
+  await page.getByTestId("profile-edit-email").click();
   const emailInput = page.getByTestId("profile-account-email");
   const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("");
@@ -4843,8 +4845,8 @@ test("Steam-only account is immediately usable and attaches optional email only 
   releaseEmailConfirmation();
   await emailConfirmClick;
   await expect(page.getByText("linked@example.test", { exact: true })).toBeVisible();
-  const setPasswordLink = page.getByRole("link", { name: "Установить пароль" });
-  await expect(setPasswordLink).toBeVisible();
+  const setPassword = page.getByTestId("profile-edit-password");
+  await expect(setPassword).toBeEnabled();
   expect(emailLinkPayloads).toEqual([
     { email: "linked@example.test" },
     { email: "linked@example.test" },
@@ -4899,8 +4901,9 @@ test("Steam-only account is immediately usable and attaches optional email only 
     });
   });
   const documentNavigations = await page.evaluate(() => performance.getEntriesByType("navigation").length);
-  await setPasswordLink.click();
-  await page.getByLabel("Email").fill("linked@example.test");
+  await setPassword.click();
+  await expect(page.getByLabel("Email")).toHaveValue("linked@example.test");
+  await expect(page.getByLabel("Email")).not.toBeEditable();
   await page.getByRole("button", { name: "Отправить код" }).click();
   await page.getByLabel("Код подтверждения").fill("123456");
   await page.getByRole("button", { name: "ОК" }).click();
@@ -4908,8 +4911,8 @@ test("Steam-only account is immediately usable and attaches optional email only 
   await page.getByLabel("Повторите новый пароль").fill("First-password-1");
   await page.getByRole("button", { name: "Сменить пароль" }).click();
   await expect(page).toHaveURL(/\/profile\/me\?tab=account$/u);
-  await expect(page.locator("form.account-security-card")).toBeVisible();
-  await expect(page.locator(".account-passwordless-card")).toHaveCount(0);
+  await expect(page.locator(".security-summary").getByText("Установлен", { exact: true })).toBeVisible();
+  await expect(page.locator(".profile-security form")).toHaveCount(0);
   expect(await page.evaluate(() => performance.getEntriesByType("navigation").length)).toBe(documentNavigations);
   expect(firstPasswordPayloads).toEqual([
     { path: "/auth/password-reset/request", body: { email: "linked@example.test" } },
@@ -5014,7 +5017,7 @@ test("profile distinguishes authentication from transient account API failures",
   await page.getByRole("button", { name: "Повторить проверку сессии" }).click();
   await expect(page.getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
   await page.getByRole("button", { name: "Повторить", exact: true }).click();
-  await expect(page.getByTestId("profile-account-email")).toBeVisible();
+  await expect(page.getByTestId("profile-edit-email")).toBeVisible();
   expect(await page.evaluate(() => performance.getEntriesByType("navigation").length)).toBe(navigationEntriesBefore);
 });
 
@@ -5037,8 +5040,9 @@ test("authoritative session expiry immediately removes the mounted profile edito
   await page.goto("/profile/me?tab=personal");
   await page.getByRole("button", { name: "Изменить — Ник" }).click();
   await page.getByTestId("profile-nickname").fill("ExpiredPlayer");
+  await page.getByTestId("profile-nickname").press("Enter");
   await expect(page.getByRole("heading", { name: "Нужен вход" })).toBeVisible();
-  await expect(page.getByText("Фотография профиля", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Аватар", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("main").getByRole("link", { name: "Войти", exact: true })).toBeVisible();
   expect(rejectedMutations).toBe(1);
 });
@@ -5760,13 +5764,15 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
   await expect(page.getByTestId("profile-nickname")).toHaveCount(0);
   await page.getByRole("button", { name: "Изменить — Ник" }).click();
   await page.getByTestId("profile-nickname").fill("EditedPlayer");
+  await page.getByTestId("profile-nickname").press("Enter");
   await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
   expect(accountRequestBody).toEqual({ display_name: "EditedPlayer" });
   await expect(page.locator(".profile-card-name")).toContainText("EditedPlayer");
 
   await page.getByRole("tab", { name: "Безопасность" }).click();
-  await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти из аккаунта");
-  await expect(page.getByRole("link", { name: "Открыть форму поддержки" })).toHaveAttribute("href", "/info#support");
+  await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти");
+  await expect(page.getByRole("link", { name: "Перейти в поддержку" })).toHaveAttribute("href", "/info#support");
+  await page.getByTestId("profile-edit-password").click();
   const accountSecurityForm = page.locator("#account-password-change-form");
   await expect(page.getByTestId("profile-save-security-button")).toHaveAttribute("type", "submit");
   const accountNewPassword = accountSecurityForm.getByLabel("Новый пароль", { exact: true });
@@ -5813,6 +5819,12 @@ test("profile media keeps the team avatar, personal avatar and card banner indep
     }
   });
   await page.goto("/profile/me?tab=personal");
+  const cover = page.locator(".profile-card .profile-cover");
+  await expect(cover).toHaveAttribute("data-artwork", "true");
+  await expect(page.getByText("1200 × 240 px", { exact: false })).toBeVisible();
+  await page.locator(".profile-thumb:has(.profile-cover)").hover();
+  await page.getByRole("button", { name: "Убрать фон карточки" }).click();
+  await expect(cover).not.toHaveAttribute("data-artwork", "true");
   const file = { name: "avatar.png", mimeType: "image/png", buffer: Buffer.from("prepared-avatar-smoke") };
   await page.getByTestId("profile-avatar-input").setInputFiles(file);
   const photo = page.locator(".profile-card .profile-photo img");
@@ -5827,7 +5839,7 @@ test("profile media keeps the team avatar, personal avatar and card banner indep
   await page.getByRole("button", { name: "Удалить — Аватар команды" }).click();
   await expect(page.locator("#panel-captain .profile-photo img")).toHaveCount(0);
   await expect(photo).toBeVisible();
-  expect(mediaCalls).toEqual(["POST /api/v1/profiles/me/avatar", "POST /api/v1/profiles/me/banner",
+  expect(mediaCalls).toEqual(["DELETE /api/v1/profiles/me/banner", "POST /api/v1/profiles/me/avatar", "POST /api/v1/profiles/me/banner",
     "POST /api/v1/profiles/me/team-avatar", "DELETE /api/v1/profiles/me/team-avatar"]);
 });
 
@@ -5877,14 +5889,15 @@ test("account email changes only after inline code confirmation", async ({ page 
   await page.getByRole("tab", { name: "Безопасность", exact: true }).click();
   await expect(page.locator("#panel-account")).not.toHaveAttribute("hidden", "");
 
+  await page.getByTestId("profile-edit-email").click();
   const emailInput = page.getByTestId("profile-account-email");
   const profileSaveButton = page.getByTestId("profile-confirm-email");
   await expect(emailInput).toHaveValue("player@example.com");
   await emailInput.fill("pending-new@example.test");
   await expect(profileSaveButton).toBeEnabled();
   await profileSaveButton.click();
-  await expect(page.getByRole("dialog", { name: "Подтвердите смену почты" })).toBeVisible();
-  await page.getByRole("dialog", { name: "Подтвердите смену почты" }).getByLabel("Текущий пароль").fill("CurrentPassword123!");
+  await expect(page.getByRole("form", { name: "Подтвердите смену почты" })).toBeVisible();
+  await page.getByRole("form", { name: "Подтвердите смену почты" }).getByLabel("Текущий пароль").fill("CurrentPassword123!");
   await page.getByRole("button", { name: "Продолжить", exact: true }).click();
 
   await expect(

@@ -67,7 +67,7 @@ function createQueue<T>(
     return !validation && key === confirmed;
   }
 
-  function change(snapshot: T, error: string) {
+  function change(snapshot: T, error: string, immediate: boolean) {
     const next = JSON.stringify(snapshot);
     if (key === next && validation === error) return;
     latest = snapshot;
@@ -80,7 +80,8 @@ function createQueue<T>(
     else if (!pending) report({ status: "idle" });
     else {
       report({ status: "pending" });
-      timer = setTimeout(flush, 750);
+      if (immediate) flush();
+      else timer = setTimeout(flush, 750);
     }
   }
 
@@ -109,9 +110,9 @@ export function useProfileAutosave<T>(initial: T, write: (snapshot: T) => Promis
   const [queue] = useState(() => createQueue(initial, write, setState));
   useEffect(queue.mount, [queue]);
 
-  function update(next: T, validation = "") {
+  function update(next: T, validation = "", immediate = false) {
     setDraft(next);
-    queue.change(next, validation);
+    queue.change(next, validation, immediate);
   }
   return { draft, update, ...state, retry: queue.retry, settle: queue.settle };
 }

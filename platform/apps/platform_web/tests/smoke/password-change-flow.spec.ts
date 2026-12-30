@@ -54,6 +54,8 @@ test("password change keeps all credential fields in one native form", async ({
 
   await page.goto("/profile/me?tab=account");
 
+  await expect(page.locator(".profile-security form")).toHaveCount(0);
+  await page.getByTestId("profile-edit-password").click();
   const username = page.locator('input[name="username"]');
   const currentPassword = page.locator('input[name="current_password"]');
   const newPassword = page.locator('input[name="new_password"]');

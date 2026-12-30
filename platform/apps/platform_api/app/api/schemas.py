@@ -578,6 +578,7 @@ class ProfileResponse(BaseModel):
     handle: str | None
     avatar_url: str | None
     banner_url: str | None
+    banner_removed: bool
     avatar_media: MediaDescriptorResponse | None = None
     banner_media: MediaDescriptorResponse | None = None
     bio: str | None
@@ -646,6 +647,7 @@ class PublicProfileResponse(BaseModel):
     handle: str
     avatar_url: str | None
     banner_url: str | None
+    banner_removed: bool
     avatar_media: MediaDescriptorResponse | None = None
     banner_media: MediaDescriptorResponse | None = None
     bio: str | None
@@ -1207,6 +1209,7 @@ class TournamentProfileResponse(BaseModel):
     handle: str | None
     avatar_url: str | None
     banner_url: str | None
+    banner_removed: bool = False  # Shared cache entries from before 0061 omit this field.
     avatar_media: MediaDescriptorResponse | None = None
     banner_media: MediaDescriptorResponse | None = None
     bio: str | None

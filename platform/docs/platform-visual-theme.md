@@ -58,15 +58,20 @@ preview heading. Tabs move above the editor below 1080 px and the preview
 follows it below 760 px.
 
 The [profile editor](../apps/platform_web/components/profile/editor/profile-editor.tsx)
-keeps the player card visible on desktop. Crop the card background to 5:1.
-Keep avatar crops circular and the team avatar separate. Place pencil actions
-beside personal values and the team name. Expand teammate rows inline and
-keep the chosen roles and portraits visible when collapsed. The save status
-and retry action cover ordinary edits. Warn before leaving with pending or
-failed changes. Sign-out waits for queued edits and offers an explicit exit
-on failure or timeout. Email and password changes retain explicit confirmation. Contact values are plain text. Use the same
-[copy button](../apps/platform_web/components/editor/copy-button.tsx) as
-invite codes for each visible, nonempty contact.
+keeps the player card visible on desktop. Overlay the circular avatar,
+nickname and region on the card background. Recommend 1200 × 240 px for
+uploads. Keep the team avatar separate. Give each contact a fixed-height
+row at every breakpoint. Ellipsize long handles and put the handle and copy
+icon inside the same [copy button](../apps/platform_web/components/editor/copy-button.tsx)
+used for invite codes. Empty and hidden contacts have no copy action.
+
+Keep subrank and hours side by side. Place pencils beside personal values
+and team name, selecting the existing text in place. Expand teammates and
+account security forms inline. Keep chosen roles and portraits visible when
+collapsed. The [profile editor rules](product-reference.md) define when
+edits are confirmed. Warn before leaving with pending or failed changes.
+Sign-out waits for queued edits and offers an explicit exit on failure or
+timeout.
 
 The [creation form](../apps/platform_web/components/tournaments/create-tournament-form.tsx)
 keeps the preview and submit action persistent on desktop. The

@@ -539,6 +539,7 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
       if (!contexts.reset) throw new Error("Auth E2E reset context is unavailable.");
       const resetPage = contexts.reset.pages()[0];
       await resetPage.goto("/profile/me?tab=account");
+      await resetPage.getByTestId("profile-edit-password").click();
       const accountPasswordForm = resetPage.locator("form#account-password-change-form");
       await accountPasswordForm.locator('input[name="current_password"]').fill(RESET_PASSWORD);
       await accountPasswordForm.locator('input[name="new_password"]').fill(REGISTRATION_PASSWORD);

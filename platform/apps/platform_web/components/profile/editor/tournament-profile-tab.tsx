@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, Minus } from "lucide-react";
 import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
 import { playtimeOptions, rankOptions, deadlockRankIconPath, deadlockRankPlaceholderPath } from "@/lib/deadlock";
@@ -26,7 +26,7 @@ export function TournamentProfileTab({ value, onChange }: {
   const { t } = useI18n();
   return <>
     <div>
-      <div className="creation-caption">{t("profile.rank")}<small>{value.rank}</small></div>
+      <div className="creation-caption">{t("profile.rank")}<small className="profile-rank-name">{value.rank}</small></div>
       <div className="creation-options profile-league" role="group" aria-label={t("profile.rank")}>
         {rankOptions.map((rank) => (
           <button key={rank} type="button" aria-label={rank} title={rank} aria-pressed={value.rank === rank}
@@ -36,11 +36,17 @@ export function TournamentProfileTab({ value, onChange }: {
         ))}
       </div>
     </div>
-    <ChoiceGroup label={t("profile.subrank")} options={subranks} selected={[value.subrank]}
-      onSelect={(subrank) => onChange({ ...value, subrank })} />
-    <HoursPicker value={value.hoursRange} onSelect={(hoursRange) => onChange({ ...value, hoursRange })} />
+    <div className="profile-experience">
+      <ChoiceGroup label={t("profile.subrank")} options={subranks} selected={[value.subrank]}
+        onSelect={(subrank) => onChange({ ...value, subrank })} />
+      <HoursPicker value={value.hoursRange} onSelect={(hoursRange) => onChange({ ...value, hoursRange })} />
+    </div>
     <Roles value={value.roles} onChange={(roles) => onChange({ ...value, roles })} />
     <ChoiceGroup label={t("profile.priority")} options={priorities} selected={[value.captainPreference]}
+      icon={(choice) => {
+        const Icon = choice === "Повысить" ? ArrowUp : choice === "Понизить" ? ArrowDown : Minus;
+        return <Icon size={18} aria-hidden="true" />;
+      }}
       onSelect={(choice) => onChange({ ...value, captainPreference: choice as CaptainPreference })} />
   </>;
 }

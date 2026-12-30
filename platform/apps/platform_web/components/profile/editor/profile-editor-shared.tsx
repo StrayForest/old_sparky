@@ -1,49 +1,89 @@
-import { useState, type ReactNode } from "react";
-import { Check, Pencil, Search, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
+import { Check, Heart, Pencil, Search, Shield, Swords, X, Zap } from "lucide-react";
 import { useI18n } from "@/components/i18n-provider";
 import { DeadlockHeroImage } from "@/components/media/deadlock-hero-image";
 import { roleOptions } from "@/lib/deadlock";
 import type { HeroOption } from "@/lib/types";
 
-export function EditableField({ label, icon, value, onChange, limit, testId }: {
+// Only confirmed text enters the autosave queue. Browser focus loss, pagehide
+// and unmount must never turn a preview into a write.
+export function EditableField({ label, icon, value, onChange, onPreview, limit, testId }: {
   label: string;
   icon: ReactNode;
   value: string;
   onChange: (value: string) => void;
+  onPreview: (value: string | null) => void;
   limit: number;
   testId: string;
 }) {
   const { t } = useI18n();
-  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const editing = draft !== null;
+
+  function preview(next: string | null) {
+    setDraft(next);
+    onPreview(next);
+  }
+
+  function finish() {
+    if (draft !== null && draft.trim() !== value) onChange(draft.trim());
+    preview(null);
+  }
+
+  useEffect(() => {
+    if (editing) input.current?.select();
+  }, [editing]);
+
+  useEffect(() => {
+    if (!editing) return;
+    function outside(event: MouseEvent) {
+      // Capture the actual click (including keyboard activation), not a blur
+      // or touch scroll. The next control must see the confirmed snapshot.
+      if (event.target !== input.current) flushSync(finish);
+    }
+    document.addEventListener("click", outside, true);
+    return () => document.removeEventListener("click", outside, true);
+  });
+
   return (
-    <div>
-      <div className="creation-caption">{label}{editing && <small>{value.length}/{limit}</small>}</div>
+    <div className="profile-field">
+      <strong>{label}</strong>
       <div className="profile-value">
         {icon}
-        {editing ? (
-          <input autoFocus aria-label={label} data-testid={testId} value={value}
-            maxLength={limit} onChange={(event) => onChange(event.target.value)}
-            onBlur={() => setEditing(false)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
-            }} />
-        ) : <span>{value.trim() || t("profile.empty")}</span>}
-        {!editing && (
-          <button type="button" aria-label={t("profile.edit", { label })} onClick={() => setEditing(true)}>
-            <Pencil size={17} aria-hidden="true" />
-          </button>
-        )}
+        <input ref={input} aria-label={label} data-testid={editing ? testId : undefined}
+          readOnly={!editing} tabIndex={editing ? 0 : -1} value={draft ?? value}
+          placeholder={t("profile.empty")} title={editing ? undefined : value}
+          autoComplete="off" autoCapitalize="off" spellCheck={false}
+          maxLength={limit} onChange={(event) => preview(event.target.value)}
+          onKeyDown={(event) => {
+            if (!editing || event.nativeEvent.isComposing) return;
+            if (event.key === "Enter") finish();
+            if (event.key === "Escape") preview(null);
+          }} />
       </div>
+      <button type="button" aria-label={t("profile.edit", { label })} onClick={() => preview(value)}>
+        <Pencil size={17} aria-hidden="true" />
+      </button>
     </div>
   );
 }
 
-export function ChoiceGroup({ label, options, selected, onSelect, multi = false }: {
+const roleIcons = { Carry: Swords, "Semi-Carry": Zap, Support: Heart, "Semi-Support": Shield };
+
+export function RoleIcon({ role, size = 18 }: { role: string; size?: number }) {
+  const Icon = roleIcons[role as keyof typeof roleIcons];
+  return Icon ? <Icon aria-hidden="true" size={size} /> : null;
+}
+
+export function ChoiceGroup({ label, options, selected, onSelect, multi = false, icon }: {
   label: string;
   options: readonly string[];
   selected: string[];
   onSelect: (value: string) => void;
   multi?: boolean;
+  icon?: (option: string) => ReactNode;
 }) {
   return (
     <div>
@@ -53,7 +93,7 @@ export function ChoiceGroup({ label, options, selected, onSelect, multi = false 
           <button key={option} type="button" aria-pressed={selected.includes(option)}
             className={selected.includes(option) ? "active" : undefined}
             data-testid={"profile-pill-" + option.toLowerCase()} onClick={() => onSelect(option)}>
-            {option}
+            {multi ? <RoleIcon role={option} /> : icon?.(option)}{option}
           </button>
         ))}
       </div>
