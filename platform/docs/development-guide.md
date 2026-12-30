@@ -52,6 +52,15 @@ temporary source-copy output. Keep durable reports and evidence at their
 existing owner paths. Follow native documented workflows for database,
 production, privileged or cross-UID work and their required evidence.
 
+For every local Playwright launch, including a one-off diagnostic, provision
+a fresh browser cache with `tools/platform_web_hermetic_browsers.py` in
+task scratch and set `PLAYWRIGHT_BROWSERS_PATH` to that directory. Follow
+the [web test procedure](test-suite-governance.md#web-hermetic-ownership).
+Never point a local browser, dependency check or executable override at a
+production release, LiveQA payload, provider or shared runtime, even through
+a symlink. Playwright can write `DEPENDENCIES_VALIDATED` during launch.
+If the isolated cache is unavailable, stop and report `LOCAL GATE BLOCKED`.
+
 ## Bootstrap and local run
 
 ```bash
@@ -394,6 +403,7 @@ resource names as CI:
 python3 platform/tools/platform_task_scratch.py -- bash -c '
 set -euo pipefail
 cd platform
+contour=backend-unit
 umask 077
 test_env_file="$TASK_OUTPUT_DIR/test.env"
 cat > "$test_env_file" <<EOF
@@ -407,15 +417,31 @@ PLATFORM_CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/14
 PLATFORM_OBJECT_STORAGE_BACKEND=local
 EOF
 chmod 600 "$test_env_file"
-tools/platform_run_quiet.sh "backend-unit" -- \
-  env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C PYTHONDONTWRITEBYTECODE=1 \
+umask 022
+test_path=/usr/bin:/bin
+node_args=()
+if [[ "$contour" == backend-tool-contract ]]; then
+  node_bin="${PLATFORM_NODE_BIN:-/usr/local/bin/node}"
+  [[ "$node_bin" == /*/node && -x "$node_bin" ]]
+  PLATFORM_NODE_BIN="$node_bin" tools/platform_node.sh --version
+  test_path="${node_bin%/*}:$test_path"
+  node_args=("PLATFORM_NODE_BIN=$node_bin")
+fi
+tools/platform_run_quiet.sh "$contour" -- \
+  env -i PATH="$test_path" "${node_args[@]}" LANG=C LC_ALL=C PYTHONDONTWRITEBYTECODE=1 \
+  TMPDIR="$TASK_OUTPUT_DIR" HOME="$TASK_OUTPUT_DIR" \
   PLATFORM_ENV_FILE="$test_env_file" \
-  .cache/platform-ci-venv/bin/python tools/platform_verify.py backend-unit
+  .cache/platform-ci-venv/bin/python tools/platform_verify.py "$contour"
 '
 ```
 
-Replace `backend-unit` with `backend-tool-contract` or
-`performance-contract` for those DB-free contours. The scratch helper removes
+Set `contour` to `backend-tool-contract` or `performance-contract` for those
+DB-free contours. The full tools contour needs Node 26.3.1 on `PATH` for
+the Draft bundle import test. Export `PLATFORM_NODE_BIN` to the absolute
+path of a supported local `node` binary if it differs from the default.
+Use a checkout created with `umask 022` inside its private directory so
+tracked source modes match Git's `0644` and `0755`. Restore that umask
+before the test runner creates its fixtures. The scratch helper removes
 the private test env file on success or failure. `PLATFORM_ENV_FILE`
 selects the same dotenv for the wrapper and application settings; an explicit
 missing path disables dotenv loading, and an unset value keeps the default

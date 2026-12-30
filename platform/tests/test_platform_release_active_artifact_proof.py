@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib.util
 from io import BytesIO
@@ -16,10 +16,11 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import platform_release_active_artifact_proof as proof
 from tools import platform_release_capture_probe as capture_probe
+from tools import platform_live_qa_marker_recovery as marker
 from tools import platform_live_qa_runtime_install as liveqa_runtime
 
 
@@ -259,6 +260,229 @@ def _write_tiny_archive(
             member.uid = member.gid = 0
             archive.addfile(member, BytesIO(content))
     path.chmod(0o600)
+
+
+class ProviderMarkerRecoveryTests(unittest.TestCase):
+    @contextmanager
+    def _marker_fixture(self):
+        """Exercise the locked transition on synthetic active, previous and provider trees."""
+        i = liveqa_runtime
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            app, live, private = root / "app", root / "liveqa", root / "private"
+            payloads = live / "releases"
+            active, previous, provider = (payloads / sha for sha in
+                                          (marker.CURRENT, marker.PREVIOUS, marker.PROVIDER))
+            private.mkdir(mode=0o700)
+            live.mkdir(mode=0o700)
+            (app / "shared").mkdir(parents=True)
+            payloads.mkdir()
+            payloads.chmod(0o755)
+            live_paths = {
+                name: live / value.name for name, value in vars(i).items()
+                if isinstance(value, Path) and value.parent == i.TRUSTED_ROOT
+            }
+            stack.enter_context(patch.multiple(i, APP_DIR=app, TRUSTED_ROOT=live, **live_paths))
+            stack.enter_context(patch.multiple(marker, LIVEQA=live, PRIVATE=private))
+            stack.enter_context(patch.object(marker, "_reject_mounts"))
+            stack.enter_context(patch.object(i, "_trusted_chain", side_effect=lambda path:
+                                              self.assertTrue(path.is_relative_to(root))))
+            release_lock = stack.enter_context(patch.object(i, "_require_release_lock"))
+            machine = stack.enter_context((root / "lock").open("xb"))
+            guard = SimpleNamespace(
+                MACHINE_LOCK_PATH=root / "lock",
+                _validate_root_secret_parent=Mock(),
+                assert_no_recovery_state=Mock(),
+                _assert_runtime_unit_collected=Mock(),
+            )
+
+            def put(path, data=b"fixture", mode=0o444):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists():
+                    path.unlink()
+                path.write_bytes(data)
+                path.chmod(mode)
+                return hashlib.sha256(data).hexdigest()
+
+            releases = {}
+            for name, (source, slug, _) in marker.RELEASES.items():
+                target = app / "releases" / slug
+                raw = json.dumps({"source_git_commit": source, "release_slug": slug}).encode()
+                releases[name] = (source, slug, put(target / "RELEASE.json", raw))
+                (app / name).symlink_to(target)
+            stack.enter_context(patch.object(marker, "RELEASES", releases))
+            i.ACTIVE_POINTER.symlink_to(f"releases/{marker.CURRENT}")
+            put(i.CSP_LIVE_QA_BUNDLE_PATH, mode=0o600)
+            for file, mode in (
+                (i.HELPER_PATH, 0o755), (i.LAUNCH_HELPER_PATH, 0o755),
+                (i.DISPATCHER_PATH, 0o500), (i.REMOTE_DISPATCHER_PATH, 0o555),
+                (i.RELEASE_VALIDATOR_PATH, 0o555), (i.REMOTE_INPUT_GUARD_PATH, 0o555),
+                (i.RELEASE_LOCK_EXEC_PATH, 0o555), (i.RELEASE_LOCK_HELPER_PATH, 0o444),
+                (i.MAILBOX_HELPER_PATH, 0o500),
+            ):
+                put(file, mode=mode)
+            for tool in i.TOOL_FILES:
+                put(active / "platform/tools" / tool,
+                    mode=0o555 if tool == i.RELEASE_VALIDATOR_PATH.name else 0o444)
+            put(active / "platform/deploy/apparmor/oldsparky-liveqa-chromium")
+            browser = provider / "provider-runtime"
+            headless = "browsers/chromium_headless_shell-1228"
+            engine = {name: put(browser / name) for name in (
+                "node/bin/node", "web/node_modules/@playwright/test/package.json",
+                "web/node_modules/playwright/package.json", "web/node_modules/playwright-core/package.json",
+                f"{headless}/shell", "browsers/webkit-2311/bin", "browsers/ffmpeg-1011/bin",
+                str(i.RUNTIME_SANDBOX_RELATIVE),
+            )}
+            links = {f"{headless}/alias": "shell"}
+            alias = browser / headless / "alias"
+            alias.symlink_to("shell")
+            contract = dict(node_version="26.3.1", package_lock_sha256=put(browser / "web/package-lock.json"))
+            engine_sha = i._engine_map_digest(engine, links, **contract)
+            contract.update(engine_files=engine, engine_links=links, engine_tree_sha256=engine_sha)
+            suite = {name: put(active / "runtime" / name) for name in (
+                "web/package-lock.json", "web/playwright.live.config.ts",
+                "web/tests/smoke/live-launch.spec.ts", "web/tests/smoke/live-user-journey.spec.ts",
+                "web/tests/support/live-qa-origin.ts", "web/tests/support/live-qa-sandbox.ts",
+                "web/tests/support/live-count-reporter.cjs", "web/tests/support/live-engine-preflight.cjs",
+            )}
+            suite_sha = i._file_map_digest(suite, domain=b"oldsparky-liveqa-suite-v1\0")
+            runtime = dict(version=3, suite_files=suite, suite_tree_sha256=suite_sha, **contract)
+            for path in (active, previous, provider):
+                binding = dict(version=2, source_sha=path.name, provider_sha=provider.name, **contract)
+                put(path / "runtime-provider.json", json.dumps(binding).encode())
+                put(path / "source-sha", f"{path.name}\n".encode())
+                runtime_sha = put(path / "runtime/runtime-manifest.json", json.dumps(runtime).encode())
+
+            # Emulate only privileged metadata. No chown, set-id file, protected
+            # directory, service call, or machine-wide lock is needed.
+            lstat, fstat = Path.lstat, os.fstat
+            sandbox = lstat(browser / i.RUNTIME_SANDBOX_RELATIVE).st_ino
+            immutable = {lstat(path).st_ino for path in payloads.rglob("*")
+                         if stat.S_ISDIR(lstat(path).st_mode)}
+
+            def metadata(info):
+                view = _stat_view(info, uid=0, gid=0)
+                if view.st_ino in immutable:
+                    view.st_mode = stat.S_IFDIR | 0o555
+                if view.st_ino == sandbox:
+                    view.st_mode = stat.S_IFREG | 0o4755
+                return view
+
+            stack.enter_context(patch.object(Path, "lstat", lambda path: metadata(lstat(path))))
+            stack.enter_context(patch.object(os, "fstat", lambda fd: metadata(fstat(fd))))
+            stack.enter_context(patch.multiple(i, CHROMIUM_SANDBOX_SIZE=len(b"fixture"),
+                                                CHROMIUM_SANDBOX_SHA256=engine[str(i.RUNTIME_SANDBOX_RELATIVE)]))
+            tree_sha, files = i._tree_digest(active)
+            manifest = dict(version=1, payload=str(active), payload_tree_sha256=tree_sha,
+                            files=files, source_sha=active.name, release_slug=releases["current"][1])
+            manifest_sha = put(i.ACTIVE_MANIFEST, json.dumps(manifest).encode())
+            trees = {path.name: i._tree_digest(path, allowed_links=i._payload_link_map(path))[0]
+                     for path in (previous, provider)}
+            source = provider / marker.MARKER
+            put(source, b"", 0o644)
+            # Create an empty, fresh file with equal mtime/ctime as Playwright does.
+            source.write_bytes(b"")
+            stack.enter_context(patch.multiple(marker, TREE_SHA=trees, ACTIVE_MANIFEST_SHA=manifest_sha,
+                                                ENGINE_SHA=engine_sha, RUNTIME_SHA=runtime_sha,
+                                                MARKER_NS=source.lstat().st_mtime_ns))
+            yield SimpleNamespace(
+                source=source, dest=private / marker.QUARANTINE, previous=previous, active=active,
+                guard=guard, release_lock=release_lock, app=app, alias=alias, put=put,
+                run=lambda plan=None: marker._recover(i, guard, machine.fileno(), plan),
+            )
+
+    def test_check_and_apply_reverify_every_consumer(self):
+        with self._marker_fixture() as f:
+            original = f.source.lstat()
+            eligible = f.run()
+            self.assertRegex(eligible, r"^eligible plan_sha256=[a-f0-9]{64}$")
+            self.assertFalse(f.dest.exists())
+            self.assertEqual(f.run(eligible.split("=")[1]), "quarantined")
+            self.assertFalse(f.source.exists())
+            self.assertEqual(f.dest.lstat().st_ino, original.st_ino)
+            self.assertEqual(f.dest.lstat().st_mode, original.st_mode)
+            self.assertEqual(f.dest.read_bytes(), b"")
+            f.guard.assert_no_recovery_state.assert_called_with(
+                liveqa_runtime.CSP_LIVE_QA_BUNDLE_PATH, include_manual=True)
+            self.assertGreaterEqual(f.guard._assert_runtime_unit_collected.call_count, 5)
+            with self.assertRaises((ValueError, RuntimeError)):
+                f.run()
+
+    def test_metadata_and_consumer_drift_refuse_before_rename(self):
+        def substitute_symlink(f):
+            f.source.unlink()
+            f.source.symlink_to(f.alias)
+
+        def redirect(f):
+            pointer = f.app / "previous"
+            pointer.unlink()
+            pointer.symlink_to(os.readlink(f.app / "current"))
+
+        def change_alias(f):
+            f.alias.unlink()
+            f.alias.symlink_to("../escape")
+
+        def busy(method):
+            method.side_effect = RuntimeError("busy")
+
+        for case, change in (
+            ("missing", lambda f: f.source.unlink()),
+            ("bytes", lambda f: f.source.write_bytes(b"x")),
+            ("mode", lambda f: f.source.chmod(0o600)),
+            ("link", substitute_symlink), ("alias", change_alias), ("pointer", redirect),
+            ("hardlink", lambda f: os.link(f.source, f.dest.parent / "alias")),
+            ("extra", lambda f: f.put(f.source.parent / "other")),
+            ("empty directory", lambda f: (f.source.parent / "new").mkdir()),
+            ("engine", lambda f: f.put(f.alias.parent / "shell", b"changed")),
+            ("consumer", lambda f: f.put(f.previous / "new")),
+            ("active", lambda f: f.put(liveqa_runtime.ACTIVE_MANIFEST, b"{}")),
+            ("entrypoint", lambda f: f.put(liveqa_runtime.MAILBOX_HELPER_PATH, b"wrong", 0o500)),
+            ("release", lambda f: f.put(f.app / "shared/.release-operation.json")),
+            ("retained", lambda f: busy(f.guard.assert_no_recovery_state)),
+            ("running", lambda f: busy(f.guard._assert_runtime_unit_collected)),
+            ("lock", lambda f: busy(f.release_lock)),
+            ("machine lock", lambda f: f.guard.MACHINE_LOCK_PATH.unlink()),
+            ("quarantine", lambda f: f.put(f.dest, b"occupied")),
+        ):
+            with self.subTest(case=case), self._marker_fixture() as f:
+                change(f)
+                with patch.object(marker, "_rename") as move:
+                    with self.assertRaises((OSError, RuntimeError, ValueError)):
+                        f.run()
+                    move.assert_not_called()
+
+    def test_stale_plan_and_collision_never_replace_files(self):
+        with self._marker_fixture() as f:
+            plan = f.run().split("=")[1]
+            with self.assertRaises(ValueError):
+                f.run("0" * 64)
+            rename = marker._rename
+
+            def collide(*args):
+                f.put(f.dest, b"occupied")
+                rename(*args)
+
+            with patch.object(marker, "_rename", side_effect=collide), self.assertRaises(OSError):
+                f.run(plan)
+            self.assertEqual(f.dest.read_bytes(), b"occupied")
+            self.assertEqual(f.source.read_bytes(), b"")
+
+    def test_postcheck_failure_rolls_back_without_overwrite(self):
+        for collision in (False, True):
+            with self.subTest(collision=collision), self._marker_fixture() as f:
+                original = f.source.stat().st_ino
+                plan = f.run().split("=")[1]
+
+                def fail(*args, **kwargs):
+                    if collision:
+                        f.put(f.source, b"other")
+                    raise RuntimeError("postcheck")
+
+                with patch.object(liveqa_runtime, "_validate_engine_root", side_effect=fail):
+                    self.assertEqual(f.run(plan), "recovery_required" if collision else "rolled_back")
+                self.assertEqual((f.dest if collision else f.source).stat().st_ino, original)
+                self.assertEqual(f.dest.exists(), collision)
+                self.assertEqual(f.source.read_bytes(), b"other" if collision else b"")
 
 
 class PlatformReleaseActiveArtifactProofTests(unittest.TestCase):
