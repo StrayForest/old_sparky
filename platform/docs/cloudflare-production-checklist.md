@@ -22,6 +22,35 @@ plan-compatible login edge-rate controls; evidence and provider rejection
 details are in
 [`archive/as-02-cloudflare-operator-remediation-2026-09-05.md`](archive/as-02-cloudflare-operator-remediation-2026-09-05.md).
 
+## Read-only evidence for the detached Worker
+
+1. The account owner selects **Platform Cloudflare read-only audit** in
+   GitHub Actions and runs it on the reviewed `dev` head with no inputs.
+   Verify the repository, workflow, ref, exact head, run and attempt before
+   using `cloudflare-readonly-audit-<run_id>-<attempt>`. The artifact expires
+   after 14 days. Inspect only the redacted `cloudflare-audit-report.json`.
+2. Check `worker-account` and both inventories against the
+   [failed upload](#verify-the-failed-upload). The active zone must belong
+   to the configured account. Require the Draft route alone, the Draft
+   script and only the expected maintenance script, with its ETag and
+   timestamps within the upload window. Require `inventory-stable` across
+   the observations. No provider identities or binding values are recorded.
+3. Inspect `versions` and `version-detail` separately. Compare HTTP status,
+   success, errors shape, result, pagination and item count. HTTP 200 with
+   success true and null errors stays `REVIEW`. The diagnostic may still
+   read the sole first version by canonical UUID. Compare list and detail
+   source categories, timestamps, identity, ETag when present, both secret
+   binding matches and both disabled flags. Inspect `module` for the expected
+   bytes below. A matching `worker.js` alongside metadata or another part
+   remains `REVIEW` even if `worker_match` is true.
+4. Evaluate the Worker checks from `worker-zone` onward separately from the
+   existing zone, DNS, certificate, cache and R2 observations. Stop for
+   independent investigation before any repair if Worker evidence is missing,
+   changes, or shows `REVIEW` or `UNAVAILABLE`. Retain the run reference and
+   fixed observations.
+   The audit grants no repair authority, cannot renew the one-use deployment
+   authorization and never triggers a deployment.
+
 ## DNS and certificates
 
 - DONE: the read-only audit confirmed the apex A record and

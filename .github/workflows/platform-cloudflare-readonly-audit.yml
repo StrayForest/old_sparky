@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   audit:
+    if: github.repository == 'StrayForest/old_sparky' && github.ref == 'refs/heads/dev'
     name: Query Cloudflare production evidence
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -41,116 +42,308 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          /usr/bin/python3 - "$RUNNER_TEMP/cloudflare-audit-report.json" <<'PY'
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/cloudflare-audit-report.json" <<'PY'
           """Fixed, value-free Cloudflare API read-only projection.
 
           This consumer intentionally contains no repository import or
-          downloaded executable.  It records only fixed check IDs, HTTP
-          classes and bounded counts; provider response text never crosses
-          into the public artifact.
+          downloaded executable. It records only fixed check IDs, bounded
+          counts, HTTP statuses and closed shape or comparison results.
           """
           from __future__ import annotations
 
+          from email import policy
+          from email.parser import BytesParser
+          import hashlib
+          import http.client
           import json
           import os
           from pathlib import Path
           import re
           import sys
-          from urllib.error import HTTPError, URLError
-          from urllib.parse import urlencode
-          from urllib.request import Request, urlopen
 
           output = Path(sys.argv[1])
-          token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
-          account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
-          api_root = "https://api.cloudflare.com/client/v4"
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          worker = "osa-maint-52798502901-1-8f5e689aaf5b"
+          module_sha = "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae"
           checks = []
 
-          def query(check_id: str, path: str, params: dict[str, str] | None = None) -> dict[str, object]:
-              url = api_root + path
-              if params:
-                  url += "?" + urlencode(params)
-              request = Request(
-                  url,
-                  headers={
-                      "Accept": "application/json",
-                      "Authorization": "Bearer " + token,
-                      "User-Agent": "old-sparky-cloudflare-readonly-audit/2",
-                  },
-                  method="GET",
-              )
-              status = None
-              success = False
-              count = 0
-              error_class = "none"
-              try:
-                  with urlopen(request, timeout=20) as response:
-                      status = response.status
-                      raw = response.read(1024 * 1024 + 1)
-                  if len(raw) > 1024 * 1024:
-                      error_class = "oversized"
-                  else:
-                      payload = json.loads(raw.decode("utf-8"))
-                      if isinstance(payload, dict):
-                          success = payload.get("success") is True and status == 200
-                          result = payload.get("result")
-                          if isinstance(result, list):
-                              count = min(len(result), 100000)
-                          elif isinstance(result, dict):
-                              count = min(len(result), 100000)
-                          else:
-                              count = int(success)
-                      else:
-                          error_class = "invalid_response"
-              except HTTPError as error:
-                  status = error.code
-                  error_class = "auth" if status in (401, 403) else ("not_found" if status == 404 else "api_error")
-              except (URLError, TimeoutError, OSError):
-                  error_class = "transport"
-              except (UnicodeError, ValueError, TypeError, json.JSONDecodeError):
-                  error_class = "invalid_response"
+          def record(check_id, ok, **evidence):
               checks.append({
                   "id": check_id,
-                  "status": "PASS" if success else ("UNAVAILABLE" if status is None else "REVIEW"),
+                  "status": "UNAVAILABLE" if ok is None else ("PASS" if ok else "REVIEW"),
                   "summary": "fixed read-only API observation",
-                  "evidence": {
-                      "http_status": status if isinstance(status, int) and 100 <= status <= 599 else None,
-                      "result_count": count,
-                      "error_class": error_class,
-                  },
+                  "evidence": evidence,
               })
-              return {"success": success, "result_count": count}
 
-          zone = query("zone-access", "/zones", {"name": "old-sparky.com", "per_page": "1"})
-          # The zone ID is data from the provider, never a workflow input.  A
-          # closed hexadecimal grammar prevents it becoming a URL fragment.
-          zone_id = ""
-          if zone.get("success"):
-              # Re-query through a bounded parser so the public projection
-              # still emits no provider-controlled values.
+          def fetch(path, *, module=False):
+              # Direct TLS, no proxy, redirect following, disk cache or retry.
+              connection = http.client.HTTPSConnection("api.cloudflare.com", timeout=20)
+              status = None
               try:
-                  request = Request(
-                      api_root + "/zones?" + urlencode({"name": "old-sparky.com", "per_page": "1"}),
-                      headers={"Accept": "application/json", "Authorization": "Bearer " + token},
-                  )
-                  with urlopen(request, timeout=20) as response:
-                      payload = json.loads(response.read(1024 * 1024).decode("utf-8"))
-                  candidate = payload.get("result", [{}])[0].get("id", "") if isinstance(payload, dict) else ""
-                  if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{32}", candidate):
-                      zone_id = candidate
-              except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError, IndexError, KeyError):
-                  zone_id = ""
-          if zone_id:
-              query("dns-routing", f"/zones/{zone_id}/dns_records", {"per_page": "1"})
-              query("edge-certificates", f"/zones/{zone_id}/ssl/certificate_packs")
-              query("cache-rules", f"/zones/{zone_id}/rulesets", {"per_page": "1"})
-          else:
-              for check_id in ("dns-routing", "edge-certificates", "cache-rules"):
-                  checks.append({"id": check_id, "status": "UNAVAILABLE", "summary": "zone identity unavailable", "evidence": {"error_class": "missing"}})
-          if re.fullmatch(r"[0-9a-f]{32}", account):
-              query("r2-public-bucket", f"/accounts/{account}/r2/buckets")
-          else:
-              checks.append({"id": "r2-public-bucket", "status": "UNAVAILABLE", "summary": "account identity unavailable", "evidence": {"error_class": "missing"}})
+                  headers = {"Authorization": "Bearer " + token, "User-Agent": "old-sparky-cloudflare-readonly-audit/3"}
+                  if not module:
+                      headers["Accept"] = "application/json"
+                  connection.request("GET", "/client/v4" + path, headers=headers)
+                  response = connection.getresponse()
+                  status = response.status if 100 <= response.status <= 599 else None
+                  limit = 131072 if module else 1048576
+                  raw = response.read(limit + 1)
+                  if len(raw) > limit:
+                      return status, None, None, "oversized"
+                  error = "none" if status == 200 else "api_error"
+                  if status in (401, 403):
+                      error = "auth"
+                  elif status == 404:
+                      error = "not_found"
+                  return status, response.headers, raw, error
+              except (OSError, ValueError, http.client.HTTPException):
+                  return status, None, None, "transport"
+              finally:
+                  connection.close()
+
+          def shape(obj, key):
+              if key not in obj:
+                  return "missing"
+              value = obj[key]
+              if value is None:
+                  return "null"
+              if isinstance(value, bool):
+                  return "true" if value else "false"
+              if isinstance(value, list):
+                  return "nonempty" if value else "empty"
+              return "object" if isinstance(value, dict) else "other"
+
+          def complete(info, count):
+              expected = {"page": 1, "total_pages": 1, "count": count, "total_count": count}
+              return info is None or (
+                  isinstance(info, dict) and not info.get("cursor") and not info.get("cursors")
+                  and all(key not in info or type(info[key]) is int and info[key] == value
+                          for key, value in expected.items())
+              )
+
+          def unique(pairs):
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise ValueError
+              return result
+
+          def query(check_id, path, *, inventory=False):
+              status, _, raw, error = fetch(path)
+              body = None
+              if raw is not None:
+                  try:
+                      body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+                  except (ValueError, RecursionError):
+                      pass
+              if not isinstance(body, dict):
+                  if error == "none":
+                      error = "invalid_response"
+                  body = {}
+              success = status == 200 and body.get("success") is True
+              result = body.get("result")
+              count = len(result) if isinstance(result, (dict, list)) else int(success)
+              evidence = dict(http_status=status, result_count=min(count, 100000), error_class=error)
+              rows = result
+              if check_id == "versions":
+                  container = result if isinstance(result, dict) else {}
+                  rows = container.get("items")
+                  evidence.update(items=shape(container, "items"),
+                                  item_count=min(len(rows), 100000) if isinstance(rows, list) else None)
+              if inventory:
+                  errors = shape(body, "errors")
+                  length = len(rows) if isinstance(rows, list) else 1
+                  whole = complete(body.get("result_info"), length)
+                  evidence.update(success=shape(body, "success"), errors=errors,
+                                  result=shape(body, "result"), complete=whole)
+                  # Keep null visible as REVIEW even when a diagnostic detail GET is safe.
+                  expected = dict if check_id in ("version-detail", "subdomain") else list
+                  success = success and errors in ("empty", "missing", "null") and whole and isinstance(rows, expected)
+                  passed = success and errors != "null"
+              else:
+                  passed = success
+              record(check_id, passed if status is not None else None, **evidence)
+              return rows if success else None
+
+          def identifier(value):
+              return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{32}", value))
+
+          def instant(value):
+              # Exact UTC seconds of the failed upload, including fractional timestamps.
+              match = isinstance(value, str) and re.fullmatch(
+                  r"2026-12-30T(17:11:5[6-9]|17:12:0[0-9])(?:\.([0-9]{1,9}))?(?:Z|\+00:00)", value)
+              return (match[1], (match[2] or "").ljust(9, "0")) if match else None
+
+          def snapshot(stage, zone_id, scripts):
+              routes = query(stage + "-routes", f"/zones/{zone_id}/workers/routes", inventory=True)
+              rows = query(stage + "-scripts", scripts, inventory=True)
+              draft = routes[0] if isinstance(routes, list) and len(routes) == 1 and isinstance(routes[0], dict) else {}
+              draft_only = (identifier(draft.get("id")) and draft.get("pattern") == "old-sparky.com/draft*"
+                            and draft.get("script") == "old-sparky-draft")
+              by_name = {}
+              valid = isinstance(rows, list)
+              for row in rows if valid else []:
+                  name = row.get("id") if isinstance(row, dict) else None
+                  if not isinstance(name, str) or not name or name.strip() != name or name in by_name:
+                      valid = False
+                      break
+                  by_name[name] = row
+              target = by_name.get(worker, {})
+              names = {name for name in by_name if name.startswith("osa-maint-")}
+              created, modified = (instant(target.get(key)) for key in ("created_on", "modified_on"))
+              window = created is not None and modified is not None and created <= modified
+              etag = target.get("etag")
+              has_etag = isinstance(etag, str) and bool(etag)
+              ok = (draft_only and valid and draft["script"] in by_name and names == {worker} and window and has_etag)
+              record(stage + "-inventory", ok, draft_only=draft_only, valid_scripts=valid,
+                     draft_script="old-sparky-draft" in by_name, target=worker in names,
+                     unexpected_maintenance=bool(names - {worker}), in_window=window, etag=has_etag)
+              return (draft, by_name) if ok else None
+
+          def history(path, etag):
+              rows = query("versions", path + "/versions", inventory=True)
+              item = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+              identity = item.get("id")
+              canonical = isinstance(identity, str) and bool(re.fullmatch(
+                  r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity))
+              first = type(item.get("number")) is int and item["number"] == 1
+              record("version-list", canonical and first, sole_uuid=canonical, first=first)
+              if not canonical or not first:
+                  record("version-detail", None, error_class="no_sole_first_id")
+                  return
+              detail = query("version-detail", path + "/versions/" + identity, inventory=True)
+              if not isinstance(detail, dict):
+                  record("version-match", None, error_class="missing")
+                  return
+              stamps = {}
+              for label, row in (("list", item), ("detail", detail)):
+                  metadata = row.get("metadata", {})
+                  valid = isinstance(metadata, dict)
+                  if not valid:
+                      metadata = {}
+                  source = "missing"
+                  if "source" in metadata:
+                      source = metadata["source"] if metadata["source"] in ("api", "unknown") else "other"
+                  preview = shape(metadata, "hasPreview")
+                  times_ok = True
+                  for key in ("created_on", "modified_on"):
+                      if key in metadata:
+                          stamp = instant(metadata[key])
+                          if stamp is None or stamp != stamps.setdefault(key, stamp):
+                              times_ok = False
+                  if len(stamps) == 2 and stamps["created_on"] > stamps["modified_on"]:
+                      times_ok = False
+                  record(label + "-metadata", valid and source != "other" and times_ok and preview in ("missing", "true", "false"),
+                         metadata=shape(row, "metadata"), source=source, preview=preview, times_ok=times_ok,
+                         created="created_on" in metadata, modified="modified_on" in metadata)
+              same = detail.get("id") == identity
+              first = type(detail.get("number")) is int and detail["number"] == 1
+              resources = detail.get("resources")
+              resources = resources if isinstance(resources, dict) else {}
+              script = resources.get("script", {})
+              matches = isinstance(script, dict) and script.get("etag", etag) == etag
+              bindings = resources.get("bindings")
+              count = min(len(bindings), 100000) if isinstance(bindings, list) else None
+              names = [entry.get("name") for entry in bindings if isinstance(entry, dict)
+                       and entry.get("type") == "secret_text"] if count == 2 else []
+              secrets = "QA_IPV4" in names and "QA_IPV6" in names
+              record("version-match", same and first and matches and secrets, same_uuid=same, first=first,
+                     etag_present=isinstance(script, dict) and "etag" in script, etag_ok=matches,
+                     bindings=shape(resources, "bindings"), binding_count=count, secret_pair=secrets,
+                     ipv4_secret="QA_IPV4" in names, ipv6_secret="QA_IPV6" in names)
+
+          def expected_module(raw):
+              return isinstance(raw, bytes) and len(raw) == 65883 and hashlib.sha256(raw).hexdigest() == module_sha
+
+          def module_check(path):
+              status, headers, raw, error = fetch(path, module=True)
+              evidence = dict(http_status=status, error_class=error, media="unknown", parts=None, bytes_match=False)
+              if status == 200 and raw is not None:
+                  try:
+                      if len(headers.get_all("Content-Type", [])) != 1:
+                          raise ValueError
+                      media = headers.get_content_type()
+                      if media == "multipart/form-data":
+                          evidence["media"] = "multipart"
+                          if not re.fullmatch(r"[!-~]{1,70}", headers.get_boundary() or ""):
+                              raise ValueError
+                          message = BytesParser(policy=policy.default).parsebytes(
+                              b"Content-Type: " + headers["Content-Type"].encode("ascii") + b"\r\n\r\n" + raw)
+                          parts = list(message.iter_parts())
+                          evidence["parts"] = len(parts)
+                          names = [part.get_param("name", header="Content-Disposition") for part in parts]
+                          evidence.update(worker_parts=names.count("worker.js"), metadata_part="metadata" in names,
+                                          worker_match=False)
+                          if names.count("worker.js") != 1:
+                              raise ValueError
+                          part = parts[names.index("worker.js")]
+                          if (part.defects or part.is_multipart() or len(part.get_all("Content-Disposition", [])) != 1
+                                  or part["Content-Disposition"].defects or part.get_content_disposition() != "form-data"
+                                  or part.get_filename() not in (None, "worker.js")
+                                  or "Content-Transfer-Encoding" in part or "Content-Encoding" in part):
+                              raise ValueError
+                          raw = part.get_payload(decode=True)
+                          evidence["worker_match"] = expected_module(raw)
+                          if message.defects or message.preamble or message.epilogue not in (None, "", "\r\n") or len(parts) != 1:
+                              raise ValueError
+                      elif media in ("application/javascript", "text/javascript", "application/javascript+module",
+                                     "text/javascript+module"):
+                          evidence.update(media=media, parts=1)
+                      else:
+                          raise ValueError
+                      evidence["bytes_match"] = expected_module(raw)
+                  except Exception:
+                      # Malformed provider MIME must never produce a traceback containing response text.
+                      evidence["error_class"] = "invalid_response"
+              record("module", evidence["bytes_match"] if status is not None else None, **evidence)
+
+          def audit():
+              zones = query("zone-access", "/zones?name=old-sparky.com&per_page=1")
+              zone = zones[0] if isinstance(zones, list) and len(zones) == 1 and isinstance(zones[0], dict) else {}
+              zone_id = zone.get("id")
+              if identifier(zone_id):
+                  query("dns-routing", f"/zones/{zone_id}/dns_records?per_page=1")
+                  query("edge-certificates", f"/zones/{zone_id}/ssl/certificate_packs")
+                  query("cache-rules", f"/zones/{zone_id}/rulesets?per_page=1")
+              else:
+                  for check_id in ("dns-routing", "edge-certificates", "cache-rules"):
+                      record(check_id, None, error_class="missing")
+              if identifier(account):
+                  query("r2-public-bucket", f"/accounts/{account}/r2/buckets")
+              else:
+                  record("r2-public-bucket", None, error_class="missing")
+                  record("worker-account", None, error_class="missing")
+                  return
+
+              zones = query("worker-zone", f"/zones?name=old-sparky.com&account.id={account}", inventory=True)
+              zone = zones[0] if isinstance(zones, list) and len(zones) == 1 and isinstance(zones[0], dict) else {}
+              zone_id = zone.get("id")
+              owner = zone.get("account")
+              same = identifier(account) and isinstance(owner, dict) and owner.get("id") == account
+              active = identifier(zone_id) and zone.get("name") == "old-sparky.com" and zone.get("status") == "active"
+              record("worker-account", same and active, matching_account=same, active_zone=active)
+              if not same or not active:
+                  return
+              scripts = f"/accounts/{account}/workers/scripts"
+              before = snapshot("before", zone_id, scripts)
+              if before:
+                  path = scripts + "/" + worker
+                  history(path, before[1][worker]["etag"])
+                  state = query("subdomain", path + "/subdomain", inventory=True)
+                  if isinstance(state, dict):
+                      disabled = state.get("enabled") is False and state.get("previews_enabled") is False
+                      record("preview-disabled", disabled, subdomain=shape(state, "enabled"),
+                             previews=shape(state, "previews_enabled"))
+                  else:
+                      record("preview-disabled", None, error_class="missing")
+                  module_check(path)
+              after = snapshot("after", zone_id, scripts)
+              record("inventory-stable", before == after if before else None)
+
+          try:
+              audit()
+          except Exception:
+              raise SystemExit("Cloudflare audit failed safely") from None
           summary = {}
           for check in checks:
               summary[check["status"]] = summary.get(check["status"], 0) + 1

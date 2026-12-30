@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from email.message import Message
 import hashlib
+import io
 import json
 import os
 import re
@@ -902,6 +904,182 @@ printf 'RESULT=%s\n' "$result"
         self.assertNotIn("actions/checkout@", job)
         self.assertNotIn("cloudflare_readonly_audit.py", job)
         self.assertIn("Fixed, value-free Cloudflare API read-only projection", job)
+        workflow = yaml.safe_load(source)
+        self.assertEqual(workflow[True], {"workflow_dispatch": None})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        audit = workflow["jobs"]["audit"]
+        self.assertEqual(
+            audit["if"], "github.repository == 'StrayForest/old_sparky' && github.ref == 'refs/heads/dev'"
+        )
+        self.assertEqual(
+            [step["uses"].split("@")[0] for step in audit["steps"] if "uses" in step],
+            ["actions/upload-artifact"],
+        )
+        script = _named_step(audit["steps"], "Run read-only Cloudflare audit")["run"]
+        self.assertIn("/usr/bin/python3 -I -B - ", script)
+        program, = re.findall(r"<<'PY'\n(.*?)\nPY", script, re.DOTALL)
+        self.assertNotIn("urllib", program)
+        self._exercise_worker_audit(program)
+
+    def _exercise_worker_audit(self, program: str) -> None:
+        from tools import platform_maintenance as gate
+
+        account, zone = "a" * 32, "b" * 32
+        version = "12345678-abcd-1234-9876-123456789abc"
+        owner = gate.Owner("52798502901", "1", "8f5e689aaf5b5a166939a1d7fcce1dfad6960f05")
+        module, _ = gate.render({name: (REPO_ROOT / name).read_bytes() for name in gate.FILES}, owner)
+        self.assertEqual(len(module), 65883)
+        self.assertIn(hashlib.sha256(module).hexdigest(), program)
+        scripts = f"/accounts/{account}/workers/scripts"
+        path = scripts + "/" + owner.script
+        routes = f"/zones/{zone}/workers/routes"
+        versions = path + "/versions"
+        detail = versions + "/" + version
+        sentinel = "UNTRUSTED-SENSITIVE-VALUE"
+        active = [{"id": zone, "account": {"id": account}, "name": "old-sparky.com", "status": "active"}]
+        stamps = {"created_on": "2026-12-30T17:11:56.030Z", "modified_on": "2026-12-30T17:12:09.99Z"}
+        target = {"id": owner.script, "etag": sentinel, **stamps}
+        draft = {"id": "old-sparky-draft", "tag": sentinel}
+        one = {"id": version, "number": 1, "metadata": {"source": "api", **stamps}}
+        resources = {
+            "script": {"etag": sentinel},
+            "bindings": [{"type": "secret_text", "name": key, "text": sentinel} for key in ("QA_IPV4", "QA_IPV6")],
+        }
+
+        def envelope(result, **fields):
+            return {"success": True, "errors": [], "result": result, "messages": [sentinel], **fields}
+
+        lookup = {
+            "/zones?name=old-sparky.com&per_page=1": envelope(active),
+            f"/zones/{zone}/dns_records?per_page=1": envelope([]),
+            f"/zones/{zone}/ssl/certificate_packs": envelope([]),
+            f"/zones/{zone}/rulesets?per_page=1": envelope([]),
+            f"/accounts/{account}/r2/buckets": envelope({}),
+            f"/zones?name=old-sparky.com&account.id={account}": envelope(active),
+            routes: envelope([{"id": "c" * 32, "script": draft["id"], "pattern": "old-sparky.com/draft*"}]),
+            scripts: envelope([target, draft]),
+            versions: envelope({"items": [one]}),
+            detail: envelope({**one, "resources": resources}),
+            path + "/subdomain": envelope({"enabled": False, "previews_enabled": False}),
+            path: module,
+        }
+        code = compile(program, "cloudflare-readonly-audit.py", "exec")
+
+        def run(changed=None, *, status=200, media="application/javascript", after=None):
+            calls = []
+            changes = changed or {}
+
+            def request(method, url, *, headers):
+                self.assertEqual(method, "GET")
+                self.assertEqual(headers["Authorization"], "Bearer " + sentinel)
+                self.assertTrue(url.startswith("/client/v4/"))
+                key = url.removeprefix("/client/v4")
+                self.assertIn(key, lookup)
+                body = changes.get(key, lookup[key])
+                if key == scripts and key in calls and after is not None:
+                    body = after
+                calls.append(key)
+                response = connection.getresponse.return_value
+                response.status = status if key in changes else 200
+                response.headers = Message()
+                response.headers["Content-Type"] = media if key == path else "application/json"
+                response.headers["Location"] = "https://invalid.example/" + sentinel
+                raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+                response.read.side_effect = lambda limit: raw[:limit]
+
+            env = {"CLOUDFLARE_API_TOKEN": sentinel, "CLOUDFLARE_ACCOUNT_ID": account}
+            with tempfile.TemporaryDirectory() as directory:
+                report = Path(directory) / "report.json"
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(sys, "argv", ["-", str(report)]),
+                    mock.patch("http.client.HTTPSConnection") as factory,
+                    mock.patch("socket.create_connection", side_effect=AssertionError),
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                ):
+                    connection = factory.return_value
+                    connection.request.side_effect = request
+                    exec(code, {})
+                    self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+                    self.assertEqual(factory.call_args_list, [mock.call("api.cloudflare.com", timeout=20)] * len(calls))
+                self.assertEqual(list(report.parent.iterdir()), [report])
+                text = report.read_text(encoding="utf-8")
+                for private in (account, zone, version, owner.script, sentinel, "QA_IPV4", "QA_IPV6", "2026-12-30"):
+                    self.assertNotIn(private, text)
+                data = json.loads(text)
+                self.assertEqual(data["schema"], 1)
+                return {check["id"]: check for check in data["checks"]}, calls
+
+        checks, calls = run()
+        self.assertEqual(set(calls), set(lookup))
+        self.assertEqual(calls.count(routes), 2)
+        self.assertEqual(calls.count(scripts), 2)
+        self.assertTrue(all(check["status"] == "PASS" for check in checks.values()), checks)
+        self.assertTrue(checks["module"]["evidence"]["bytes_match"])
+        checks, _ = run({path + "/subdomain": envelope([])})
+        self.assertEqual(checks["subdomain"]["status"], "REVIEW")
+        self.assertEqual(checks["preview-disabled"]["status"], "UNAVAILABLE")
+        checks, _ = run({f"/accounts/{account}/r2/buckets": envelope(None)}, status=403)
+        self.assertEqual(checks["r2-public-bucket"]["status"], "REVIEW")
+        self.assertEqual(checks["inventory-stable"]["status"], "PASS")
+        self.assertEqual(checks["list-metadata"]["evidence"]["source"], "api")
+        for metadata, source in (({}, "missing"), ({"source": "unknown"}, "unknown"), ({"source": sentinel}, "other")):
+            row = dict(one, metadata=metadata)
+            checks, _ = run({versions: envelope({"items": [row]})})
+            self.assertEqual(checks["list-metadata"]["evidence"]["source"], source)
+            self.assertEqual(checks["list-metadata"]["status"], "REVIEW" if source == "other" else "PASS")
+        for errors, label in ((None, "null"), ([], "empty"), ([sentinel], "nonempty"), ("missing", "missing")):
+            with self.subTest(errors=label):
+                changes = {key: dict(lookup[key], errors=errors) for key in (versions, detail)}
+                if label == "missing":
+                    for body in changes.values():
+                        del body["errors"]
+                checks, calls = run(changes)
+                evidence = checks["versions"]["evidence"]
+                self.assertEqual((evidence["http_status"], evidence["success"], evidence["errors"]), (200, "true", label))
+                self.assertEqual((evidence["result"], evidence["item_count"]), ("object", 1))
+                self.assertEqual(detail in calls, label != "nonempty")
+                if label == "null":
+                    self.assertEqual(checks["version-detail"]["evidence"]["errors"], "null")
+                    self.assertEqual(checks["versions"]["status"], "REVIEW")
+                    self.assertEqual(checks["version-match"]["status"], "PASS")
+        for rejected in (
+            envelope({"items": [{**one, "id": "../" + sentinel}]}), envelope({"items": [one, one]}),
+            envelope({"items": [{**one, "number": True}]}), envelope({"items": [one]}, success=False),
+            envelope({"items": [one]}, result_info={"total_pages": 2}), b"{invalid", b" " * 1048577,
+        ):
+            self.assertNotIn(detail, run({versions: rejected})[1])
+        for key in (versions, detail):
+            checks, calls = run({key: lookup[key]}, status=302)
+            self.assertEqual(checks["versions" if key == versions else "version-detail"]["evidence"]["http_status"], 302)
+            self.assertEqual(calls.count(key), 1)
+        damaged = dict(resources, script={"etag": "changed"}, bindings=resources["bindings"] * 2)
+        invalid = dict(one, id="wrong", resources=damaged, metadata={"created_on": "2026-12-30T17:12:10Z"})
+        checks, _ = run({detail: envelope(invalid), path + "/subdomain": envelope({"enabled": True})},
+                        after=envelope([target, dict(draft, tag="changed")]))
+        for check in ("version-match", "detail-metadata", "preview-disabled", "inventory-stable"):
+            self.assertEqual(checks[check]["status"], "REVIEW")
+        for rows in ([target, draft, {"id": "osa-maint-other"}], [target, draft, target],
+                     [dict(target, modified_on="2026-12-30T17:12:10Z"), draft]):
+            self.assertNotIn(versions, run({scripts: envelope(rows)})[1])
+        self.assertNotIn(versions, run({routes: envelope([])})[1])
+        wrong = [dict(active[0], account={"id": zone})]
+        self.assertNotIn(scripts, run({f"/zones?name=old-sparky.com&account.id={account}": envelope(wrong)})[1])
+        part = b'--part\r\nContent-Disposition: form-data; name="worker.js"\r\n\r\n' + module + b"\r\n"
+        for count, extra in ((1, b""), (2, part.replace(module, b"extra"))):
+            checks, _ = run({path: part + extra + b"--part--\r\n"}, media="multipart/form-data; boundary=part")
+            evidence = checks["module"]["evidence"]
+            self.assertEqual((evidence["media"], evidence["parts"], evidence["bytes_match"]),
+                             ("multipart", count, count == 1))
+        metadata_part = b'--part\r\nContent-Disposition: form-data; name="metadata"\r\n\r\n{}\r\n'
+        checks, _ = run({path: metadata_part + part + b"--part--\r\n"}, media="multipart/form-data; boundary=part")
+        evidence = checks["module"]["evidence"]
+        self.assertEqual(checks["module"]["status"], "REVIEW")
+        self.assertTrue(evidence["metadata_part"] and evidence["worker_match"])
+        self.assertEqual(evidence["worker_parts"], 1)
+        self.assertFalse(run({path: b"!" + module[1:]})[0]["module"]["evidence"]["bytes_match"])
+        self.assertEqual(run({path: module * 2})[0]["module"]["evidence"]["error_class"], "oversized")
 
     def test_autodeploy_archive_path_is_bounded_and_token_free_for_candidate_code(self) -> None:
         source = (WORKFLOW_ROOT / "platform-production-autodeploy.yml").read_text(
