@@ -5742,7 +5742,12 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
   });
 
   await page.goto("/profile/me");
-  await expect(page.getByRole("tab")).toHaveCount(5);
+  const tabs = page.getByRole("tablist", { name: "Разделы профиля" }).getByRole("tab");
+  const tabNames = ["Игровые данные", "Мои герои", "Капитан", "Личные данные", "Безопасность", "Инструкции"];
+  await expect(tabs).toHaveCount(tabNames.length);
+  for (const [index, name] of tabNames.entries()) {
+    await expect(tabs.nth(index)).toHaveAccessibleName(name);
+  }
   await expect(page.locator(".profile-league button")).toHaveCount(11);
   await expect(page.getByTestId("profile-pill-eternus")).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("button", { name: /Сохранить изменения|Открыть карточку/ })).toHaveCount(0);
