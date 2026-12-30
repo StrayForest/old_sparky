@@ -61,7 +61,9 @@ advertising consent. Session cookies and request protections remain in use.
   The captain's team avatar and optional 15-character name are separate from
   the player's avatar and nickname. Six profile slots hold choices for five
   teammates and one reserve, with up to four roles and five heroes per slot.
-- Discord and Telegram visibility default to on independently. A public or
+- Discord and Telegram visibility default to on independently. Clicking a
+  handle's visibility switch during editing saves the confirmed handle and
+  its new visibility together in one request, including on retry. A public or
   tournament card returns a handle only when provided and enabled. A hidden
   or empty handle returns null. Only the account owner can read hidden values
   or the switches. Anonymous profiles include region and exclude account and

@@ -64,8 +64,7 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
     showTelegram: profile.showTelegram ?? true,
   };
   const [savePersonal] = useState(() => {
-    // PUT /me accepts a partial update. Preserve privacy choices changed in
-    // other sessions by sending only fields edited since our last success.
+    // PUT /me accepts a partial update. Leave unrelated contact settings alone.
     function payload(next: typeof initialPerson) {
       return {
         display_name: next.nickname.trim(),
@@ -83,6 +82,10 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
         .filter((key) => current[key] !== acknowledged[key] && (key !== "display_name" || Array.from(current.display_name).length >= 2));
       if (!fields.length) return;
       const changes = Object.fromEntries(fields.map((key) => [key, current[key]]));
+      // A pending visibility toggle may have returned to its acknowledged
+      // value. Still bind a private handle to false on every attempt.
+      if (fields.includes("discord_account") && !current.show_discord) changes.show_discord = false;
+      if (fields.includes("telegram_account") && !current.show_telegram) changes.show_telegram = false;
       // A failure can happen after commit. Include these fields on retry,
       // including when a user reverts the draft while the write is pending.
       for (const key of fields) delete acknowledged[key];
@@ -134,6 +137,19 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
     { label: "Discord", field: "discord", flag: "showDiscord", Icon: DiscordIcon },
     { label: "Telegram", field: "telegram", flag: "showTelegram", Icon: TelegramIcon },
   ] as const;
+
+  function confirmPersonal(field: "nickname" | "region" | "discord" | "telegram", value: string, click?: MouseEvent) {
+    const next = { ...personal.draft, [field]: value };
+    const contact = handles.find((item) => item.field === field);
+    if (contact && click?.target instanceof Element &&
+        click.target.closest("button")?.dataset.visibility === field) {
+      // Consume this switch activation in the same snapshot. Sending the
+      // handle first would publish it before the hide request could succeed.
+      click.preventDefault();
+      next[contact.flag] = !next[contact.flag];
+    }
+    personal.update(next, "", true);
+  }
   const summaries = {
     tournament: [gameplay.rank, gameplay.subrank, gameplay.hoursRange].filter(Boolean).join(" · ") || t("profile.gameSummary"),
     heroes: gameplay.heroes.slice(0, 3).join(", ") || t("profile.chooseHeroes"),
@@ -197,15 +213,17 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
                   <EditableField key={field} label={label} testId={"profile-" + field} icon={<Icon size={18} />}
                     value={personal.draft[field]} limit={limit}
                     onPreview={(value) => setPreview(value === null ? {} : { [field]: value })}
-                    onChange={(value) => personal.update({ ...personal.draft, [field]: value }, "", true)} />
+                    onChange={(value, click) => confirmPersonal(field, value, click)} />
                 ))}
                 {invalidNickname && <div role="alert">{t("profile.nickInvalid")}</div>}
                 <div>
                   <div className="creation-caption">{t("profile.visibility")}</div>
                   <div className="profile-switches">
-                    {handles.map(({ label, flag, Icon }) => (
-                      <button key={flag} type="button" role="switch" aria-checked={person[flag]}
-                        onClick={() => personal.update({ ...personal.draft, [flag]: !personal.draft[flag] })}>
+                    {handles.map(({ label, field, flag, Icon }) => (
+                      <button key={flag} type="button" role="switch" data-visibility={field} aria-checked={person[flag]}
+                        onClick={(event) => {
+                          if (!event.defaultPrevented) personal.update({ ...personal.draft, [flag]: !personal.draft[flag] });
+                        }}>
                         <Icon size={19} aria-hidden="true" />{label}<span aria-hidden="true" />
                       </button>
                     ))}

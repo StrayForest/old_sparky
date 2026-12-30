@@ -369,6 +369,64 @@ test("contact privacy is independent, retries explicitly and omits unrelated acc
   expect(writes).toHaveLength(3);
 });
 
+for (const [label, field] of [["Discord", "discord"], ["Telegram", "telegram"]]) {
+  test(label + " confirms the handle and visibility in one write, including retries", async ({ page }) => {
+    await authenticateTestUser(page);
+    const writes: Record<string, unknown>[] = [];
+    await page.route("**/api/v1/profiles/me", async (route) => {
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      await route.fulfill(writes.length <= 2
+        ? { status: 503, json: { detail: "Недоступно" } }
+        : { json: { user_id: "u_lisalexy", display_name: "lisalexy", ...body } });
+    });
+    await page.goto("/profile/me?tab=personal");
+    await page.clock.install();
+    const toggle = page.getByRole("switch", { name: label });
+    const edit = page.getByRole("button", { name: "Изменить — " + label });
+    const input = page.getByTestId("profile-" + field);
+    const contact = page.locator(".profile-card").getByRole("group", { name: label });
+    const hidden = { [field + "_account"]: "private_player", ["show_" + field]: false };
+    const status = page.getByTestId("profile-save-status");
+
+    await edit.click();
+    await input.fill(" private_player ");
+    await expect(contact).toContainText("private_player");
+    if (field === "discord") await toggle.locator("svg").click();
+    else await toggle.click();
+    for (const attempt of [1, 2]) {
+      await expect.poll(() => writes.length).toBe(attempt);
+      await expect(status).toContainText("Недоступно");
+      await page.clock.fastForward(1000);
+      await expect(toggle).toHaveAttribute("aria-checked", "false");
+      await expect(contact.getByRole("button")).toHaveCount(0);
+      expect(writes).toEqual(Array(attempt).fill(hidden));
+      await status.getByRole("button", { name: "Повторить" }).click();
+    }
+    await expect(status).toHaveText("Сохранено");
+    expect(writes).toEqual([hidden, hidden, hidden]);
+
+    await edit.click();
+    await input.fill("public_player");
+    await expect(contact).not.toContainText("public_player");
+    await toggle.press(field === "discord" ? "Space" : "Enter");
+    await expect(status).toHaveText("Сохранено");
+    await expect(contact).toContainText("public_player");
+    expect(writes.slice(3)).toEqual([{ [field + "_account"]: "public_player", ["show_" + field]: true }]);
+
+    await edit.click();
+    await input.fill("discarded");
+    await input.press("Escape");
+    await expect(contact).toContainText("public_player");
+    await edit.click();
+    await input.fill("");
+    await toggle.locator("span").click();
+    await expect(status).toHaveText("Сохранено");
+    await expect(contact.getByRole("button")).toHaveCount(0);
+    expect(writes.slice(4)).toEqual([{ [field + "_account"]: null, ["show_" + field]: false }]);
+  });
+}
+
 test("pencil preview stays out of debounce, focus changes and pagehide until explicit confirmation", async ({ page }) => {
   await authenticateTestUser(page);
   const writes: Record<string, unknown>[] = [];

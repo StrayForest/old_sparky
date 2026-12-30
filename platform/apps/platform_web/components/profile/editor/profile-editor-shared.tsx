@@ -12,7 +12,7 @@ export function EditableField({ label, icon, value, onChange, onPreview, limit, 
   label: string;
   icon: ReactNode;
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string, outsideClick?: MouseEvent) => void;
   onPreview: (value: string | null) => void;
   limit: number;
   testId: string;
@@ -27,8 +27,8 @@ export function EditableField({ label, icon, value, onChange, onPreview, limit, 
     onPreview(next);
   }
 
-  function finish() {
-    if (draft !== null && draft.trim() !== value) onChange(draft.trim());
+  function finish(outsideClick?: MouseEvent) {
+    if (draft !== null && draft.trim() !== value) onChange(draft.trim(), outsideClick);
     preview(null);
   }
 
@@ -41,7 +41,7 @@ export function EditableField({ label, icon, value, onChange, onPreview, limit, 
     function outside(event: MouseEvent) {
       // Capture the actual click (including keyboard activation), not a blur
       // or touch scroll. The next control must see the confirmed snapshot.
-      if (event.target !== input.current) flushSync(finish);
+      if (event.target !== input.current) flushSync(() => finish(event));
     }
     document.addEventListener("click", outside, true);
     return () => document.removeEventListener("click", outside, true);
