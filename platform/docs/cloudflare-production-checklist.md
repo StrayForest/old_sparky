@@ -133,7 +133,7 @@ operator deployments and diagnostics have no authority over this route.
 1. Confirm named repository secrets are available to the production job.
    Use `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for the one active zone.
    Require Zone Read, Workers Routes Edit and account Workers Scripts Edit,
-   including script inventory and disabling previews. Confirm Workers quota
+   including script downloads, version reads and disabling previews. Confirm Workers quota
    and fail-closed routing on errors or quota exhaustion. Never enable
    fail-open or `passThroughOnException`. Keep the more specific
    [Draft route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
@@ -168,11 +168,20 @@ Repeat with the authorized post-deploy run and attempt. Require all of the
 following evidence for the same source.
 
 1. Before any activation write, require complete same-account Worker and
-   same-zone route inventories. Stop before any write if an `osa-maint-*`
-   script is detached. An uncovered apex must have only the Draft route
+   same-zone route inventories. A detached maintenance script blocks all
+   writes except the [exact upload repair](#verify-the-failed-upload).
+   An uncovered apex must have only the Draft route
    and no maintenance scripts. Require a fresh visitor GET with HTTP 200
    and no maintenance header before setup. Recheck both inventories
-   unchanged before uploading the new Worker.
+   unchanged before uploading the new Worker. Upload once and disable
+   previews once. Allow up to six inventory reads two seconds apart.
+   Require two consecutive matching observations of the new script,
+   unchanged route and remaining Workers, and disabled preview and
+   subdomain readback. The exact pre-upload state may persist before first
+   visibility. Only the new script's modification time may advance once
+   within the two setup writes. Require unchanged creation time, upload
+   ETag and identical downloaded module bytes for this transition. Freeze
+   the complete result and recheck it immediately before writing the route.
    `Cover production / Guard maintenance route` records the route ID,
    `osa-maint-<run>-<attempt>-<short-sha>` and the full owner identity.
    The successful binding step commits to that route, script metadata,
@@ -192,7 +201,7 @@ following evidence for the same source.
    has no guaranteed script-name echo. An opaque receipt ID alone cannot
    prove deletion. Stop for a malformed receipt, an explicit conflicting
    name, or an ID naming another inventoried Worker or maintenance script.
-   After each change, read both inventories up to six times, two seconds
+   After route changes and script removal, read both inventories up to six times, two seconds
    apart. Only the exact unchanged prior state allows another read. Require
    the complete expected change before proceeding. A route DELETE must
    leave all scripts intact. A Worker DELETE must remove only its target.
@@ -217,6 +226,40 @@ following evidence for the same source.
    absent and whether the script remains detached. Require a reviewed
    exact-owner repair plan for any detached Worker. Never delete by pattern,
    retry DELETE or replay QA to repair the workflow conclusion.
+
+#### Verify the failed upload
+
+Only the first automatic deploy of a direct child of
+`8f5e689aaf5b5a166939a1d7fcce1dfad6960f05` may remove the detached
+`osa-maint-52798502901-1-8f5e689aaf5b` before starting setup.
+Review the controller and exact source independently before publication.
+The existing production job performs all checks with the configured account.
+Do not invoke it manually.
+
+1. Require the exact bot run 52798502901/1, passed acceptance gate,
+   failed cover job 163433519289 with no binding, skipped deploy and QA
+   dispatch with empty steps, and no active QA. Require the immediate
+   next workflow run number on attempt one and complete deployment history
+   without an intervening run. Revalidate the current caller before removal.
+2. Require the Draft route alone, no other maintenance Worker, and a fresh
+   unmarked visitor HTTP 200. If the script is absent, skip repair.
+   Require creation and modification within the failed step on 2026-12-30
+   from 17:11:56 through 17:12:09 UTC inclusive. The
+   [version list](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/list/)
+   must contain only version one. Require its exact ID in the
+   [version detail](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/get/),
+   consistent timestamps and ETag where returned, and exactly the two
+   secret bindings. Reject a conflicting upload source. A missing or
+   unknown source grants no authority. Never record provider bodies
+   or binding values.
+3. Check that the [download](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/get/)
+   contains only the exact rendered module of 65,883 bytes with SHA-256
+   `8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae`.
+   Require disabled subdomain and previews. Recheck public availability
+   and unchanged inventories immediately before the single Worker DELETE.
+   Verify only that Worker disappeared and repeat the normal activation
+   prerequisites. Missing permission, a changed identity or uncertainty
+   stops the job. A later delivery cannot retry this repair.
 
 #### Confirm public availability
 

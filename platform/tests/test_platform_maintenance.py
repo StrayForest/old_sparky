@@ -2,6 +2,7 @@
 
 import base64
 from copy import deepcopy
+from email.message import Message
 import hashlib
 import json
 import os
@@ -32,6 +33,8 @@ IPV4, IPV6 = "1.1.1.1", "2606:4700:4700::1111"
 ACCOUNT = "1" * 32
 ROUTE = "2" * 32
 ZONE = "3" * 32
+CREATED = "2026-12-30T17:12:04.100000Z"
+MODIFIED = "2026-12-30T17:12:04.700000Z"
 
 
 def success(name, **extra):
@@ -47,6 +50,7 @@ class Cloud:
         }
         self.after_delete = mock.Mock(return_value=None)
         self.after_route_delete = mock.Mock(return_value={"id": ROUTE})
+        self.preview = {"enabled": False, "previews_enabled": False}
         self.reads = []
         self.writes = []
 
@@ -61,6 +65,12 @@ class Cloud:
                 return self.routes
             if path == scripts:
                 return list(self.scripts.values())
+            if path.endswith("/subdomain"):
+                return self.preview
+            if path.endswith("/versions"):
+                return {"items": self.versions}
+            if "/versions/" in path:
+                return self.detail
         self.writes.append((method, path))
         if path.startswith(scripts + "/"):
             name = path.split("/")[5]
@@ -69,8 +79,8 @@ class Cloud:
             if method == "PUT" and boundary:
                 if name in self.scripts:
                     raise AssertionError("script collision")
-                self.scripts[name] = dict(id=name, etag="test", created_on="start", modified_on="end")
-                return self.scripts[name]
+                self.scripts[name] = dict(id=name, etag="test", created_on=CREATED, modified_on=CREATED)
+                return self.scripts[name].copy()
             if method == "DELETE":
                 return self.after_delete(self.scripts.pop(name))
         if method == "POST" and path == routes:
@@ -210,9 +220,72 @@ class MaintenanceTests(unittest.TestCase):
             controller.activate()
             controller.release()
         self.assertFalse(stale)
-        self.assertEqual(gate.time.sleep.call_args_list, [mock.call(2)] * 4)
+        self.assertEqual(gate.time.sleep.call_args_list, [mock.call(2)] * 5)
         self.assertEqual([method for method, _ in cloud.writes], ["PUT", "POST", "POST", "DELETE", "DELETE"])
         self.assertEqual((cloud.routes, cloud.scripts), (Cloud().routes, Cloud().scripts))
+        self._check_upload_stability()
+
+    def _check_upload_stability(self):
+        self.assertEqual(gate.timestamp(CREATED), gate.timestamp("2026-12-30T17:12:04.1+00:00"))
+        self.assertNotEqual(gate.timestamp(CREATED), gate.timestamp("2026-12-30T17:12:04.100000001Z"))
+        for outcome in ("settled", "other", "draft", "created", "etag", "missing", "route", "late",
+                        "twice", "stale", "preview", "module", "final"):
+            cloud = Cloud()
+            reads = 0
+
+            def provider(path, method="GET", data=None, *, boundary=None):
+                nonlocal reads
+                if method == "GET" and path.endswith("/workers/scripts") and cloud.writes:
+                    reads += 1
+                    if reads == 1:
+                        cloud.scripts[OWNER.script]["created_on"] = "2026-12-30T17:12:04.1Z"
+                        cloud.scripts[OWNER.script]["modified_on"] = "2026-12-30T17:12:04.10+00:00"
+                    if outcome == "stale":
+                        return [item for name, item in cloud.scripts.items() if name != OWNER.script]
+                    if reads == 2:
+                        worker = cloud.scripts[OWNER.script]
+                        worker["created_on"] = CREATED
+                        worker["modified_on"] = MODIFIED
+                        if outcome == "other":
+                            cloud.scripts["foreign"]["etag"] = "changed"
+                        elif outcome == "draft":
+                            cloud.scripts[gate.DRAFT[1]]["tag"] = "changed"
+                        elif outcome in ("created", "etag"):
+                            worker["created_on" if outcome == "created" else "etag"] = "changed"
+                        elif outcome == "missing":
+                            del cloud.scripts[OWNER.script]
+                        elif outcome == "late":
+                            worker["modified_on"] = "2026-12-30T17:12:12Z"
+                        elif outcome == "preview":
+                            cloud.preview["previews_enabled"] = True
+                    if reads == 3 and outcome == "twice":
+                        cloud.scripts[OWNER.script]["modified_on"] = "2026-12-30T17:12:04.8Z"
+                    if reads == 4 and outcome == "final":
+                        cloud.scripts[OWNER.script]["etag"] = "changed"
+                if method == "GET" and path.endswith("/workers/routes") and reads == 1 and outcome == "route":
+                    cloud.routes.append(dict(pattern=gate.PATTERN, id=ROUTE, script="foreign"))
+                return cloud(path, method, data, boundary=boundary)
+
+            gate.time.sleep.reset_mock()
+            with self.subTest(upload=outcome), mock.patch.object(gate, "cf", provider), mock.patch.object(
+                gate.time, "time", return_value=gate.timestamp(CREATED)
+            ), mock.patch.object(gate, "verify_module") as check:
+                controller = gate.Maintenance(OWNER)
+                if outcome == "settled":
+                    binding = controller.activate()
+                    check.assert_called_once_with(controller.scripts + "/" + OWNER.script, controller.module)
+                    self.assertEqual(binding, controller.binding(OWNER, (ROUTE, OWNER.script),
+                                                                 ("test", CREATED, MODIFIED)))
+                    self.assertEqual(gate.time.sleep.call_args_list, [mock.call(2)] * 2)
+                    self.assertEqual([method for method, _ in cloud.writes], ["PUT", "POST", "POST"])
+                else:
+                    if outcome == "module":
+                        check.side_effect = gate.Refusal("module")
+                    with self.assertRaises(gate.Refusal):
+                        controller.activate()
+                    self.assertEqual([method for method, _ in cloud.writes], ["PUT", "POST"])
+                    if outcome == "stale":
+                        self.assertEqual((reads, gate.time.sleep.call_count), (6, 5))
 
     def _check_route_responses(self, jobs):
         for outcome, succeeds in (
@@ -310,6 +383,168 @@ class MaintenanceTests(unittest.TestCase):
                 controller.activate()
         gate.production_addresses.assert_not_called()
         self.assertFalse(self.cloud.writes)
+        self._check_failed_upload()
+        self._check_module_download()
+
+    def _check_failed_upload(self):
+        prior = gate.FAILED_UPLOAD
+        owner = gate.Owner("52798502902", "1", "f" * 40)
+        module, _ = gate.render(FILES, prior)
+        self.assertEqual(len(module), 65883)
+        self.assertEqual(gate.digest(module), "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae")
+        for outcome in ("exact", "optional", "unknown", "source", "metadata", "failed", "wrong-step", "step-time",
+                        "handoff", "deploy", "rerun",
+                        "parent", "intervening", "late-run", "active-qa", "caller", "denied", "public", "version",
+                        "extra", "wrong-id", "etag", "wrong-time", "version-time", "secret", "extra-binding",
+                        "apex", "other", "preview", "module", "drift", "lost", "delta"):
+            cloud = Cloud()
+            cloud.scripts[prior.script] = dict(id=prior.script, etag="test", created_on=CREATED, modified_on=MODIFIED)
+            version = dict(id="18f97339-c287-4872-9bdd-e2135c07ec12", number=1,
+                           metadata={"created_on": CREATED, "source": "api"})
+            cloud.versions = [version]
+            cloud.detail = dict(deepcopy(version), resources={
+                "script": {"etag": "test"},
+                "bindings": [{"name": "QA_IPV4", "type": "secret_text"}, {"name": "QA_IPV6", "type": "secret_text"}],
+            })
+            cover = dict(name="Cover production / Guard maintenance route", id=163433519289, status="completed",
+                         conclusion="failure", started_at="2026-12-30T17:11:55Z", completed_at="2026-12-30T17:12:11Z",
+                         steps=[success("Set up job", number=1),
+                                dict(name="Apply exact maintenance policy", number=2, status="completed",
+                                     conclusion="failure", started_at=gate.FAILED_START, completed_at=gate.FAILED_END),
+                                dict(name="Maintenance binding ", number=3, status="completed", conclusion="skipped"),
+                                success("Complete job", number=4)])
+            jobs = [cover, success("Candidate acceptance required gate", id=163433310362),
+                    dict(name="Deploy production", id=163433766310, status="completed", conclusion="skipped", steps=[]),
+                    dict(name="Dispatch automatic post-deploy live QA", id=163433767603, status="completed",
+                         conclusion="skipped", steps=[]), *[success(f"other {i}", id=i) for i in range(16)]]
+            for job in jobs:
+                job.update(run_id=int(prior.run), run_attempt=1, head_sha=prior.sha)
+            run = dict(id=int(prior.run), run_attempt=1, head_sha=prior.sha, head_branch="dev", event="workflow_dispatch",
+                       actor={"login": gate.BOT}, triggering_actor={"login": gate.BOT}, path=gate.DEPLOY,
+                       repository={"full_name": gate.REPO}, head_repository={"full_name": gate.REPO},
+                       status="completed", conclusion="failure", workflow_id=24, run_number=12)
+            runs = [run, dict(run, id=int(owner.run), head_sha=owner.sha, run_number=13)]
+            commit = {"sha": owner.sha, "parents": [{"sha": prior.sha}]}
+            if outcome == "optional":
+                del version["metadata"], cloud.detail["metadata"], cloud.detail["resources"]["script"]
+            elif outcome == "unknown":
+                version["metadata"]["source"] = "unknown"
+            elif outcome == "source":
+                cloud.detail["metadata"]["source"] = "dash"
+            elif outcome == "metadata":
+                version["metadata"] = []
+            elif outcome == "failed":
+                cover["id"] += 1
+            elif outcome == "wrong-step":
+                cover["steps"][2]["name"] += "a" * 64
+            elif outcome == "step-time":
+                cover["steps"][1]["completed_at"] = gate.FAILED_START
+            elif outcome == "handoff":
+                jobs[3]["steps"] = [success("dispatch")]
+            elif outcome == "deploy":
+                jobs[2]["conclusion"] = "success"
+            elif outcome == "rerun":
+                run["run_attempt"] = 2
+            elif outcome == "parent":
+                commit["parents"].append({"sha": "0" * 40})
+            elif outcome == "intervening":
+                runs[1]["run_number"] += 1
+            elif outcome == "version":
+                version["number"] = 2
+            elif outcome == "extra":
+                cloud.versions.append(version)
+            elif outcome == "wrong-id":
+                cloud.detail["id"] = "another"
+            elif outcome == "etag":
+                cloud.detail["resources"]["script"]["etag"] = "changed"
+            elif outcome == "wrong-time":
+                cloud.scripts[prior.script]["modified_on"] = "2026-12-30T17:12:10Z"
+            elif outcome == "version-time":
+                cloud.detail["metadata"]["created_on"] = MODIFIED
+            elif outcome == "secret":
+                cloud.detail["resources"]["bindings"][0]["type"] = "plain_text"
+            elif outcome == "extra-binding":
+                cloud.detail["resources"]["bindings"].append({"name": "foreign", "type": "secret_text"})
+            elif outcome == "apex":
+                cloud.routes.append(dict(pattern=gate.PATTERN, id=ROUTE, script=prior.script))
+            elif outcome == "other":
+                cloud.scripts[OWNER.script] = dict(cloud.scripts[prior.script], id=OWNER.script)
+            elif outcome == "preview":
+                cloud.preview["enabled"] = True
+            elif outcome == "lost":
+                cloud.after_delete.side_effect = gate.Refusal("response lost")
+            elif outcome == "delta":
+                cloud.after_delete.side_effect = lambda _: cloud.scripts.pop("foreign")
+
+            def github(path):
+                if path == "/actions/runs/" + prior.run:
+                    return run
+                if path == f"/actions/runs/{prior.run}/attempts/1/jobs?per_page=100":
+                    return {"jobs": jobs, "total_count": len(jobs)}
+                if path == "/git/commits/" + owner.sha:
+                    return commit
+                if path.startswith("/actions/workflows/platform-production-deploy.yml/runs?"):
+                    return {"workflow_runs": runs, "total_count": len(runs)}
+                if path.startswith("/actions/workflows/") and "head_sha=" + prior.sha in path:
+                    return {"workflow_runs": [], "total_count": int(outcome == "active-qa")}
+                raise AssertionError("unexpected historical read")
+
+            def public():
+                if outcome == "public":
+                    raise gate.Refusal("unexpected public response")
+                if outcome == "late-run":
+                    runs.append(dict(run, id=int(owner.run) + 1))
+                if outcome == "drift":
+                    cloud.scripts["foreign"]["etag"] = "changed"
+
+            with self.subTest(repair=outcome), mock.patch.object(gate, "cf", cloud), mock.patch.dict(
+                os.environ, {"DEPLOY_MODE": "deploy"}
+            ), mock.patch.object(gate, "validate_caller", return_value=NEXT if outcome == "caller" else owner):
+                controller = gate.Maintenance(owner)
+                path = controller.scripts + "/" + prior.script
+                with mock.patch.object(gate, "github", github), mock.patch.object(
+                    gate, "verify_public", side_effect=public
+                ), mock.patch.object(gate, "verify_module") as check:
+                    if outcome == "module":
+                        check.side_effect = gate.Refusal("module")
+                    if outcome == "denied":
+                        check.side_effect = gate.Refusal("CF module HTTP 403")
+                    if outcome in ("exact", "optional", "unknown"):
+                        controller.activate()
+                        check.assert_called_once_with(path, module)
+                        self.assertEqual([method for method, _ in cloud.writes], ["DELETE", "PUT", "POST", "POST"])
+                        self.assertEqual(cloud.writes[0], ("DELETE", path))
+                        self.assertEqual(cloud.routes[1]["script"], owner.script)
+                    else:
+                        with self.assertRaises(gate.Refusal):
+                            controller.activate()
+                        self.assertEqual(cloud.writes, [("DELETE", path)] if outcome in ("lost", "delta") else [])
+
+    def _check_module_download(self):
+        raw, _ = gate.render(FILES, gate.FAILED_UPLOAD)
+        part = (b'--test\r\nContent-Disposition: form-data; name="worker.js"; filename="worker.js"\r\n'
+                b'Content-Type: application/javascript+module\r\n\r\n' + raw + b"\r\n")
+        end = b"--test--\r\n"
+        multipart = "multipart/form-data; boundary=test"
+        for mime, data, ok in (
+            (multipart, part + end, True), ("application/javascript", raw, True),
+            (multipart, part + end + b"\r\n", True), (multipart, part + end + b"\r\nextra", False),
+            ("text/javascript", raw, True), ("application/javascript+module", raw, True),
+            (multipart, part * 2 + end, False), (multipart, part, False),
+            (multipart, part.replace(b"worker.js", b"other.js") + end, False),
+            (multipart, part.replace(b'filename="worker.js"', b'filename="other.js"') + end, False),
+            ("application/javascript", raw + b"x", False), ("application/json", raw, False),
+        ):
+            headers = Message()
+            headers["Content-Type"] = mime
+            with mock.patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fixture"}), mock.patch.object(
+                gate, "request", return_value=(data, headers)
+            ):
+                if ok:
+                    gate.verify_module("/fixture", raw)
+                else:
+                    with self.assertRaises(gate.Refusal):
+                        gate.verify_module("/fixture", raw)
 
     def test_predeployment_probe_failure_undoes_only_known_writes(self):
         controller = gate.Maintenance(OWNER)
@@ -500,6 +735,18 @@ class MaintenanceTests(unittest.TestCase):
             gate.request.return_value = (b'{"success":true}', {})
             with self.assertRaises(gate.Refusal):
                 cloud_request("/accounts/fixture/workers/scripts")
+            for suffix, result in (
+                ("versions", {"items": [{"number": 1}]}),
+                ("versions/fixture", {"number": 1}),
+                ("subdomain", {"enabled": False, "previews_enabled": False}),
+            ):
+                path = "/accounts/fixture/workers/scripts/owned/" + suffix
+                gate.request.return_value = (gate.encode({**envelope, "result": result}), {})
+                self.assertEqual(cloud_request(path), result)
+                for invalid in ({"result_info": {"total_pages": 2}}, {"result": []}, {"errors": [{}]}):
+                    gate.request.return_value = (gate.encode({**envelope, "result": result, **invalid}), {})
+                    with self.assertRaises(gate.Refusal):
+                        cloud_request(path)
             for invalid in (
                 {"success": False}, {"errors": [{"code": 1}]}, {"errors": None}, {"result": {}},
                 {"result_info": {"total_pages": 2}}, {"result_info": {"total_count": 2}},

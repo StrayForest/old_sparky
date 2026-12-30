@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from email import policy
+from email.parser import BytesParser
 import hashlib
 import http.client
 import ipaddress
@@ -95,23 +99,65 @@ def cf(path, method="GET", data=None, *, boundary=None):
         stage = "CF route " + method
     elif path.endswith("/subdomain"):
         stage = "CF preview"
+    elif "/versions" in path:
+        stage = "CF version history"
     else:
         stage = {"GET": "CF script read", "PUT": "CF upload", "DELETE": "CF script removal"}[method]
     raw, _ = request("api.cloudflare.com", "/client/v4" + path, stage=stage, method=method, headers=headers, body=data)
-    answer = json.loads(raw)
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        raise Refusal(f"{stage} invalid JSON") from None
     require(isinstance(answer, dict) and answer.get("success") is True
             and answer.get("errors", []) == [] and ("result" in answer or method == "DELETE"),
             f"{stage} refused")
     result = answer.get("result")
     if method == "GET":
-        require(isinstance(result, list), "invalid Cloudflare list")
+        rows = result
+        if stage in ("CF preview", "CF version history"):
+            require(isinstance(result, dict), f"{stage} invalid result")
+            rows = result.get("items") if path.endswith("/versions") else [result]
+        require(isinstance(rows, list), f"{stage} invalid list")
         info = answer.get("result_info")
         if info is not None:
-            expected = {"page": 1, "total_pages": 1, "count": len(result), "total_count": len(result)}
+            expected = {"page": 1, "total_pages": 1, "count": len(rows), "total_count": len(rows)}
             require(isinstance(info, dict) and not info.get("cursor") and not info.get("cursors")
                     and all(key not in info or type(info[key]) is int and info[key] == value
                             for key, value in expected.items()), "incomplete Cloudflare list")
     return result
+
+
+def verify_module(path, expected):
+    # Script download is raw content, not the JSON API envelope. Never
+    # execute it or expose a provider response to the job log.
+    raw, headers = request("api.cloudflare.com", "/client/v4" + path, stage="CF module", limit=131072,
+                           headers={"Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"]})
+    require(len(headers.get_all("Content-Type", [])) == 1, "CF module media type missing or ambiguous")
+    if headers.get_content_type() == "multipart/form-data":
+        boundary = headers.get_boundary()
+        require(boundary and re.fullmatch(r"[!-~]{1,70}", boundary), "CF module boundary invalid")
+        message = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: " + headers["Content-Type"].encode("ascii") + b"\r\n\r\n" + raw
+        )
+        parts = list(message.iter_parts())
+        require(not message.defects and not message.preamble and message.epilogue in (None, "", "\r\n")
+                and len(parts) == 1,
+                "CF module inventory invalid")
+        part = parts[0]
+        require(not part.defects and not part.is_multipart()
+                and len(part.get_all("Content-Disposition", [])) == 1
+                and not part["Content-Disposition"].defects
+                and part.get_content_disposition() == "form-data"
+                and part.get_param("name", header="Content-Disposition") == "worker.js"
+                and part.get_filename() in (None, "worker.js")
+                and "Content-Transfer-Encoding" not in part and "Content-Encoding" not in part,
+                "CF module identity invalid")
+        raw = part.get_payload(decode=True)
+    else:
+        require(headers.get_content_type() in ("application/javascript", "text/javascript",
+                                               "application/javascript+module", "text/javascript+module"),
+                "CF module media type invalid")
+    require(isinstance(raw, bytes) and len(raw) == len(expected) and raw == expected, "CF module bytes differ")
 
 
 @dataclass(frozen=True)
@@ -131,6 +177,12 @@ class Owner:
     @property
     def script(self):
         return f"osa-maint-{self.run}-{self.attempt}-{self.sha[:12]}"
+
+
+FAILED_UPLOAD = Owner("52798502901", "1", "8f5e689aaf5b5a166939a1d7fcce1dfad6960f05")
+FAILED_MODULE_SHA = "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae"
+FAILED_START = "2026-12-30T17:11:56Z"
+FAILED_END = "2026-12-30T17:12:09Z"
 
 
 def actions_run(owner, path, *, parent=False):
@@ -364,6 +416,119 @@ def require_terminal_qa(prior, run):
                 "missing terminal failed QA evidence")
 
 
+def require_failed_upload():
+    run = actions_run(FAILED_UPLOAD, DEPLOY)
+    require(type(run["run_attempt"]) is int and run["status"] == "completed" and run["conclusion"] == "failure",
+            "wrong failed upload run")
+    jobs = inventory(FAILED_UPLOAD)
+    cover = [row for row in jobs if row["name"] == "Cover production / Guard maintenance route"]
+    require(len(jobs) == 20 and len({row["id"] for row in jobs}) == 20
+            and all(row["status"] == "completed" and row["conclusion"] in ("success", "skipped", "failure")
+                    for row in jobs)
+            and [row["id"] for row in jobs if row["conclusion"] == "failure"] == [163433519289]
+            and len(cover) == 1 and cover[0]["id"] == 163433519289
+            and cover[0]["started_at"] == "2026-12-30T17:11:55Z"
+            and cover[0]["completed_at"] == "2026-12-30T17:12:11Z"
+            and require_pass(jobs, "Candidate acceptance required gate")["id"] == 163433310362,
+            "wrong failed upload jobs")
+    steps = cover[0]["steps"]
+    require([(s["number"], s["name"], s["status"], s["conclusion"]) for s in steps] == [
+        (1, "Set up job", "completed", "success"),
+        (2, "Apply exact maintenance policy", "completed", "failure"),
+        (3, "Maintenance binding ", "completed", "skipped"),
+        (4, "Complete job", "completed", "success"),
+    ] and steps[1]["started_at"] == FAILED_START and steps[1]["completed_at"] == FAILED_END,
+            "wrong failed upload steps")
+    for name, job_id in (("Deploy production", 163433766310), ("Dispatch automatic post-deploy live QA", 163433767603)):
+        rows = [row for row in jobs if row["name"] == name]
+        require(len(rows) == 1 and rows[0]["id"] == job_id and rows[0]["conclusion"] == "skipped"
+                and rows[0]["steps"] == [], "failed upload reached deployment or QA")
+    require_terminal_qa(FAILED_UPLOAD, run)
+    return run
+
+
+def require_first_successor(owner, prior):
+    # Even a failed or cancelled successor consumes this authorization.
+    require(owner.attempt == "1" and int(owner.run) > int(FAILED_UPLOAD.run)
+            and os.environ["DEPLOY_MODE"] == "deploy", "not the first upload successor")
+    commit = github("/git/commits/" + owner.sha)
+    require(commit["sha"] == owner.sha and [item["sha"] for item in commit["parents"]] == [FAILED_UPLOAD.sha],
+            "not the direct upload successor")
+    page = github("/actions/workflows/platform-production-deploy.yml/runs"
+                  "?branch=dev&created=%3E%3D2026-12-30&per_page=100")
+    runs = page["workflow_runs"]
+    require(len(runs) == page["total_count"] < 100 and all(
+        row["path"] == DEPLOY and row["head_branch"] == "dev" and row["workflow_id"] == prior["workflow_id"]
+        and type(row["id"]) is int and type(row["run_number"]) is int and type(row["run_attempt"]) is int
+        for row in runs
+    ), "incomplete successor history")
+    recent = sorted((row["id"], row["run_number"], row["head_sha"], row["run_attempt"]) for row in runs
+                    if row["id"] >= int(FAILED_UPLOAD.run))
+    require(recent == [
+        (int(FAILED_UPLOAD.run), prior["run_number"], FAILED_UPLOAD.sha, 1),
+        (int(owner.run), prior["run_number"] + 1, owner.sha, 1),
+    ] and validate_caller("activate") == owner, "intervening or ambiguous deployment")
+
+
+def timestamp(value):
+    # Compare UTC instants exactly even if PUT and list choose different
+    # fractional precision. Never round a provider timestamp to a float.
+    match = isinstance(value, str) and re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]{1,9})?(?:Z|\+00:00)", value
+    )
+    require(match, "invalid Worker timestamp")
+    try:
+        return int(datetime.fromisoformat(match[1] + "+00:00").timestamp()) + Decimal(match[2] or "0")
+    except ValueError:
+        raise Refusal("invalid Worker timestamp") from None
+
+
+def require_failed_version(path, script):
+    # GitHub records seconds. Include the last second of the failed step.
+    start, stop = timestamp(FAILED_START), timestamp(FAILED_END) + 1
+    etag, created, modified = script
+    require(start <= timestamp(created) <= timestamp(modified) < stop, "Worker outside failed upload window")
+    items = cf(path + "/versions").get("items")
+    require(isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict),
+            "failed upload version history ambiguous")
+    version_id = items[0].get("id")
+    require(isinstance(version_id, str)
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", version_id),
+            "invalid failed upload version ID")
+    detail = cf(path + "/versions/" + version_id)
+    stamps = {}
+    for version in (items[0], detail):
+        require(isinstance(version, dict) and version.get("id") == version_id
+                and type(version.get("number")) is int and version["number"] == 1,
+                "failed upload is not the sole first version")
+        metadata = version.get("metadata", {})
+        require(isinstance(metadata, dict) and type(metadata.get("hasPreview", False)) is bool,
+                "invalid failed upload metadata")
+        require(metadata.get("source", "unknown") in ("api", "unknown"), "conflicting failed upload source")
+        for field in ("created_on", "modified_on"):
+            if field in metadata:
+                stamp = timestamp(metadata[field])
+                require(start <= stamp < stop and stamps.setdefault(field, stamp) == stamp,
+                        "failed upload version timestamp mismatch")
+    require(stamps.get("created_on", start) <= stamps.get("modified_on", stop),
+            "failed upload version timestamps reversed")
+    resources = detail.get("resources")
+    require(isinstance(resources, dict) and isinstance(resources.get("script", {}), dict)
+            and resources.get("script", {}).get("etag", etag) == etag, "failed upload version content changed")
+    bindings = resources.get("bindings")
+    require(isinstance(bindings, list) and len(bindings) == 2
+            and all(isinstance(item, dict) and item.get("type") == "secret_text"
+                    and isinstance(item.get("name"), str) for item in bindings)
+            and {item.get("name") for item in bindings} == {"QA_IPV4", "QA_IPV6"},
+            "failed upload binding inventory changed")
+
+
+def require_disabled(path):
+    state = cf(path + "/subdomain")
+    require(state.get("enabled") is False and state.get("previews_enabled") is False,
+            "Worker preview or subdomain not disabled")
+
+
 class Maintenance:
     def __init__(self, owner):
         self.owner = owner
@@ -476,7 +641,10 @@ class Maintenance:
 
     def change_route(self, owner, before, scripts):
         data = {"pattern": PATTERN, "script": owner.script}
-        require(self.snapshot() == (before, scripts), "route changed before write")
+        route, current = self.snapshot()
+        require(route == before, "apex route changed before write")
+        require(current.get(owner.script) == scripts.get(owner.script), "target Worker changed before route write")
+        require(current == scripts, "other Workers changed before route write")
         if before:
             response = cf(self.routes + "/" + before[0], "PUT", data)
             require(response["id"] == before[0], "route replacement uncertain")
@@ -505,9 +673,75 @@ class Maintenance:
         self.wait_inventory(before, lambda state: state == (remaining_route, remaining),
                             deleted_worker=owner.script, result=result)
 
+    def activation_inventory(self):
+        route, scripts = self.snapshot()
+        if FAILED_UPLOAD.script not in scripts:
+            self.require_bound(route, scripts)
+            return route, scripts
+        require(route is None, "failed upload has a route")
+        remaining = dict(scripts)
+        script = remaining.pop(FAILED_UPLOAD.script)
+        self.require_bound(None, remaining)
+        prior = require_failed_upload()
+        require_first_successor(self.owner, prior)
+        module, _ = render(self.files, FAILED_UPLOAD)
+        require(len(module) == 65883 and digest(module) == FAILED_MODULE_SHA, "failed upload source differs")
+        path = self.scripts + "/" + FAILED_UPLOAD.script
+        verify_public()
+        require_failed_version(path, script)
+        verify_module(path, module)
+        require_disabled(path)
+        require(self.snapshot() == (None, scripts), "failed upload inventory changed")
+        require_first_successor(self.owner, prior)
+        verify_public()
+        # remove_script checks both inventories immediately before the only
+        # DELETE and verifies the exact delta. No route operation is allowed.
+        self.remove_script(FAILED_UPLOAD, scripts, None)
+        return None, remaining
+
+    def stable_upload(self, previous, initial, upload, started, finished):
+        # Disabling previews can settle after the upload first becomes visible.
+        # Only the new script's modification time may advance, once, within
+        # these two writes. Never replace the ownership guard with a retry.
+        name = self.owner.script
+        path = self.scripts + "/" + name
+        pending = None
+        advanced = False
+        for attempt in range(6):
+            if attempt:
+                time.sleep(2)
+            route, scripts = self.snapshot()
+            require(route == previous, "apex route changed during upload")
+            require({key: value for key, value in scripts.items() if key != name} == initial,
+                    "other Workers changed during upload")
+            script = scripts.get(name)
+            if not script:
+                require(pending is None, "uploaded Worker disappeared")
+                continue
+            etag, created, modified = script
+            require(etag == upload["etag"], "uploaded Worker content changed")
+            created_at, modified_at = timestamp(created), timestamp(modified)
+            require(created_at == timestamp(upload.get("created_on", created))
+                    and (pending is None or created_at == pending[1]),
+                    "uploaded Worker creation changed")
+            require(created_at <= modified_at, "uploaded Worker timestamps reversed")
+            identity = (etag, created_at, modified_at)
+            if pending == identity:
+                require_disabled(path)
+                if advanced:
+                    verify_module(path, self.module)
+                return scripts
+            earlier = pending[2] if pending else timestamp(upload.get("modified_on", modified))
+            if earlier != modified_at:
+                require(not advanced and started <= created_at <= earlier < modified_at < finished,
+                        "uploaded Worker modification unexpected")
+                advanced = True
+            pending = identity
+        raise Refusal("uploaded Worker did not stabilize")
+
     def activate(self):
         owner = self.owner
-        previous, initial = self.bound_inventory()
+        previous, initial = self.activation_inventory()
         require(owner.script not in initial, "Worker name already exists")
         if previous:
             prior = previous_owner(previous[1], owner)
@@ -517,19 +751,14 @@ class Maintenance:
         body, boundary = multipart(self.module, production_addresses(owner))
         require(self.bound_inventory() == (previous, initial), "pre-activation inventory changed")
         path = self.scripts + "/" + owner.script
+        started = int(time.time())
         upload = cf(path, "PUT", body, boundary=boundary)
-        require(upload["id"] == owner.script, "Worker upload identity invalid")
+        require(isinstance(upload, dict) and upload.get("id") == owner.script and upload.get("etag"),
+                "Worker upload identity invalid")
         subdomain = cf(path + "/subdomain", "POST", {"enabled": False, "previews_enabled": False})
-        require(subdomain["enabled"] is False and subdomain["previews_enabled"] is False, "public preview enabled")
-
-        def uploaded(state):
-            current, scripts = state
-            script = scripts.get(owner.script)
-            return current == previous and script and script[0] == upload["etag"] and scripts == {
-                **initial, owner.script: script,
-            }
-
-        _, staged = self.wait_inventory((previous, initial), uploaded)
+        require(isinstance(subdomain, dict) and subdomain.get("enabled") is False
+                and subdomain.get("previews_enabled") is False, "public preview enabled")
+        staged = self.stable_upload(previous, initial, upload, started, int(time.time()) + 1)
         script = staged[owner.script]
         route = self.change_route(owner, previous, staged)
         try:
