@@ -31,6 +31,7 @@ NEXT = gate.Owner("102", "1", "b" * 40)
 IPV4, IPV6 = "1.1.1.1", "2606:4700:4700::1111"
 ACCOUNT = "1" * 32
 ROUTE = "2" * 32
+UNDEPLOYED = "fc70d027c5f43616560b17449e48ffc23c489ff5"
 ZONE = "3" * 32
 
 
@@ -39,9 +40,13 @@ def success(name, **extra):
 
 
 def historical_pages(old, current, fingerprint):
-    """Match the four exact attempt inventories without storing Actions responses."""
+    """Reconstruct only the release evidence consumed by the controller."""
     pages = {
-        "/git/commits/" + current.sha: {"sha": current.sha, "parents": [{"sha": old.sha}]},
+        "/git/commits/" + current.sha: {"sha": current.sha, "parents": [{"sha": UNDEPLOYED}]},
+        "/git/commits/" + UNDEPLOYED: {"sha": UNDEPLOYED, "parents": [{"sha": old.sha}]},
+        f"/actions/workflows/platform-production-deploy.yml/runs?head_sha={UNDEPLOYED}&per_page=100": {
+            "total_count": 0, "workflow_runs": [],
+        },
         "/git/ref/heads/dev": {"object": {"sha": current.sha}},
     }
 
@@ -94,7 +99,69 @@ def historical_pages(old, current, fingerprint):
     run(int(current.run), gate.DEPLOY, "Platform production deploy", [
         success("Candidate acceptance required gate"),
     ], result=None, sha=current.sha)
+    add_undeployed_pages(pages)
     return pages
+
+
+def add_undeployed_pages(pages):
+    def job(identity, name, result, count, failed_number=None, failed_name=None):
+        steps = [success(f"step {i}", number=i) for i in range(1, count + 1)]
+        if failed_number:
+            steps[failed_number - 1].update(name=failed_name, conclusion="failure")
+        return success(name, id=identity, conclusion=result, head_sha=UNDEPLOYED, head_branch="dev",
+                       run_attempt=1, steps=steps)
+
+    def history(run_id, workflow_id, path, event, result, created, updated, jobs):
+        pages[f"/actions/runs/{run_id}"] = dict(
+            id=run_id, workflow_id=workflow_id, run_attempt=1, path=".github/workflows/" + path,
+            head_sha=UNDEPLOYED, head_commit={"id": UNDEPLOYED}, head_branch="dev", event=event,
+            actor=dict(type="User", id=7), triggering_actor=dict(type="User", id=7),
+            repository={"full_name": gate.REPO}, head_repository={"full_name": gate.REPO},
+            status="completed", conclusion=result, created_at=created, updated_at=updated,
+        )
+        pages[f"/actions/runs/{run_id}/attempts/1/jobs?per_page=100"] = {
+            "total_count": len(jobs), "jobs": [dict(row, run_id=run_id) for row in jobs],
+        }
+
+    history(52769878476, 339062797, "platform-security.yml", "push", "failure",
+            "2026-12-30T14:27:04Z", "2026-12-30T14:35:21Z", [
+        job(163331647533, "status-start", "success", 3),
+        job(163331648068, "CI route classifier", "success", 10),
+        job(163331651165, "Authenticate internal baseline runtime proof", "skipped", 0),
+        job(163331854046, "Exact-source host-tools pin preflight", "success", 7),
+        job(163332007953, "Backend DB-free contours", "success", 12),
+        job(163332008023, "Backend PostgreSQL and Redis integration", "success", 13),
+        job(163332008073, "Security gates", "success", 8),
+        job(163332008076, "Conditional release runtime fixture", "success", 12),
+        job(163332008085, "Backend privileged ephemeral contour (recovery-first)", "success", 19),
+        job(163332008088, "Python quality", "success", 8),
+        job(163332008102, "Backend privileged ephemeral contour (remaining)", "success", 19),
+        job(163332008115, "web-quality", "success", 8),
+        job(163332008135, "Documentation consistency", "success", 5),
+        job(163332008146, "Migration scenarios", "success", 11),
+        job(163332008169, "Web hermetic build", "success", 11),
+        job(163332008176, "Backend privileged ephemeral contour (rollback-restore)", "success", 19),
+        job(163332008302, "Backend privileged ephemeral contour (recovery-second)", "success", 19),
+        job(163332008508, "Verification contract", "success", 13),
+        job(163332011602, "Trusted dev immutable release runtime", "skipped", 0),
+        job(163332444215, "Web hermetic smoke (desktop-mobile)", "failure", 13,
+            7, "Run exact smoke project pair on isolated runner"),
+        job(163332444274, "Web hermetic core", "success", 19),
+        job(163332444348, "Web hermetic smoke (wide-tablet)", "success", 13),
+        job(163335792839, "Web hermetic", "failure", 8,
+            4, "Require every Web build, core and smoke shard to succeed"),
+        job(163336341493, "Backend aggregate", "success", 8),
+        job(163336523497, "status-final", "failure", 6,
+            2, "Report platform security build result"),
+        job(163336650281, "Dispatch exact baseline proof finalizer", "skipped", 0),
+    ])
+    history(52771363421, 340729517, "platform-production-autodeploy.yml", "workflow_run", "skipped",
+            "2026-12-30T14:35:24Z", "2026-12-30T14:35:25Z", [
+        job(163336690582, "dispatch", "skipped", 0),
+        job(163336692406, "Wait for exact host-tools generation readiness", "skipped", 0),
+        job(163336692804, "Revalidate exact source and dispatch normal production child", "skipped", 0),
+        job(163336787866, "Verify exact source-bound restore-verified backup", "skipped", 0),
+    ])
 
 
 class Cloud:
@@ -405,7 +472,7 @@ class MaintenanceTests(unittest.TestCase):
         route = "14e3e046a5f84bd88b8b813221a01486"
         self.assertEqual((gate.DETACHED, gate.DETACHED_ROUTE), (old, route))
         self.assertEqual(gate.DETACHED_BINDING, "0ca449e9f48a406739c3891fd6a1e744e091928412090c560ab28614f3790bdb")
-        current = gate.Owner("52770000000", "1", NEXT.sha)
+        current = gate.Owner("52780000000", "1", NEXT.sha)
         controller = gate.Maintenance(current)
         worker = dict(id=old.script, etag="test", created_on="start", modified_on="end")
         self.cloud.scripts[old.script] = worker
@@ -417,6 +484,12 @@ class MaintenanceTests(unittest.TestCase):
                            GITHUB_RUN_ID=current.run, GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR=gate.BOT,
                            GITHUB_TRIGGERING_ACTOR=gate.BOT, DEPLOY_MODE="deploy")
         pages = historical_pages(old, current, fingerprint)
+        security = pages["/actions/runs/52769878476"]
+        jobs = pages["/actions/runs/52769878476/attempts/1/jobs?per_page=100"]
+        smoke = next(row for row in jobs["jobs"] if row["id"] == 163332444215)
+        auto = pages["/actions/runs/52771363421"]
+        skipped = pages["/actions/runs/52771363421/attempts/1/jobs?per_page=100"]["jobs"]
+        absent = pages[f"/actions/workflows/platform-production-deploy.yml/runs?head_sha={UNDEPLOYED}&per_page=100"]
         parent_jobs = pages["/actions/runs/52761478994/attempts/1/jobs?per_page=100"]["jobs"]
         confirm, sequence, reopen = pages["/actions/runs/52763387658/attempts/1/jobs?per_page=100"]["jobs"]
         deployments = pages["/actions/workflows/platform-production-deploy.yml/runs"
@@ -440,6 +513,25 @@ class MaintenanceTests(unittest.TestCase):
                 (pages["/actions/runs/52761478994"], {"conclusion": "failure"}),
                 (pages["/git/ref/heads/dev"]["object"], {"sha": old.sha}),
                 (pages["/git/commits/" + current.sha], {"parents": [{"sha": OWNER.sha}]}),
+                (pages["/git/commits/" + current.sha], {"parents": [{"sha": old.sha}]}),
+                (pages["/git/commits/" + current.sha], {"parents": [{"sha": UNDEPLOYED}, {"sha": old.sha}]}),
+                (pages["/git/commits/" + UNDEPLOYED], {"parents": [{"sha": old.sha}, {"sha": OWNER.sha}]}),
+                (pages["/git/commits/" + UNDEPLOYED], {"parents": [{"sha": OWNER.sha}]}),
+                (security, {"run_attempt": 2}), (security, {"head_sha": old.sha}), (security, {"event": "pull_request"}),
+                (security, {"head_branch": "other"}), (security, {"conclusion": "success"}),
+                (security["triggering_actor"], {"type": "Bot"}), (security["head_repository"], {"full_name": "other"}),
+                (jobs, {"jobs": jobs["jobs"][:-1], "total_count": 25}),
+                (jobs, {"jobs": [smoke, *jobs["jobs"][1:]]}),
+                (jobs["jobs"][0], {"head_sha": old.sha}), (smoke, {"status": "in_progress"}),
+                (smoke, {"id": 0}), (smoke, {"conclusion": "success"}),
+                (smoke["steps"][6], {"conclusion": "skipped"}), (smoke["steps"][6], {"number": 8}),
+                (smoke["steps"][6], {"name": "other"}), (smoke["steps"][0], {"conclusion": "failure"}),
+                (auto, {"workflow_id": 0}), (auto, {"event": "workflow_dispatch"}), (auto, {"conclusion": "failure"}),
+                (auto["actor"], {"id": 8}), (auto, {"created_at": security["created_at"]}),
+                (skipped[0], {"conclusion": "success"}), (skipped[1], {"steps": [success("unexpected")]}),
+                (skipped[2], {"run_attempt": 2}), (skipped[3], {"name": "other"}),
+                (absent, {"total_count": 1}), (absent, {"total_count": False}),
+                (absent, {"workflow_runs": [dict(id=1)]}),
                 (deployments, {"total_count": 2}), (deployments["workflow_runs"][0], {"id": 0}),
                 (os.environ, {"GITHUB_ACTOR": "foreign"}), (os.environ, {"DEPLOY_MODE": "baseline-reconcile"}),
             ):
@@ -472,7 +564,7 @@ class MaintenanceTests(unittest.TestCase):
             ), self.assertRaises(gate.Refusal):
                 controller.activate()
             with mock.patch.dict(deployments, total_count=2, workflow_runs=[
-                *deployments["workflow_runs"], dict(deployments["workflow_runs"][0], id=52770000001),
+                *deployments["workflow_runs"], dict(deployments["workflow_runs"][0], id=52780000001),
             ]), self.assertRaises(gate.Refusal):
                 controller.activate()
             self.assertEqual(self.cloud.writes, [("DELETE", detached_path)])

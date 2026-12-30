@@ -214,14 +214,23 @@ following evidence for the same source.
 
 #### Single detached Worker recovery
 
-Only the first automatic `mode=deploy` on the direct, single-parent successor
-of `e75cedce526ce1ad30ae99677f09bc998324b910` may finish this removal.
-Require that successor at `dev`, one deployment dispatch on its exact SHA,
-attempt 1, the bot caller and successful candidate acceptance. The controller
-checks these authenticated records before any repair.
+Only the first automatic `mode=deploy` on the single-parent successor of
+`fc70d027c5f43616560b17449e48ffc23c489ff5` may finish this removal. Require
+that successor at `dev`, one deployment dispatch on its exact SHA, attempt 1,
+the bot caller and successful candidate acceptance. The sole parent of
+`fc70d027` must be `e75cedce526ce1ad30ae99677f09bc998324b910`.
+
+For `fc70d027`, verify the exact completed Security push and subsequent
+`workflow_run` on `dev`. Require the same user identity for both runs and
+their triggers. Check the production deployment workflow across all events
+and branches with
+`gh api 'repos/StrayForest/old_sparky/actions/workflows/platform-production-deploy.yml/runs?head_sha=fc70d027c5f43616560b17449e48ffc23c489ff5&per_page=100' --jq '[.total_count, (.workflow_runs | length)]'`.
+Require `[0,0]` and all of the following authenticated evidence before repair.
 
 | Evidence | Required result |
 | --- | --- |
+| Security `52769878476/1` | 26 jobs, with failures only at desktop-mobile smoke step 7, Web hermetic step 4 and status-final step 2 |
+| AUTO `52771363421/1` | Skipped, with all four jobs skipped and no steps |
 | Deployment `52761478994/1` | Success, activation job `163306424154` and authorized handoff |
 | Sequencer `52763387658/1` | Confirmation `163309593136` and sequence `163309741654` successful, including cleanup |
 | Public `52763501244/1` and UserQA `52764270256/1` | Both successful, with no pending QA |

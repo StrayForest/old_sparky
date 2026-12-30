@@ -1,7 +1,7 @@
 "use client";
 
 import { Calendar, ChevronDown, ListFilter, RefreshCcw, Search, Star } from "lucide-react";
-import type { ChangeEvent } from "react";
+import { useEffect, useState, type ChangeEvent } from "react";
 import { useI18n } from "@/components/i18n-provider";
 import { TournamentInviteClaim } from "@/components/tournaments/tournament-invite-claim";
 import { ranks, tournamentStatuses } from "@/lib/tournament-model";
@@ -30,6 +30,12 @@ type TournamentFiltersProps = {
 
 export function TournamentFilters({ value, onChange, onReset }: TournamentFiltersProps) {
   const { enumLabel, t } = useI18n();
+  const [ready, setReady] = useState(false);
+
+  // Early native edits would leave the server-rendered cards out of sync.
+  useEffect(() => {
+    setReady(true);
+  }, []);
 
   function update(next: Partial<TournamentFiltersValue>) {
     onChange({ ...value, ...next });
@@ -58,6 +64,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
             <input
               className="filter-input"
               data-testid="tournament-search-filter"
+              disabled={!ready}
               maxLength={120}
               value={value.search}
               onChange={(event) => update({ search: event.target.value })}
@@ -72,6 +79,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
           <select
             className={value.status === "all" ? "filter-select" : "filter-select changed"}
             data-testid="status-filter"
+            disabled={!ready}
             value={value.status}
             onChange={(event) => updateSelect(event, { status: event.target.value as TournamentStatus | "all" })}
             aria-label={t("tournaments.statusFilter")}
@@ -90,6 +98,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
           <select
             className={value.rank === "all" ? "filter-select" : "filter-select changed"}
             data-testid="rank-filter"
+            disabled={!ready}
             value={value.rank}
             onChange={(event) => updateSelect(event, { rank: event.target.value })}
             aria-label={t("tournaments.rankFilterShort")}
@@ -106,6 +115,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
           <select
             className={value.scope === "all" ? "filter-select" : "filter-select changed"}
             data-testid="tournament-scope-filter"
+            disabled={!ready}
             value={value.scope}
             onChange={(event) => updateSelect(event, { scope: event.target.value as TournamentScope })}
             aria-label={t("tournament.scopeFilter")}
@@ -121,6 +131,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
         aria-label={t("tournaments.dateSortAria")}
         className={value.dateSort === "none" ? "filter-control date-sort-button" : "filter-control date-sort-button active"}
         data-testid="date-sort-filter"
+        disabled={!ready}
         type="button"
         onClick={(event) => {
           update({ dateSort: nextDateSort(value.dateSort) });
@@ -132,7 +143,7 @@ export function TournamentFilters({ value, onChange, onReset }: TournamentFilter
           <span>{dateSortLabel}</span>
         </span>
       </button>
-      <button className="reset-area" type="button" onClick={onReset}>
+      <button className="reset-area" type="button" disabled={!ready} onClick={onReset}>
         <RefreshCcw size={18} aria-hidden="true" />
         {t("tournaments.resetFilters")}
       </button>

@@ -137,6 +137,42 @@ class Owner:
 DETACHED = Owner("52761478994", "1", "e75cedce526ce1ad30ae99677f09bc998324b910")
 DETACHED_ROUTE = "14e3e046a5f84bd88b8b813221a01486"
 DETACHED_BINDING = "0ca449e9f48a406739c3891fd6a1e744e091928412090c560ab28614f3790bdb"
+UNDEPLOYED = "fc70d027c5f43616560b17449e48ffc23c489ff5"
+# Exact job IDs, names, conclusions and step counts on the undeployed commit.
+SECURITY_JOBS = [
+    (163331647533, "status-start", "success", 3),
+    (163331648068, "CI route classifier", "success", 10),
+    (163331651165, "Authenticate internal baseline runtime proof", "skipped", 0),
+    (163331854046, "Exact-source host-tools pin preflight", "success", 7),
+    (163332007953, "Backend DB-free contours", "success", 12),
+    (163332008023, "Backend PostgreSQL and Redis integration", "success", 13),
+    (163332008073, "Security gates", "success", 8),
+    (163332008076, "Conditional release runtime fixture", "success", 12),
+    (163332008085, "Backend privileged ephemeral contour (recovery-first)", "success", 19),
+    (163332008088, "Python quality", "success", 8),
+    (163332008102, "Backend privileged ephemeral contour (remaining)", "success", 19),
+    (163332008115, "web-quality", "success", 8),
+    (163332008135, "Documentation consistency", "success", 5),
+    (163332008146, "Migration scenarios", "success", 11),
+    (163332008169, "Web hermetic build", "success", 11),
+    (163332008176, "Backend privileged ephemeral contour (rollback-restore)", "success", 19),
+    (163332008302, "Backend privileged ephemeral contour (recovery-second)", "success", 19),
+    (163332008508, "Verification contract", "success", 13),
+    (163332011602, "Trusted dev immutable release runtime", "skipped", 0),
+    (163332444215, "Web hermetic smoke (desktop-mobile)", "failure", 13),
+    (163332444274, "Web hermetic core", "success", 19),
+    (163332444348, "Web hermetic smoke (wide-tablet)", "success", 13),
+    (163335792839, "Web hermetic", "failure", 8),
+    (163336341493, "Backend aggregate", "success", 8),
+    (163336523497, "status-final", "failure", 6),
+    (163336650281, "Dispatch exact baseline proof finalizer", "skipped", 0),
+]
+AUTO_JOBS = [
+    (163336690582, "dispatch", "skipped", 0),
+    (163336692406, "Wait for exact host-tools generation readiness", "skipped", 0),
+    (163336692804, "Revalidate exact source and dispatch normal production child", "skipped", 0),
+    (163336787866, "Verify exact source-bound restore-verified backup", "skipped", 0),
+]
 
 
 def actions_run(owner, path, *, parent=False):
@@ -420,13 +456,59 @@ def require_detached_history():
     require_terminal_qa(DETACHED, parent)
 
 
+def require_undeployed_parent():
+    # These are two frozen observations on the same push. The Actions run
+    # endpoint does not expose a workflow_run parent ID.
+    actor_id = None
+    failures = []
+    for run_id, workflow_id, path, event, result, created, updated in (
+        ("52769878476", 339062797, "platform-security.yml", "push", "failure",
+         "2026-12-30T14:27:04Z", "2026-12-30T14:35:21Z"),
+        ("52771363421", 340729517, "platform-production-autodeploy.yml", "workflow_run", "skipped",
+         "2026-12-30T14:35:24Z", "2026-12-30T14:35:25Z"),
+    ):
+        run = github("/actions/runs/" + run_id)
+        require(run["id"] == int(run_id) and run["workflow_id"] == workflow_id
+                and type(run["run_attempt"]) is int and run["run_attempt"] == 1
+                and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
+                and run["path"] == ".github/workflows/" + path and run["event"] == event
+                and run["head_sha"] == run["head_commit"]["id"] == UNDEPLOYED and run["head_branch"] == "dev"
+                and run["status"] == "completed" and run["conclusion"] == result
+                and run["created_at"] == created and run["updated_at"] == updated, "wrong undeployed run")
+        for actor in (run["actor"], run["triggering_actor"]):
+            require(actor["type"] == "User" and type(actor["id"]) is int and actor["id"] > 0
+                    and actor_id in (None, actor["id"]), "wrong undeployed actor")
+            actor_id = actor["id"]
+        jobs = inventory(Owner(run_id, "1", UNDEPLOYED))
+        require(all(job["status"] == "completed" and job["head_branch"] == "dev" and isinstance(job["steps"], list)
+                    for job in jobs), "incomplete undeployed jobs")
+        for job in jobs:
+            for step in job["steps"]:
+                require(step["status"] == "completed" and step["conclusion"] in ("success", "skipped", "failure"),
+                        "incomplete undeployed step")
+                if step["conclusion"] == "failure":
+                    failures.append((job["id"], step["number"], step["name"]))
+        observed = sorted((job["id"], job["name"], job["conclusion"], len(job["steps"])) for job in jobs)
+        require(observed == (SECURITY_JOBS if event == "push" else AUTO_JOBS), "changed undeployed job inventory")
+    require(sorted(failures) == [
+        (163332444215, 7, "Run exact smoke project pair on isolated runner"),
+        (163335792839, 4, "Require every Web build, core and smoke shard to succeed"),
+        (163336523497, 2, "Report platform security build result"),
+    ], "wrong Security failure")
+    page = github(f"/actions/workflows/platform-production-deploy.yml/runs?head_sha={UNDEPLOYED}&per_page=100")
+    require(type(page["total_count"]) is int and page["total_count"] == 0 and page["workflow_runs"] == [],
+            "intervening deployment cannot be excluded")
+
+
 def require_first_successor(owner):
     # A rerun, a second dispatch or a later commit must never retry an uncertain DELETE.
-    require(owner.attempt == "1" and int(owner.run) > int(DETACHED.run) and os.environ["DEPLOY_MODE"] == "deploy",
+    require(owner.attempt == "1" and int(owner.run) > 52771363421 and os.environ["DEPLOY_MODE"] == "deploy",
             "not the first deployment")
-    commit = github("/git/commits/" + owner.sha)
-    require(commit["sha"] == owner.sha and [item["sha"] for item in commit["parents"]] == [DETACHED.sha],
-            "not the immediate successor")
+    for sha, parent in ((owner.sha, UNDEPLOYED), (UNDEPLOYED, DETACHED.sha)):
+        commit = github("/git/commits/" + sha)
+        require(commit["sha"] == sha and [item["sha"] for item in commit["parents"]] == [parent],
+                "not the immediate successor")
+    require_undeployed_parent()
     page = github("/actions/workflows/platform-production-deploy.yml/runs"
                   f"?head_sha={owner.sha}&branch=dev&event=workflow_dispatch&per_page=100")
     runs = page["workflow_runs"]

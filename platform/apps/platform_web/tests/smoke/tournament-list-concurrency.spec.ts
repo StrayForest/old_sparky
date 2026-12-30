@@ -26,6 +26,30 @@ function pagedHeaders(limit = 9) {
   };
 }
 
+test("catalog cards are readable but filters stay disabled until hydration", async ({ page }) => {
+  // Allow the inline stream bootstrap to reveal the cards before React loads.
+  let releaseScripts!: () => void;
+  const scriptsReady = new Promise<void>((resolve) => { releaseScripts = resolve; });
+  await page.route((url) => url.pathname.startsWith("/_next/static/") && url.pathname.endsWith(".js"), async (route) => {
+    await scriptsReady;
+    await route.continue();
+  });
+  const status = page.getByTestId("status-filter");
+  try {
+    await page.goto("/tournaments", { waitUntil: "commit" });
+    await expect(page.getByTestId("tournament-card").first()).toBeVisible();
+    await expect(page.getByTestId("tournament-search-filter")).toBeDisabled();
+    await expect(status).toBeDisabled();
+    await expect(page.getByTestId("rank-filter")).toBeDisabled();
+    await expect(page.getByTestId("tournament-scope-filter")).toBeDisabled();
+    await expect(page.getByTestId("date-sort-filter")).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Сбросить" })).toBeDisabled();
+  } finally {
+    releaseScripts();
+  }
+  await expect(status).toBeEnabled();
+});
+
 test("tournament list reuses the server-rendered first page without a duplicate browser fetch", async ({ page }) => {
   const browserTournamentRequests: string[] = [];
   page.on("request", (request) => {
@@ -37,6 +61,7 @@ test("tournament list reuses the server-rendered first page without a duplicate 
 
   await page.goto("/tournaments");
   await expect(page.getByTestId("tournament-card").first()).toBeVisible();
+  await expect(page.getByTestId("status-filter")).toBeEnabled();
 
   expect(browserTournamentRequests).toEqual([]);
 });
