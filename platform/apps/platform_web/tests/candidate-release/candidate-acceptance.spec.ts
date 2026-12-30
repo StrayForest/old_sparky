@@ -20,6 +20,7 @@ import path from "node:path";
 
 const origin = requiredEnv("PLATFORM_CANDIDATE_ORIGIN");
 const sourceSha = requiredEnv("PLATFORM_CANDIDATE_SOURCE_SHA");
+const patchCandidate = { role: requiredEnv("PLATFORM_CANDIDATE_ROLE"), sourceSha };
 // The authenticated runner sets this legacy flag only for the exact baseline.
 const usesLegacyBaselineCsp = sourceSha === "313b4f702248f8d320fb0f47cb156c45ff048826"
   && process.env.PLATFORM_CANDIDATE_ROLE === "baseline"
@@ -2529,6 +2530,8 @@ async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promis
       section.change_groups ?? [],
       section.change_headings ?? [],
       section.change_lists ?? [],
+      3,
+      patchCandidate,
     );
     const abilities = rendered.locator(".patch-ability");
     await expect(abilities).toHaveCount(section.abilities.length);
@@ -2567,6 +2570,7 @@ async function expectRenderedPublicPatch(page: Page, patch: PublicPatch): Promis
         ability.change_headings ?? [],
         ability.change_lists ?? [],
         4,
+        patchCandidate,
       );
     }
   }

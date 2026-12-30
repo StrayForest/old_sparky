@@ -3,7 +3,7 @@ import path from "node:path";
 import { expect, test } from "@playwright/test";
 import type { Locator } from "@playwright/test";
 import type { PlatformPatchAbilityStat, PlatformPatchDetail, PlatformPatchSection } from "../../lib/platform-types";
-import { expectRenderedPatchChangeList, patchAcceptanceIssues } from "../support/patch-acceptance";
+import { expectedPatchEndText, expectRenderedPatchChangeList, patchAcceptanceIssues } from "../support/patch-acceptance";
 
 const patchIds = [
   "1848664643342973",
@@ -116,6 +116,26 @@ async function expectStatLabelsKeepWords(locator: Locator) {
   ));
   expect(splitWords).toEqual([]);
 }
+
+test("patch punctuation matches the exact candidate archive and role", async ({ page }) => {
+  const sourceSha = "e75cedce526ce1ad30ae99677f09bc998324b910";
+  const label = "Хотфикс «Уличная потасовка»";
+  const source = `${label}:`;
+  for (const [candidate, expected] of [
+    [{ role: "baseline", sourceSha }, source],
+    [{ role: "target", sourceSha }, label],
+    [{ role: "baseline", sourceSha: `${sourceSha.slice(0, -1)}1` }, label],
+    [undefined, label],
+  ] as const) {
+    expect(expectedPatchEndText(source, candidate)).toBe(expected);
+    await page.setContent(
+      `<div id="section"><p class="patch-change-paragraph">${expected}</p></div>`
+      + `<div id="ability"><h4 class="patch-change-heading">${expected}</h4></div>`,
+    );
+    await expectRenderedPatchChangeList(page.locator("#section"), [source], [], [], [], 3, candidate);
+    await expectRenderedPatchChangeList(page.locator("#ability"), [source], [], [0], [], 4, candidate);
+  }
+});
 
 test("four parsed patch DTOs render correct hero and ability ownership at mobile and desktop widths", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop", "This renderer replay checks both widths in one Chromium run.");

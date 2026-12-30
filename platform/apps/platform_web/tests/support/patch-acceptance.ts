@@ -330,6 +330,19 @@ export function patchAcceptanceIssues(patch: PlatformPatchDetail): PatchAcceptan
 
 const steamPatchImagePattern = /^https:\/\/clan\.fastly\.steamstatic\.com\/images\/\d+\/[a-f0-9]{32,64}\.(?:avif|gif|jpe?g|png|webp)$/iu;
 
+type PatchCandidate = { role: string; sourceSha: string };
+
+// The candidate harness validates both the new UI and the immutable installed UI.
+export function expectedPatchEndText(source: string, candidate?: PatchCandidate): string {
+  if (candidate?.role === "baseline" && candidate.sourceSha === "e75cedce526ce1ad30ae99677f09bc998324b910") {
+    return source;
+  }
+  const text = source.trimEnd();
+  if (!text.endsWith(":") || /(?:^|\s)https?:\/\/\S+$/iu.test(text)) return source;
+  const label = text.slice(0, -1).trimEnd();
+  return label && !label.endsWith(":") ? label : source;
+}
+
 /** Assert patch rows preserve source order, owner scope and explicit group ranges. */
 export async function expectRenderedPatchChangeList(
   list: Locator,
@@ -338,18 +351,18 @@ export async function expectRenderedPatchChangeList(
   headings: number[] = [],
   lists: PlatformPatchChangeList[] = [],
   headingLevel: 3 | 4 = 3,
+  candidate?: PatchCandidate,
 ): Promise<void> {
   const rows = list.locator(":scope > :not(.patch-change-references)");
   const expectStandaloneText = async (row: Locator, index: number) => {
     const source = changes[index];
-    let expected = source;
-    if (index === changes.length - 1 && source.trimEnd().endsWith(":") && !/(?:^|\s)https?:\/\/\S+$/iu.test(source.trimEnd())) {
+    let expected = index === changes.length - 1 ? expectedPatchEndText(source, candidate) : source;
+    if (expected !== source) {
       const hasContinuation = await row.evaluate((element) => (
         element.nextElementSibling?.classList.contains("patch-change-references")
         || element.parentElement?.nextElementSibling?.classList.contains("patch-abilities")
       ));
-      const label = source.trimEnd().slice(0, -1).trimEnd();
-      if (!hasContinuation && label && !label.endsWith(":")) expected = label;
+      if (hasContinuation) expected = source;
     }
     await expect(row).toHaveText(expected);
   };
