@@ -3,10 +3,12 @@
 import {
   createContext,
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState
 } from "react";
 import { registerPlatformUnauthorizedHandler } from "@/lib/auth-session-signal";
@@ -17,10 +19,16 @@ export type AuthStatus = "authenticated" | "anonymous" | "unavailable";
 
 type AuthUserPatch = Partial<PlatformUser> | ((user: PlatformUser) => PlatformUser);
 
+type LogoutGuard = {
+  settleEdits: () => Promise<boolean>;
+  setLeaving: (value: boolean) => void;
+};
+
 type AuthContextValue = {
   status: AuthStatus;
   user: PlatformUser | null;
   clearUser: () => void;
+  logoutGuard: RefObject<LogoutGuard | null>;
   refreshUser: () => Promise<void>;
   setUser: (user: PlatformUser | null) => void;
   updateUser: (userId: string, patch: AuthUserPatch) => void;
@@ -85,6 +93,7 @@ export function AuthProvider({
   // newer login/logout/profile mutation to a loading or anonymous state.
   const [user, setUser] = useState<PlatformUser | null>(initialUser);
   const [status, setStatus] = useState<AuthStatus>(initialStatus);
+  const logoutGuard = useRef<LogoutGuard | null>(null);
   const [{ replaceUser, refreshUser, cancelRefresh }] = useState(
     () => createAuthSessionActions(setUser, setStatus)
   );
@@ -105,7 +114,7 @@ export function AuthProvider({
     };
   }, [cancelRefresh, clearUser]);
   const value = useMemo(
-    () => ({ status, user, clearUser, refreshUser, setUser: replaceUser, updateUser }),
+    () => ({ status, user, clearUser, logoutGuard, refreshUser, setUser: replaceUser, updateUser }),
     [clearUser, refreshUser, replaceUser, status, updateUser, user]
   );
 

@@ -114,6 +114,10 @@ test("profile instructions expand independently and link to settings without edi
   const panel = page.getByRole("tabpanel", { name: "Инструкции" });
   const headings = panel.locator("summary");
   await expect(headings).toHaveText(["Игровые данные", "Капитан", "Личные данные", "Замена"]);
+  await expect(panel.locator("details[open]")).toHaveCount(0);
+  const tabSize = await tab.evaluate((element) => getComputedStyle(element).fontSize);
+  await expect(headings.first()).toHaveCSS("font-size", tabSize);
+  await headings.first().click();
   await expect(panel.getByText(/в момент завершения этапа «Подтверждение участия» на странице турнира\./)).toBeVisible();
   await headings.nth(1).press("Enter");
   await headings.nth(2).click();
@@ -122,26 +126,41 @@ test("profile instructions expand independently and link to settings without edi
   await expect(panel.locator("p > strong")).toHaveText([
     /Данные игрока фиксируются/,
     "Система автоматически назначает капитана каждой команды.",
-    /на первом месте будет баланс команд$/,
-    "Ради соблюдения баланса не все пожелания могут быть соблюдены",
+    /с учётом пожеланий капитанов, но на первом месте будет баланс команд\.$/,
+    "Ради соблюдения баланса не все пожелания могут быть соблюдены.",
     "Каждая команда автоматически получает одного запасного игрока.",
   ]);
   await expect(panel.locator("p > em")).toHaveText([
     "Держите игровые данные актуальными.",
     "Даже при пониженной вероятности вы можете стать капитаном.",
   ]);
-  await expect(panel.getByText(/задаст случайное название для команды$/)).toBeVisible();
+  await expect(panel.getByText(/с учётом его пожеланий\.$/)).toBeVisible();
+  await expect(panel.getByText(/задаст случайное название для команды\.$/)).toBeVisible();
   await expect(panel.getByText("Других замен не предусмотрено.", { exact: true })).toBeVisible();
   await headings.first().click();
   await expect(panel.locator("details[open]")).toHaveCount(3);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.getByRole("tab", { name: "Капитан" }).click();
+  await tab.click();
+  await expect(panel.locator("details[open]")).toHaveCount(0);
 
-  for (const [label, id] of [["Игровые данные", "tournament"], ["Капитан", "captain"], ["Личные данные", "personal"]]) {
-    await panel.getByRole("button", { name: label }).click();
+  const jumps = [
+    { text: "можно повысить", label: "Игровые данные", id: "tournament", section: 1 },
+    { text: "укажите пожелания", label: "Капитан", id: "captain", section: 1 },
+    { text: "Если данные", label: "Капитан", id: "captain", section: 1 },
+    { text: "укажите Discord", label: "Личные данные", id: "personal", section: 2 },
+  ];
+  for (const { text, label, id, section } of jumps) {
+    const shortcut = panel.locator("p").filter({ hasText: text }).getByRole("button", { name: label });
+    await headings.nth(section).click();
+    await expect(shortcut.locator("svg")).toBeVisible();
+    await expect(shortcut).toHaveCSS("font-weight", "700");
+    await shortcut.click();
     await expect(page).toHaveURL("/profile/me?tab=" + id);
     await expect(page.getByRole("tab", { name: label })).toBeFocused();
     await page.goBack();
     await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expect(panel.locator("details[open]")).toHaveCount(0);
   }
   expect(writes).toEqual([]);
 });
@@ -204,11 +223,25 @@ test("stored captain priority is visible after SSR and tab URL stays shareable",
   await expect(
     page.getByTestId("profile-pill-повысить")
   ).toHaveClass(/active/);
+  const roles = await page.locator(".role-options").boundingBox();
+  const priority = await page.getByRole("group", { name: "Вероятность стать капитаном" }).boundingBox();
+  expect(priority!.y).toBeGreaterThan(roles!.y + roles!.height);
+  const selectedRank = page.locator(".profile-league [aria-pressed=true]");
+  await expect(selectedRank).toHaveCSS("border-top-width", "0px");
+  await expect(selectedRank).toHaveCSS("box-shadow", "none");
 
   await page.getByRole("tab", { name: "Капитан" }).click();
   await expect(page).toHaveURL(/[?&]tab=captain(?:&|$)/);
   await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect(page).toHaveURL(/[?&]tab=account(?:&|$)/);
+  await page.getByRole("button", { name: "Меню профиля" }).click();
+  await page.getByRole("menuitem", { name: "Профиль игрока" }).click();
+  await expect(page).toHaveURL("/profile/me");
+  await expect(page.getByRole("tab", { name: "Игровые данные" })).toHaveAttribute("aria-selected", "true");
+  await page.goBack();
+  await expect(page.getByRole("tab", { name: "Безопасность" })).toHaveAttribute("aria-selected", "true");
+  await page.goForward();
+  await expect(page.getByRole("tab", { name: "Игровые данные" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("profile tabs mount lazily and share the security config request", async ({
@@ -279,16 +312,30 @@ test("captain saves only valid atomic snapshots and keeps collapsed roles and po
   // The mock adds a forward-compatible catalog entry to the 44 bundled names.
   await expect(page.locator(".profile-heroes .profile-portraits button")).toHaveCount(45);
   await expect(page.getByRole("button", { name: "Source New Hero" })).toBeVisible();
+  const selectedHero = page.locator(".profile-heroes .profile-portraits [aria-pressed=true]").first();
+  await expect(selectedHero).toHaveCSS("border-top-width", "0px");
+  await expect(selectedHero.locator("svg")).toBeVisible();
   await page.getByRole("tab", { name: "Капитан" }).click();
   expect(requestBodies).toHaveLength(0);
   const slot = page.locator(".profile-teammate").first();
   await slot.getByRole("button", { name: "Carry", exact: true }).click();
   await slot.getByRole("button", { name: "Support", exact: true }).click();
+  await expect(toggle).toHaveCSS("background-image", /linear-gradient/);
+  await expect(toggle).toHaveCSS("border-left-width", "0px");
+  await expect(toggle).toHaveCSS("box-shadow", "none");
+  await expect(slot.locator("#profile-dream-slot-1")).toHaveCSS("background-image", "none");
+  for (const control of [slot.locator(".creation-inline"), slot.getByRole("button", { name: "Carry", exact: true }),
+    page.getByTestId("profile-dream-slot-1-hero-abrams")]) {
+    await expect(control).toHaveCSS("border-top-width", "0px");
+    await expect(control).toHaveCSS("box-shadow", "none");
+  }
   for (const hero of ["apollo", "bebop", "billy", "calico"]) {
     await page.getByTestId("profile-dream-slot-1-hero-" + hero).click();
   }
   await expect(page.getByTestId("profile-dream-slot-1-hero-dynamo")).toBeDisabled();
   await toggle.click();
+  await page.mouse.move(0, 0);
+  await expect(toggle).toHaveCSS("background-image", "none");
   await expect(toggle).toContainText("Carry · Support");
   await expect(toggle.locator("img")).toHaveCount(5);
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -300,6 +347,10 @@ test("captain saves only valid atomic snapshots and keeps collapsed roles and po
     desired_heroes: ["Abrams", "Apollo", "Bebop", "Billy", "Calico"],
   });
   expect(requestBodies.every((body) => body.slots[0].allowed_roles.length > 0)).toBe(true);
+  const reserve = page.getByTestId("profile-dream-slot-6-heroes-toggle");
+  await reserve.click();
+  await expect(reserve).toHaveCSS("background-image", /linear-gradient/);
+  await expect(reserve).toHaveCSS("border-left-width", "0px");
 });
 
 test("profile autosave coalesces changes and serializes the latest draft through a stale response", async ({ page }) => {
@@ -358,8 +409,8 @@ test("logout drains the current profile write and the latest draft in order", as
   await page.getByTestId("profile-pill-phantom").click();
   await expect.poll(() => calls.length).toBe(1);
   await page.getByTestId("profile-pill-oracle").click();
-  await page.getByRole("tab", { name: "Безопасность" }).click();
   expect(await warns()).toBe(true);
+  await page.getByRole("button", { name: "Меню профиля" }).click();
   await page.getByTestId("profile-logout-button").click();
   await expect(page.getByTestId("profile-logout-button")).toBeDisabled();
   expect(calls).toEqual(["Phantom u_lisalexy"]);
@@ -380,12 +431,12 @@ test("rejected owner keeps changes unsaved until intentional sign-out", async ({
   });
   await page.goto("/profile/me?tab=personal");
   await page.getByRole("switch", { name: "Discord" }).click();
-  await page.getByRole("tab", { name: "Безопасность" }).click();
+  await page.getByRole("button", { name: "Меню профиля" }).click();
   await page.getByTestId("profile-logout-button").click();
   await expect(page.getByTestId("profile-personal-validation")).toContainText("Аккаунт изменился");
   expect(await page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
   expect(logoutCount).toBe(0);
-  await page.getByRole("button", { name: "Выйти без сохранения" }).click();
+  await page.getByRole("menuitem", { name: "Выйти без сохранения" }).click();
   await expect(page).toHaveURL(/\/$/u);
   expect(logoutCount).toBe(1);
 });

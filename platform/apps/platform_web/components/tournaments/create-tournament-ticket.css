@@ -4,7 +4,6 @@
   --banner-height: 100px;
   --ticket-accent: var(--ui-primary-bright);
   --muted: #aab6cb;
-  --ticket-rule: #a78bfa70;
   --ticket-time: #c4a4fd;
   --tile: 8px 6px;
   width: min(100%, 520px);
@@ -20,14 +19,11 @@
   --stub: 60px;
   --inset: 23px;
   --notch: 11px;
-  --ticket-edge: #5f5a7b;
   --split: calc(100% - var(--stub) - 1px);
   mask:
     radial-gradient(circle at 0 var(--split), transparent calc(var(--notch) - .55px), black calc(var(--notch) + .4px)),
     radial-gradient(circle at 100% var(--split), transparent calc(var(--notch) - .55px), black calc(var(--notch) + .4px));
   mask-composite: intersect;
-  border: 1px solid var(--ticket-edge);
-  border-block-color: transparent;
   position: relative;
   overflow: hidden;
   background: var(--bg-card);
@@ -36,17 +32,6 @@
   font-size: 14px;
   letter-spacing: -.012em;
   font-variant-numeric: tabular-nums;
-}
-
-.tk-card::before,
-.tk-card::after {
-  content: "";
-  position: absolute;
-  pointer-events: none;
-  z-index: 4;
-  inset-inline: -1px;
-  height: 6px;
-  background: conic-gradient(at 50% 1.5px, var(--ticket-edge) 140deg, transparent 142deg 218deg, var(--ticket-edge) 220deg) top / var(--tile) round no-repeat;
 }
 
 .tk-face {
@@ -77,8 +62,6 @@
 .tk-timer svg, .tk-teams svg { stroke-width: 1.75; }
 .tk-registration progress::-webkit-progress-bar { background: #434864; }
 
-.tk-card::before { top: -1px; }
-.tk-card::after { bottom: -1px; transform: scaleY(-1); }
 .tk-card :where(h3,b) { margin: 0; font-weight: 700; }
 .tk-card .tk-cover {
   height: var(--banner-height);
@@ -120,8 +103,6 @@
   gap: 13px;
   padding: 0 12px 1px;
   background: linear-gradient(90deg,rgba(5,8,19, .96),rgba(16,12,34, .9) 50%,rgba(5,8,19, .96));
-  border-top: 1px solid var(--ticket-rule);
-  box-shadow: inset 0 2px 0 #06071680;
   color: var(--ui-text);
   font-size: 13px;
   font-weight: 700;
@@ -151,7 +132,6 @@
   justify-content: space-between;
   gap: 11px;
   background: linear-gradient(100deg,#8b5cf610,transparent 38% 72%,#8b5cf608),linear-gradient(var(--bg-card-soft),var(--bg-card));
-  box-shadow: inset 0 1px var(--ui-border-strong);
 }
 .tk-ticket, .tk-totals {
   display: grid;
@@ -228,14 +208,8 @@
   text-align: center;
   line-height: 15px;
 }
-.tk-rt i { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; color: var(--ticket-accent); }
+.tk-rt i { display: flex; align-items: center; justify-content: flex-end; flex: 1; min-width: 0; color: var(--ticket-accent); }
 .tk-rt i:last-child { transform: rotate(180deg); }
-.tk-rt i::before {
-  content: "";
-  flex: 1;
-  height: 4px;
-  background: linear-gradient(to right,var(--ui-border),#a78bfaab) left center/100% 1px no-repeat;
-}
 .tk-badges { width: 100%; margin-top: 7px; gap: 3px; justify-content: space-between; }
 .tk-gem {
   display: block;
@@ -255,20 +229,7 @@
   right: 0;
   z-index: 2;
   pointer-events: none;
-  background: repeating-linear-gradient(90deg,#a78bfa91 0 5px,transparent 5px 10px) center/10px 1px repeat-x;
 }
-.tk-tear::before, .tk-tear::after {
-  content: "";
-  position: absolute;
-  top: 1px;
-  box-sizing: content-box;
-  width: calc(2 * var(--notch));
-  height: calc(2 * var(--notch));
-  border: 1px solid var(--ticket-edge);
-  border-radius: 50%;
-}
-.tk-tear::before { left: -1px; transform: translate(-50%,-50%); }
-.tk-tear::after { right: -1px; transform: translate(50%,-50%); }
 .tk-stub {
   background: linear-gradient(100deg,#151b30,#111628 60%,#1b1633);
   display: grid;

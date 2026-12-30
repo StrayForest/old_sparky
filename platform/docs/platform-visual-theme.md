@@ -50,12 +50,20 @@ registration and start countdowns in the card body.
 
 ## Player profile and tournament creation
 
+Keep the signed-in player's circular avatar at the right edge of the
+header. Align the [account menu](../apps/platform_web/components/layout/profile-menu.tsx)
+to that edge, pair each action with its icon and separate sign-out visually.
+Keep the Support heading visible below the sticky header on anchor navigation.
+
 Both editors use [EditorTabs](../apps/platform_web/components/editor/editor-tabs.tsx)
 and the [shared grid](../apps/platform_web/components/editor/editor-workspace.css)
 for keyboard navigation, section summaries, column widths, field labels and
 typography. Keep the center column unboxed. Align its first label with the
 preview heading. Tabs move above the editor below 1080 px and the preview
-follows it below 760 px.
+follows it below 760 px. Match the Instructions headings to the tab label
+size at every breakpoint. Use fills and checkmarks for selection in the
+gameplay and hero pickers, teammate controls and all five creation tabs.
+Keep controls unframed and keyboard focus visible.
 
 The [profile editor](../apps/platform_web/components/profile/editor/profile-editor.tsx)
 keeps the player card visible on desktop. Overlay the circular avatar,
@@ -68,20 +76,22 @@ used for invite codes. Empty and hidden contacts have no copy action.
 Keep subrank and hours side by side. Place pencils beside personal values
 and team name, selecting the existing text in place. Expand teammates and
 account security forms inline. Keep chosen roles and portraits visible when
-collapsed. The [profile editor rules](product-reference.md) define when
-edits are confirmed. Warn before leaving with pending or failed changes.
-Sign-out waits for queued edits and offers an explicit exit on failure or
-timeout.
+collapsed. While editing a teammate or reserve, apply the active tab's
+violet fade across the summary row only. Keep the accent bar exclusive
+to the tabs. Warn before leaving with pending or failed changes. The
+[profile editor rules](product-reference.md#account-and-access) define
+when edits are confirmed and how sign-out handles unsaved changes.
 
 The [creation form](../apps/platform_web/components/tournaments/create-tournament-form.tsx)
 keeps the preview and submit action persistent on desktop. The
 [ticket](../apps/platform_web/components/tournaments/create-tournament-ticket.tsx)
-owns its container queries. Align its top edge with the name input.
+owns its container queries. Keep its serrated edges and cutouts unframed.
+Align its top edge with the name input.
 
 A single clock drives both countdown buttons. Pause and resume apply to
 both. Crop the prepared profile image inside a circular frame and keep
 the decorative seal outside the clip. Align the two edge cutouts with
-the dashed horizontal line above the counters. Catalog cards keep their
+the top edge of the counter strip. Catalog cards keep their
 own layout and interaction.
 
 ## Home page geometry

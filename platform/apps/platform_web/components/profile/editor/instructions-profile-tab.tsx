@@ -21,7 +21,7 @@ export function InstructionsProfileTab({ onSelect }: { onSelect: (tab: ProfileTa
 
   return (
     <div className="profile-instructions">
-      <details open>
+      <details>
         <summary>{t("profile.tournament")}<ChevronDown size={19} aria-hidden="true" /></summary>
         <p><strong>{t("profile.instructions.deadline")}</strong></p>
         <p><em>{t("profile.instructions.reminder")}</em></p>
@@ -35,7 +35,7 @@ export function InstructionsProfileTab({ onSelect }: { onSelect: (tab: ProfileTa
         <p>{t("profile.instructions.section")} {shortcut("captain")} {t("profile.instructions.preferences")}</p>
         <p><strong>{t("profile.instructions.balance")}</strong></p>
         <p><strong>{t("profile.instructions.limits")}</strong></p>
-        <p>{t("profile.instructions.noPreferences")}</p>
+        <p>{t("profile.instructions.ifEmpty")} {shortcut("captain")} {t("profile.instructions.noPreferences")}</p>
       </details>
       <details>
         <summary>{t("profile.personal")}<ChevronDown size={19} aria-hidden="true" /></summary>

@@ -7,40 +7,44 @@
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  min-height: 48px;
+  min-height: 56px;
   color: var(--ui-text);
-  font-weight: 650;
+  font-size: var(--tab-size);
+  font-weight: 700;
+  letter-spacing: -.025em;
   cursor: pointer;
   list-style: none;
 }
 .profile-instructions summary::-webkit-details-marker { display: none; }
+.profile-instructions summary:hover { color: #cdb4ff; }
+.profile-instructions details[open] summary { margin-bottom: 5px; }
 .profile-instructions summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .profile-instructions summary svg { color: var(--dim); }
 .profile-instructions details[open] summary svg { transform: rotate(180deg); color: var(--accent); }
-.profile-instructions p { margin: 0 0 12px; color: var(--ui-text-soft); font-size: 15px; line-height: 1.55; }
+.profile-instructions p { margin: 0 0 12px; color: var(--ui-text-soft); font-size: 15px; line-height: 1.55; text-wrap: pretty; }
 .profile-instructions p:last-child { margin-bottom: 18px; }
 .profile-instructions strong { color: var(--ui-text); }
 .profile-instructions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: inline-block;
+  white-space: nowrap;
   padding: 0;
   border: 0;
   background: none;
   font: inherit;
-  font-weight: 600;
-  vertical-align: middle;
+  font-weight: 700;
+  vertical-align: baseline;
   color: var(--accent);
   cursor: pointer;
 }
-.profile-instructions button:hover { text-decoration: underline; }
-.profile-workspace :is(.profile-field,.profile-media,.profile-switches,.profile-save-status,.profile-teammate) button {
+.profile-instructions button svg { display: inline-block; vertical-align: -2px; margin-right: 4px; }
+.profile-instructions button:hover { text-decoration: underline; text-underline-offset: 3px; color: #d7c1ff; }
+.profile-workspace :is(.profile-field,.profile-media,.profile-switches,.profile-save-status) button, .profile-teammate > button {
   border: 0;
   background: none;
   color: var(--ui-text-soft);
   cursor: pointer;
 }
-.profile-workspace :is(.profile-field,.profile-media,.profile-switches,.profile-save-status,.profile-teammate) button:hover {
+.profile-workspace :is(.profile-field,.profile-media,.profile-switches,.profile-save-status) button:hover {
   color: var(--accent);
 }
 .profile-save-status {
@@ -61,8 +65,9 @@
 
 .creation-stage .profile-rank-name { color: var(--accent); font-weight: 600; }
 .profile-experience { display: grid; grid-template-columns: minmax(0,1.3fr) minmax(0,1fr); gap: 14px; }
-.profile-experience .creation-inline { height: 49px; }
-.profile-experience .creation-options { gap: 2px; }
+.profile-experience .creation-inline { height: 45px; }
+.profile-experience .creation-inline:hover { background: #abb0ef1c; }
+.profile-experience .creation-options { gap: 3px; }
 .profile-workspace .creation-stage .role-options {
   display: grid;
   grid-template-columns: .83fr 1.05fr .94fr 1.18fr;
@@ -74,8 +79,10 @@
 .profile-workspace .role-options [aria-pressed=true] svg { color: var(--accent); }
 .profile-workspace .lucide-arrow-up { color: #55dfae; }
 .profile-workspace .lucide-arrow-down { color: #ff8296; }
-.creation-stage .profile-league { gap: 1px; }
-.creation-stage .profile-league button { min-height: 48px; }
+.creation-stage .profile-league { gap: 4px; }
+.creation-stage .profile-league button { min-height: 56px; background: none; }
+.creation-stage .profile-league button[aria-pressed=true] { background: linear-gradient(0deg,#9368ff47,transparent); }
+.profile-league button:not(:hover,[aria-pressed=true]) img { opacity: .78; }
 .profile-league img { width: 100%; max-height: 52px; object-fit: contain; }
 .profile-hours { position: relative; }
 .profile-hours button { cursor: pointer; justify-content: space-between; padding-inline: 12px; }
@@ -84,8 +91,7 @@
   inset: calc(100% + 5px) 0 auto;
   z-index: 5;
   padding: 5px;
-  border: 1px solid var(--field-line);
-  background: var(--bg-input);
+  background: #161c30;
   box-shadow: 0 12px 26px #05091488;
 }
 .profile-hours [role=option] {
@@ -197,14 +203,14 @@
 }
 
 .profile-picker { margin-top: 12px; }
-.profile-picker .creation-inline { padding-left: 12px; }
+.profile-picker .creation-inline { padding-inline: 12px; color: #a6b0ca; }
 .profile-portraits, .profile-slots, .profile-card-heroes { display: grid; gap: 8px; grid-template-columns: repeat(3,minmax(0,1fr)); }
 .profile-portraits { grid-template-columns: repeat(auto-fill,minmax(68px,1fr)); margin-top: 12px; }
 .profile-slots { margin-bottom: 8px; }
-.profile-slots > div, .profile-card-heroes > div { position: relative; overflow: hidden; }
+.profile-slots > div, .profile-card-heroes > div { position: relative; }
 .profile-slots button, .profile-portraits button, .profile-card-heroes > div {
   position: relative;
-  border: 1px solid var(--muted-line);
+  border: 0;
   background: var(--bg-input);
   color: var(--dim);
   cursor: pointer;
@@ -214,7 +220,7 @@
 }
 .profile-slots button:first-child { aspect-ratio: 1.14; display: block; }
 .profile-portraits button { aspect-ratio: .74; }
-.profile-card-heroes > div { cursor: default; }
+.profile-card-heroes > div { cursor: default; border: 1px solid var(--muted-line); }
 .profile-slots button + button, .profile-portraits svg {
   position: absolute;
   top: 4px;
@@ -240,11 +246,14 @@
   text-align: center;
   overflow-wrap: anywhere;
 }
-.profile-portraits button:is([aria-pressed=true],:hover), .profile-slots button:is([aria-pressed=true],:hover) {
-  border-color: var(--accent);
-  outline: 1px solid var(--accent);
-  outline-offset: -2px;
-}
+.profile-portraits button:disabled { opacity: .64; }
+.profile-portraits button:not(:disabled):hover img, .profile-slots button:first-child:hover img { filter: brightness(1.16); }
+.profile-portraits .selected span { background: linear-gradient(transparent,#5b33a8d1); }
+.profile-slots button:first-child[aria-pressed=true] { background: #8050f036; }
+.profile-slots button:first-child[aria-pressed=true] span { background: linear-gradient(transparent,#672fccc9 60%,#531eb2); }
+.profile-slots button + button { background: #070b18c9; color: white; }
+.profile-slots button + button:hover { background: #b02d52; }
+#panel-captain > .profile-field { padding-block: 0; border: 0; }
 .profile-teammate { border-top: 1px solid var(--muted-line); }
 .profile-teammate > button {
   display: grid;
@@ -252,16 +261,24 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 12px 0;
+  min-height: 70px;
+  padding: 10px 8px 10px 13px;
+  scroll-margin-top: calc(var(--header-h) + 10px);
   text-align: left;
 }
+.profile-teammate > button[aria-expanded=false]:hover { background: linear-gradient(90deg,#929ac01a,transparent); }
+.profile-teammate > button[aria-expanded=true] { background: var(--active-row); color: #fbf9ff; }
+.profile-teammate > button[aria-expanded=true] small { color: #cdbdf2; }
+.profile-teammate > button[aria-expanded=true] > svg { color: #bf98ff; }
+.profile-teammate > button > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .profile-teammate small { display: block; margin-top: 4px; }
-.profile-teammate > div { padding: 4px 0 18px; }
+.profile-teammate > div { padding: 15px 0 22px; }
+.profile-teammate > [role=alert] { display: block; padding-top: 10px; }
+.profile-teammate .creation-caption small { margin-top: 0; }
 .profile-teammate .role-options { margin-bottom: 14px; }
 .profile-thumbnails { display: flex; gap: 3px; justify-content: end; }
-.profile-thumbnails span { width: min(18%,38px); aspect-ratio: .77; }
-.profile-workspace .profile-teammate .profile-portraits button { border: 1px solid var(--muted-line); }
-.profile-workspace .profile-teammate .profile-portraits button[aria-pressed=true] { border-color: var(--accent); }
+.profile-thumbnails span { width: min(18%,38px); min-width: 0; aspect-ratio: .77; }
+.profile-thumbnails img { display: block; }
 
 .profile-card {
   --inset: 17px;
@@ -369,6 +386,10 @@
   .profile-upload, .profile-media-actions button { padding-inline: 3px; gap: 6px; min-width: 30px; }
 }
 @container editor (max-width:476px) {
+  .creation-stage .profile-league { gap: 1px; }
+  .profile-teammate > button { gap: 6px; padding-right: 2px; }
+  .profile-teammate > button strong { font-size: 14px; }
+  .profile-teammate small { font-size: 12px; }
   .profile-workspace .creation-stage .role-options { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .creation-stage .profile-league button { min-height: 40px; }
   .profile-portraits { gap: 6px; grid-template-columns: repeat(auto-fill,minmax(62px,1fr)); }

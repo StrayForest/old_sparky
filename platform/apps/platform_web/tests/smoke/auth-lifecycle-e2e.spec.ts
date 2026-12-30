@@ -280,6 +280,7 @@ async function expectSessionStatus(context: BrowserContext, expectedStatus: numb
 
 async function profileLogout(page: Page, context: BrowserContext): Promise<void> {
   await page.goto("/profile/me?tab=account");
+  await page.getByRole("button", { name: "Меню профиля" }).click();
   await page.getByTestId("profile-logout-button").click();
   await expect(page).toHaveURL(`${WEB_ORIGIN}/`);
   await expectSessionStatus(context, 401);
@@ -408,6 +409,7 @@ test("auth lifecycle uses the real API, local mail capture, and strict verificat
           page.goto("/profile/me?tab=account")
         );
         await diagnosticSubstep("02-login-and-second-session", "logout-click", async () => {
+          await page.getByRole("button", { name: "Меню профиля" }).click();
           logoutButtonState = await readLogoutButtonState(page);
           await page.getByTestId("profile-logout-button").click();
         });

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { BookOpen, Crown, Gamepad2, MapPin, ShieldCheck, Swords, UserRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { EditorTabs } from "@/components/editor/editor-tabs";
@@ -26,7 +27,6 @@ import "./profile-editor.css";
 const icons = { tournament: Gamepad2, heroes: Swords, captain: Crown, personal: UserRound, account: ShieldCheck, instructions: BookOpen };
 
 type EditorProps = {
-  initialTab?: ProfileTabId;
   profile: PlayerProfile;
   captainPreference: CaptainPreference;
   dreamSlots: PlatformDeadlockDreamSlot[];
@@ -48,10 +48,10 @@ export function ProfileEditor(props: EditorProps) {
   return <EditorWorkspace key={user.id} {...props} />;
 }
 
-function EditorWorkspace({ initialTab = "tournament", profile, captainPreference, dreamSlots, heroOptions, steamAuthStatus }: EditorProps) {
+function EditorWorkspace({ profile, captainPreference, dreamSlots, heroOptions, steamAuthStatus }: EditorProps) {
   const { t } = useI18n();
-  const { updateUser } = useAuth();
-  const [active, setActive] = useState(initialTab);
+  const { logoutGuard, updateUser } = useAuth();
+  const active = parseProfileTab(useSearchParams().get("tab"));
   const [avatar, setAvatar] = useState<ProfileMedia>({ descriptor: profile.avatarMedia, fallbackUrl: profile.avatarUrl });
   const [banner, setBanner] = useState<ProfileMedia>({ descriptor: profile.bannerMedia, fallbackUrl: profile.bannerUrl, removed: profile.bannerRemoved });
   const [teamAvatar, setTeamAvatar] = useState<ProfileMedia>({ descriptor: profile.teamAvatarMedia ?? null });
@@ -107,15 +107,8 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
   const captain = useProfileAutosave({ teamName: profile.teamName, slots: dreamSlots },
     (next) => updateCaptainProfile(profile.id, next.teamName.trim(), next.slots));
 
-  useEffect(() => {
-    const pop = () => setActive(parseProfileTab(new URLSearchParams(location.search).get("tab")));
-    window.addEventListener("popstate", pop);
-    return () => window.removeEventListener("popstate", pop);
-  }, []);
-
   function selectTab(tab: ProfileTabId) {
     if (leaving || tab === active) return;
-    setActive(tab);
     const url = new URL(location.href);
     url.searchParams.set("tab", tab);
     window.history.pushState(null, "", url);
@@ -182,13 +175,20 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
     return () => window.removeEventListener("beforeunload", warn);
   }, [pending, issue, unsavedNickname, hasPreview]);
 
-  async function settleEdits() {
-    const results = await Promise.all(saves.map((save) => save.settle()));
-    return !hasPreview && !unsavedNickname && results.every(Boolean);
-  }
+  // The header persists across routes. Only the mounted editor can block logout.
+  useLayoutEffect(() => {
+    logoutGuard.current = {
+      setLeaving,
+      async settleEdits() {
+        const results = await Promise.all(saves.map((save) => save.settle()));
+        return !hasPreview && !unsavedNickname && results.every(Boolean);
+      },
+    };
+    return () => { logoutGuard.current = null; };
+  });
 
   return (
-    <div className="create-workspace profile-workspace">
+    <div className="create-workspace profile-workspace" inert={leaving}>
       <div className="workspace-fields">
         <EditorTabs label={t("dashboard.profileTabs")} sections={sections} section={active} setSection={selectTab} />
         <div className="creation-stage">
@@ -232,9 +232,8 @@ function EditorWorkspace({ initialTab = "tournament", profile, captainPreference
                   </div>
                 </div>
               </>}
-              {tab === "account" && active === tab && <AccountProfileTab handle={profile.handle} steamAuthStatus={steamAuthStatus}
-                settleEdits={settleEdits} setLeaving={setLeaving} />}
-              {tab === "instructions" && <InstructionsProfileTab onSelect={selectTab} />}
+              {tab === "account" && active === tab && <AccountProfileTab handle={profile.handle} steamAuthStatus={steamAuthStatus} />}
+              {tab === "instructions" && active === tab && <InstructionsProfileTab onSelect={selectTab} />}
             </section>
           ))}
           <div className="profile-save-status" role="status" data-testid="profile-save-status">

@@ -3,7 +3,6 @@ import { cookies } from "next/headers";
 import { Hero } from "@/components/layout/hero";
 import { ProfileAccessState } from "@/components/profile/profile-access-state";
 import { ProfileEditor } from "@/components/profile/editor/profile-editor";
-import { parseProfileTab } from "@/lib/profile-model";
 import {
   getServerProfileHeroOptions,
   getServerProfileBootstrap,
@@ -18,9 +17,9 @@ export const metadata: Metadata = {
 export default async function MyProfilePage({
   searchParams,
 }: {
-  searchParams: Promise<{ steam_auth?: string; tab?: string }>;
+  searchParams: Promise<{ steam_auth?: string }>;
 }) {
-  const { steam_auth: steamAuth, tab } = await searchParams;
+  const { steam_auth: steamAuth } = await searchParams;
   const requestCookies = await cookies();
   const cookieHeader = requestCookies.toString();
   const hasSessionCookie = requestCookies.has(platformSessionCookieName());
@@ -53,7 +52,6 @@ export default async function MyProfilePage({
             captainPreference={workspace.captainPreference}
             dreamSlots={workspace.dreamSlots}
             heroOptions={heroOptions}
-            initialTab={parseProfileTab(tab)}
             profile={workspace.profile}
             steamAuthStatus={
               steamAuth === "error" || steamAuth === "success"

@@ -900,17 +900,16 @@ test("header marks only the selected tournament navigation item", async ({ page 
   await page.goto("/tournaments");
 
   const tournamentLink = page.getByRole("banner").getByRole("link", { name: "Турниры", exact: true });
-  const createLink = page.getByRole("banner").getByRole("link", { name: "Создать турнир", exact: true });
-  await expect(page.getByLabel("Главная навигация").getByRole("link", { name: "Создать турнир" })).toHaveCount(0);
-  await expect(createLink).toHaveClass(/header-create-button/);
+  const header = page.getByRole("banner");
+  await expect(header.getByRole("link", { name: "Создать турнир" })).toHaveCount(0);
+  await expect(header.getByRole("button", { name: "Меню профиля" })).toHaveCount(0);
+  await expect(header.getByRole("link", { name: "Войти", exact: true })).toBeVisible();
   await expect(tournamentLink).toHaveClass(/nav-link-active/);
-  await expect(createLink).not.toHaveClass(/active/);
   await expect(tournamentLink).toHaveCSS("box-shadow", "none");
   await expect.poll(() => tournamentLink.evaluate((element) => getComputedStyle(element, "::after").height).catch(() => "")).toBe("2px");
 
   await page.goto("/tournaments/new");
   await expect(tournamentLink).not.toHaveClass(/nav-link-active/);
-  await expect(createLink).toHaveClass(/active/);
 
   await page.goto("/");
   await expect(page.getByRole("banner").getByRole("link", { name: "Главная", exact: true })).toHaveClass(/nav-link-active/);
@@ -929,15 +928,13 @@ test("mobile authenticated header keeps compact icon actions beside the brand", 
   const brand = header.locator(".brand");
   const actions = header.locator(".header-actions");
   const operations = header.getByRole("link", { name: "Operations" });
-  const profileLink = header.getByRole("link", { name: "Профиль: lisalexy" });
-  const createLink = header.getByRole("link", { name: "Создать турнир" });
+  const toggle = header.getByRole("button", { name: "Меню профиля" });
 
-  expect(await header.locator(".header-operations-label, .header-profile-label, .header-create-label").evaluateAll((labels) => (
-    labels.length === 3 && labels.every((label) => getComputedStyle(label).display === "none")
-  ))).toBe(true);
-  for (const action of [operations, profileLink, createLink]) {
+  await expect(header.locator(".header-operations-label")).toHaveCSS("display", "none");
+  await expect(operations).toHaveCSS("border-radius", "0px");
+  await expect(toggle).toHaveCSS("border-radius", "50%");
+  for (const action of [operations, toggle]) {
     await expect(action).toBeVisible();
-    await expect(action).toHaveCSS("border-radius", "0px");
     const box = await action.boundingBox();
     expect(box).not.toBeNull();
     expect(Math.abs(box!.width - box!.height)).toBeLessThanOrEqual(1);
@@ -947,6 +944,8 @@ test("mobile authenticated header keeps compact icon actions beside the brand", 
   expect(brandBox).not.toBeNull();
   expect(actionsBox).not.toBeNull();
   expect(Math.abs((brandBox!.y + brandBox!.height / 2) - (actionsBox!.y + actionsBox!.height / 2))).toBeLessThanOrEqual(2);
+  await toggle.click();
+  await expect(header.getByRole("menu")).toBeInViewport({ ratio: 1 });
   await expectNoHorizontalOverflow(page);
 });
 
@@ -955,29 +954,78 @@ test("authenticated header shows the profile avatar when available", async ({ pa
   const navigation = await page.goto("/tournaments");
   await expectRawRobotsResponse(navigation, 200, null);
 
-  const profileLink = page.getByRole("banner").getByRole("link", { name: "Профиль: lisalexy" });
-  await expect(profileLink).toBeVisible();
-  await expect(profileLink.locator(".header-profile-avatar-image")).toHaveAttribute(
+  const header = page.getByRole("banner");
+  const toggle = header.getByRole("button", { name: "Меню профиля" });
+  await expect(toggle).toBeVisible();
+  await expect(header).not.toContainText("lisalexy");
+  await expect(header.getByRole("link", { name: "Создать турнир" })).toHaveCount(0);
+  await expect(toggle.locator(".header-profile-avatar-image")).toHaveAttribute(
     "src",
     "/assets/heroes/Abrams.png"
   );
-  await expect(profileLink.locator(".header-profile-avatar svg")).toHaveCount(0);
+  await expect(toggle.locator(".header-profile-avatar svg")).toHaveCount(0);
 });
 
-test("profile and operations header actions mark their own pages active", async ({ page }) => {
+test("player menu provides keyboard navigation and dismisses on departure", async ({ page }) => {
+  await authenticateTestUser(page, [{ name: "non-admin-principal-smoke", value: "1" }]);
+  await page.goto("/tournaments");
+  const header = page.getByRole("banner");
+  await expect(header.getByRole("link", { name: "Operations" })).toHaveCount(0);
+  const toggle = header.getByRole("button", { name: "Меню профиля" });
+  const menu = header.getByRole("menu");
+  const items = menu.getByRole("menuitem");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(items).toHaveText(["Профиль игрока", "Создать турнир", "Поддержка", "Выйти"]);
+  await expect(items.locator("svg")).toHaveCount(4);
+  await expect(items.nth(0)).toHaveAttribute("href", "/profile/me");
+  await expect(items.nth(1)).toHaveAttribute("href", "/tournaments/new");
+  await expect(items.nth(2)).toHaveAttribute("href", "/info#support");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowDown");
+  await expect(items.nth(1)).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(toggle).toBeFocused();
+  await toggle.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(menu).toBeHidden();
+  await toggle.click();
+  await page.getByRole("main").click({ position: { x: 2, y: 2 } });
+  await expect(menu).toBeHidden();
+  await toggle.click();
+  await items.nth(2).click();
+  await expect(page).toHaveURL("/info#support");
+  await expect(menu).toBeHidden();
+  const supportTitle = page.locator("#support h2");
+  await expect(supportTitle).toBeInViewport();
+  await expect.poll(() => supportTitle.evaluate((heading) => {
+    const header = document.querySelector(".site-header")!;
+    return heading.getBoundingClientRect().top >= header.getBoundingClientRect().bottom;
+  })).toBe(true);
+});
+
+test("operations header action is active only in the admin area", async ({ page }) => {
   await authenticateTestUser(page);
   const header = page.getByRole("banner");
   const operations = header.getByRole("link", { name: "Operations", exact: true });
-  const profile = header.getByRole("link", { name: "Профиль: lisalexy" });
+  const profile = header.getByRole("button", { name: "Меню профиля" });
 
   await page.goto("/platform-ops");
   await expect(operations).toHaveClass(/active/u);
-  await expect(profile).not.toHaveClass(/active/u);
+  await expect(profile).toHaveAttribute("aria-expanded", "false");
   await expect(operations).toHaveCSS("border-top-width", "0px");
   await expect(operations).toHaveCSS("box-shadow", "none");
 
   await page.goto("/profile/me");
-  await expect(profile).toHaveClass(/active/u);
+  await expect(profile).toHaveAttribute("aria-expanded", "false");
   await expect(operations).not.toHaveClass(/active/u);
 });
 
@@ -1297,11 +1345,11 @@ test("server-rendered header resolves auth states before client JavaScript runs"
 
   const anonymous = await openWithoutJavaScript();
   await expect(anonymous.renderedPage.getByRole("banner").getByRole("link", { name: "Войти" })).toBeVisible();
-  await expect(anonymous.renderedPage.getByRole("banner").getByRole("link", { name: /Профиль:/u })).toHaveCount(0);
+  await expect(anonymous.renderedPage.getByRole("button", { name: "Меню профиля" })).toHaveCount(0);
   await anonymous.context.close();
 
   const authenticated = await openWithoutJavaScript([{ name: "deadlock_platform_session", value: "smoke-session" }]);
-  await expect(authenticated.renderedPage.getByRole("banner").getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
+  await expect(authenticated.renderedPage.getByRole("button", { name: "Меню профиля" })).toBeVisible();
   await expect(authenticated.renderedPage.getByRole("banner").getByRole("link", { name: "Войти" })).toHaveCount(0);
   await authenticated.context.close();
 
@@ -1318,7 +1366,7 @@ test("server-rendered header resolves auth states before client JavaScript runs"
     { name: "users-me-malformed-smoke", value: "1" }
   ]);
   await expect(malformed.renderedPage.getByRole("banner").getByRole("button", { name: "Повторить проверку сессии" })).toBeVisible();
-  await expect(malformed.renderedPage.getByRole("banner").getByRole("link", { name: "Профиль: Malformed User" })).toHaveCount(0);
+  await expect(malformed.renderedPage.getByRole("button", { name: "Меню профиля" })).toHaveCount(0);
   await expect(malformed.renderedPage.getByRole("banner").getByRole("link", { name: "Войти" })).toHaveCount(0);
   await malformed.context.close();
 });
@@ -1333,10 +1381,10 @@ test("authenticated header stays resolved across client navigation without a bro
   });
   await page.goto("/tournaments");
   const banner = page.getByRole("banner");
-  await expect(banner.getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Меню профиля" })).toBeVisible();
   await banner.getByRole("link", { name: "Инфо" }).click();
   await expect(page).toHaveURL(/\/info$/u);
-  await expect(banner.getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Меню профиля" })).toBeVisible();
   await expect(banner.getByText("Проверяем...")).toHaveCount(0);
   expect(browserMeRequests).toBe(0);
 });
@@ -2862,7 +2910,8 @@ test("primary navigation links point to Next routes", async ({ page }) => {
   }]);
   await page.goto("/tournaments", { waitUntil: "domcontentloaded" });
 
-  await page.getByRole("banner").getByRole("link", { name: "Создать турнир", exact: true }).click();
+  await page.getByRole("button", { name: "Меню профиля" }).click();
+  await page.getByRole("menuitem", { name: "Создать турнир" }).click();
   await expect(page).toHaveURL(/\/tournaments\/new$/);
   await expect(page.getByRole("heading", { name: "Создать турнир" })).toBeVisible();
 
@@ -3371,6 +3420,8 @@ test("creation ticket stays aligned at narrow and wide boundaries", async ({ pag
   await expect(page.getByRole("tabpanel")).toHaveCount(1);
   await expect(preview).toHaveAccessibleName("Предпросмотр и создание турнира");
   await expect(ticket.getByRole("article")).toHaveAccessibleName("Предпросмотр карточки");
+  await expect(ticket.getByRole("article")).toHaveCSS("border-top-width", "0px");
+  await expect(ticket.getByRole("article")).toHaveCSS("outline-style", "none");
   const caption = preview.getByRole("heading", { name: "Предпросмотр карточки", exact: true });
   await expect(caption).toBeVisible();
   await expect(caption.locator("svg")).toHaveCount(0);
@@ -3407,6 +3458,12 @@ test("creation ticket stays aligned at narrow and wide boundaries", async ({ pag
     const panel = page.getByRole("tabpanel", { name: label });
     await expect(panel).toBeVisible();
     await expect(panel.getByRole("heading")).toHaveCount(0);
+    const controls = panel.locator("input:not([type=file]), textarea, button[aria-pressed=true], .creation-inline, .schedule-picker");
+    await expect(controls.first()).toBeVisible();
+    expect(await controls.evaluateAll((elements) => elements.filter((element) => {
+      const style = getComputedStyle(element);
+      return style.borderTopWidth !== "0px" || style.boxShadow.includes("inset");
+    }).map((element) => element.tagName + "." + element.className))).toEqual([]);
   }
   await expect(page.locator(".organizer-checklist")).toHaveCount(0);
   await expect(submit).toHaveAttribute("form", "create-tournament-form");
@@ -3716,11 +3773,11 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
   await page.getByLabel("Пароль").fill("long-password");
   await page.getByRole("button", { name: "Войти", exact: true }).click();
   await expect(page).toHaveURL(/\/tournaments$/);
-  await expect(page.getByRole("link", { name: /Smoke Player/ })).toBeVisible();
-  await expect(page.getByRole("banner").getByRole("button", { name: "Выйти" })).toHaveCount(0);
-  await page.getByRole("link", { name: /Smoke Player/ }).click();
+  const toggle = page.getByRole("button", { name: "Меню профиля" });
+  await toggle.click();
+  await page.getByRole("menuitem", { name: "Профиль игрока" }).click();
   await expect(page.locator(".profile-card").getByRole("button", { name: /Выйти/ })).toHaveCount(0);
-  await page.getByRole("tab", { name: "Безопасность" }).click();
+  await toggle.click();
   await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти");
   await page.getByTestId("profile-logout-button").click();
   await expect(page).toHaveURL(/\/$/u);
@@ -3771,14 +3828,15 @@ test("auth forms call platform auth endpoints and preserve web sessions", async 
     url: "http://127.0.0.1:3100"
   }]);
   await otherTab.close();
-  await page.getByRole("link", { name: /Smoke Player/ }).click();
+  await toggle.click();
+  await page.getByRole("menuitem", { name: "Профиль игрока" }).click();
   await page.getByRole("tab", { name: "Личные данные" }).click();
   await page.getByRole("button", { name: "Изменить — Ник" }).click();
   await page.getByTestId("profile-nickname").fill("RotatedPlayer");
   await page.getByTestId("profile-nickname").press("Enter");
   await expect(page.getByTestId("profile-save-status")).toHaveText("Сохранено");
-  await page.getByRole("tab", { name: "Безопасность" }).click();
   await expect.poll(() => profileMutationAttemptCount).toBe(2);
+  await toggle.click();
   await page.getByTestId("profile-logout-button").click();
   await expect(page).toHaveURL(/\/$/u);
 
@@ -4814,7 +4872,7 @@ test("Steam-only account is immediately usable and attaches optional email only 
   }
 
   await page.goto("/profile/me?tab=account");
-  await expect(page.getByRole("link", { name: "Профиль: SteamPlayer" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Меню профиля" })).toBeVisible();
   await expect(page.locator("#panel-account .profile-security").getByText("76561198999999999", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Привязать Steam" })).toHaveCount(0);
   await expect(page.getByText(/Почта не обязательна для профиля и участия в турнирах/u)).toBeVisible();
@@ -4999,7 +5057,7 @@ test("Steam completion route preserves a safe destination and localizes provider
 test("profile distinguishes authentication from transient account API failures", async ({ page }) => {
   await authenticateTestUser(page, [{ name: "profile-unavailable-smoke", value: "1" }]);
   await page.goto("/profile/me?tab=account");
-  await expect(page.getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Меню профиля" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Профиль временно недоступен" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Нужен вход" })).toHaveCount(0);
 
@@ -5015,7 +5073,7 @@ test("profile distinguishes authentication from transient account API failures",
   await page.context().clearCookies();
   await authenticateTestUser(page);
   await page.getByRole("button", { name: "Повторить проверку сессии" }).click();
-  await expect(page.getByRole("link", { name: "Профиль: lisalexy" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Меню профиля" })).toBeVisible();
   await page.getByRole("button", { name: "Повторить", exact: true }).click();
   await expect(page.getByTestId("profile-edit-email")).toBeVisible();
   expect(await page.evaluate(() => performance.getEntriesByType("navigation").length)).toBe(navigationEntriesBefore);
@@ -5775,8 +5833,7 @@ test("profile editor saves tournament profile through API", async ({ page }, tes
   await expect(page.locator(".profile-card-name")).toContainText("EditedPlayer");
 
   await page.getByRole("tab", { name: "Безопасность" }).click();
-  await expect(page.getByTestId("profile-logout-button")).toHaveText("Выйти");
-  await expect(page.getByRole("link", { name: "Перейти в поддержку" })).toHaveAttribute("href", "/info#support");
+  await expect(page.getByRole("tabpanel", { name: "Безопасность" })).not.toContainText(/поддержк|выйти/iu);
   await page.getByTestId("profile-edit-password").click();
   const accountSecurityForm = page.locator("#account-password-change-form");
   await expect(page.getByTestId("profile-save-security-button")).toHaveAttribute("type", "submit");

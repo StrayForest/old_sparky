@@ -40,6 +40,15 @@ advertising consent. Session cookies and request protections remain in use.
   The action shares any pending token request. Clearing the session cancels
   that request and discards the cached token. A delayed `401` from the
   previous session cannot clear the new session.
+- The signed-in player's avatar opens a menu with the player profile,
+  tournament creation, support and sign-out, in that order. The admin
+  shortcut remains separate and requires an admin or superadmin role.
+  The profile link opens Game Data. The `tab` query selects the active
+  section, including during Back and Forward navigation.
+  Signing out from any profile tab waits up to eight seconds for confirmed
+  edits to save. On failure or timeout, the player can retry saving or
+  explicitly sign out without saving. Security contains the email, Steam
+  and password controls.
 - The signed-in player owns the profile, password, media and captain
   preferences. Personal text and team name changes preview immediately.
   Enter or a click outside the input confirms the text. Escape discards it.
@@ -49,8 +58,10 @@ advertising consent. Session cookies and request protections remain in use.
   Writes from an editor opened for another account fail with HTTP 409.
 - The profile’s Instructions tab (`/profile/me?tab=instructions`) explains
   when gameplay data is fixed, captain preferences, contact visibility and
-  substitutions. Each topic expands independently. The tab links to the
-  relevant settings without changing them or requiring public contacts.
+  substitutions. All topics start collapsed each time the tab opens and
+  expand independently. The shortcuts lead to captain probability below
+  roles in Game Data, team preferences in Captain and contact settings in
+  Personal Data. Following them changes no settings.
 - The player card starts with the site's default artwork. Removing the
   background, including the default, leaves a plain backdrop across reloads
   until a replacement is ready.

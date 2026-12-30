@@ -1,38 +1,22 @@
 "use client";
 
-import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, useTransition } from "react";
-import { Info, KeyRound, LockKeyhole, LogOut, Save } from "lucide-react";
+import { useState } from "react";
+import { KeyRound, LockKeyhole, Save } from "lucide-react";
 import { PasswordResetForm } from "@/components/auth/auth-lifecycle-forms";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
 import { AccountEmailIdentity, AccountSteamIdentity, SecurityLine } from "@/components/profile/account-identities";
-import { platformApiMessage, platformApiRequest, updateCurrentAccountSecurity } from "@/lib/platform-api";
+import { platformApiMessage, updateCurrentAccountSecurity } from "@/lib/platform-api";
 
-export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLeaving }: {
-  settleEdits: () => Promise<boolean>;
-  setLeaving: (value: boolean) => void;
+export function AccountProfileTab({ handle, steamAuthStatus }: {
   handle: string;
   steamAuthStatus?: "error" | "success";
 }) {
-  const { clearUser, setUser, user } = useAuth();
+  const { setUser, user } = useAuth();
   const { t } = useI18n();
-  const router = useRouter();
   const [expanded, setExpanded] = useState(false);
   const [securitySaveState, setSecuritySaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [securityMessage, setSecurityMessage] = useState("");
-  const [logoutError, setLogoutError] = useState("");
-  const [offerImmediateLogout, setOfferImmediateLogout] = useState(false);
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      setLeaving(false);
-    };
-  }, [setLeaving]);
-  const [isLoggingOut, startLogoutTransition] = useTransition();
 
   async function saveAccountSecurity(
     currentPassword: string,
@@ -52,38 +36,6 @@ export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLea
         t("profile.passwordFailure")
       );
     }
-  }
-
-  function logout(immediate = false) {
-    if (isLoggingOut) return;
-    setLogoutError("");
-    setLeaving(true);
-    startLogoutTransition(async () => {
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        if (!immediate) {
-          const saved = await Promise.race([
-            settleEdits(),
-            new Promise<boolean>((resolve) => { timeout = setTimeout(() => resolve(false), 8000); }),
-          ]);
-          if (!mounted.current) return;
-          if (!saved) {
-            setOfferImmediateLogout(true);
-            setLogoutError(t("profile.logoutUnsaved"));
-            return;
-          }
-        }
-        await platformApiRequest<void>("/auth/logout", { method: "POST" });
-        clearUser();
-        router.replace("/");
-        router.refresh();
-      } catch {
-        if (mounted.current) setLogoutError(t("profile.logoutFailed"));
-      } finally {
-        clearTimeout(timeout);
-        if (mounted.current) setLeaving(false);
-      }
-    });
   }
 
   async function requestSecuritySave(form: HTMLFormElement) {
@@ -266,19 +218,6 @@ export function AccountProfileTab({ handle, steamAuthStatus, settleEdits, setLea
           </form>
         )}
       </SecurityLine>
-      <div className="security-actions">
-        <Link href="/info#support" prefetch={false}>
-          <Info aria-hidden="true" size={17} />{t("profile.communitySupportLink")}
-        </Link>
-        <button className="security-logout" data-testid="profile-logout-button" disabled={isLoggingOut}
-          onClick={() => logout()} type="button">
-          <LogOut size={17} aria-hidden="true" />
-          {t(isLoggingOut ? "profile.loggingOut" : "profile.logout")}
-        </button>
-      </div>
-      {logoutError && <span role="alert">{logoutError}</span>}
-      {offerImmediateLogout && <button type="button" disabled={isLoggingOut}
-        onClick={() => logout(true)}>{t("profile.logoutAnyway")}</button>}
     </div>
   );
 }

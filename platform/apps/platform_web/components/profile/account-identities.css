@@ -38,7 +38,6 @@
   text-decoration: none;
   cursor: pointer;
 }
-.profile-workspace .profile-security .security-logout { color: var(--ui-danger); }
 .profile-workspace .profile-security :is(button,a):hover { color: var(--accent); }
 .profile-workspace .profile-security button:disabled { cursor: not-allowed; }
 @container editor (max-width:415px) {

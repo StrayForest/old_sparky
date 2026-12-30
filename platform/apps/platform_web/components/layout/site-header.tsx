@@ -3,18 +3,16 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
-import { PlusCircle, Shield, User } from "lucide-react";
+import { Shield, User } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
 import { BrandMark } from "@/components/layout/brand-mark";
 import { IntentLink } from "@/components/layout/intent-link";
-import { PreparedMedia } from "@/components/media/prepared-media";
+import { ProfileMenu } from "@/components/layout/profile-menu";
 import { navItems } from "@/lib/routes";
 
 const MOBILE_ACCOUNT_BUTTON =
   "max-[820px]:flex-none! max-[820px]:h-[38px]! max-[820px]:w-[38px]! max-[820px]:min-w-[38px]! max-[820px]:p-0!";
-const MOBILE_CREATE_BUTTON =
-  "max-[820px]:h-[38px]! max-[820px]:w-[38px]! max-[820px]:min-w-[38px]! max-[820px]:flex-[0_0_38px]! max-[820px]:p-0!";
 const MOBILE_BRAND =
   "max-[820px]:w-auto! max-[820px]:gap-3! max-[820px]:[&_.brand-mark]:h-11! max-[820px]:[&_.brand-mark]:w-11! max-[820px]:[&_.brand-title]:text-[15px]! max-[820px]:[&_.brand-title]:tracking-[.08em]! max-[820px]:[&_.brand-sub]:text-[8px]!";
 const MOBILE_NAV =
@@ -29,23 +27,11 @@ export function SiteHeader() {
   const pathname = usePathname();
   const isCreateTournament = pathname === "/tournaments/new";
   const isOperationsPage = pathname === "/platform-ops";
-  const isProfilePage = pathname === "/profile/me" || pathname.startsWith("/profile/me/");
   const exactActiveHref = navItems.find((item) => item.href === pathname)?.href;
   const canOpenAdmin = Boolean(user?.roles.includes("admin") || user?.roles.includes("superadmin"));
   const authReturnQuery = pathname.startsWith("/auth/")
     ? ""
     : `?returnTo=${encodeURIComponent(pathname)}`;
-  const createTournamentAction = (
-    <Link
-      aria-label={t("header.createTournament")}
-      className={`${isCreateTournament ? "header-create-button active" : "header-create-button"} ${MOBILE_CREATE_BUTTON}`}
-      href="/tournaments/new"
-      prefetch={false}
-    >
-      <PlusCircle size={16} aria-hidden="true" />
-      <span className="header-create-label">{t("header.createTournament")}</span>
-    </Link>
-  );
   const unavailableRetryAction = status === "unavailable" ? (
     <button
       aria-label={t("header.retrySessionCheck")}
@@ -112,31 +98,7 @@ export function SiteHeader() {
                   <span className="header-operations-label">{t("header.operations")}</span>
                 </Link>
               ) : null}
-              <Link
-                aria-label={t("header.profileLabel", { name: user.display_name })}
-                className={`login-button header-shell-link${isProfilePage ? " active" : ""} ${MOBILE_ACCOUNT_BUTTON}`}
-                href="/profile/me"
-                prefetch={false}
-              >
-                <span className="header-profile-avatar" aria-hidden="true">
-                  {user.avatar_media || user.avatar_url ? (
-                    <PreparedMedia
-                      alt=""
-                      className="header-profile-avatar-image"
-                      descriptor={user.avatar_media}
-                      fallbackUrl={user.avatar_url}
-                      height={40}
-                      sizes="40px"
-                      priority
-                      width={40}
-                    />
-                  ) : <User size={18} />}
-                </span>
-                <span className="header-profile-label max-[820px]:hidden">
-                  {user.display_name}
-                </span>
-              </Link>
-              {createTournamentAction}
+              <ProfileMenu key={user.id} user={user} />
             </>
           ) : (
             <>
@@ -158,7 +120,6 @@ export function SiteHeader() {
                 </span>
                 <span className="max-[820px]:hidden">{t("auth.login")}</span>
               </Link>
-              {createTournamentAction}
             </>
           )}
         </div>

@@ -385,12 +385,9 @@ button {
     display: grid;
     flex: 0 0 auto;
     place-items: center;
-    width: 30px;
-    height: 30px;
+    width: 100%;
+    height: 100%;
     overflow: hidden;
-    color: var(--ui-primary-bright, #5eead4);
-    background: transparent;
-    border: 0;
     border-radius: 50%;
   }
 
@@ -399,6 +396,7 @@ button {
     width: 100%;
     height: 100%;
     object-fit: cover;
+    object-position: 50% 30%;
   }
 
   .session-muted {
@@ -2909,12 +2907,6 @@ img.rank-icon,
     letter-spacing: .055em;
   }
 
-  .header-profile-avatar {
-    width: 100%;
-    height: 100%;
-    border: 0;
-  }
-
   .description-panel-title {
     gap: 8px;
   }
@@ -4753,6 +4745,10 @@ ol.patch-change-list.patch-source-list {
 
 .info-section {
   scroll-margin-top: 18px;
+}
+
+@media (width > 820px) {
+  .support-section { scroll-margin-top: calc(var(--header-h) + 18px); }
 }
 
 .info-section-heading {
