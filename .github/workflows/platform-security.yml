@@ -728,6 +728,10 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: platform/requirements-ci.lock.txt
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26.3.1"
+          package-manager-cache: false
       - name: Install canonical hash-locked Python CI environment once for DB-free contours
         run: platform/tools/platform_install_ci_python.sh
       - name: Run the complete tool-contract contour with verified owners first
@@ -748,6 +752,10 @@ jobs:
           .venv_platform/bin/python tools/platform_verify.py backend-unit \
             --manifest ci-backend/backend-unit/manifest.json \
             --summary ci-backend/backend-unit/summary.json --quiet
+          PLATFORM_NODE_BIN="$(command -v node)"
+          [[ "$PLATFORM_NODE_BIN" == /*/node && -x "$PLATFORM_NODE_BIN" ]]
+          export PLATFORM_NODE_BIN
+          tools/platform_node.sh --version
           .venv_platform/bin/python tools/platform_early_change_checks.py --contour backend-tool-contract \
             --manifest "$RUNNER_TEMP/platform-ci-route-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/classifier-manifest.json" \
             --event-payload "$GITHUB_EVENT_PATH" \

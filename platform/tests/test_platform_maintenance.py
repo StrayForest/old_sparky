@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -77,6 +78,8 @@ class Cloud:
 
 class MaintenanceTests(unittest.TestCase):
     def setUp(self):
+        # Save the selected binary before clearing the fixture environment.
+        self.node_bin = os.environ.get("PLATFORM_NODE_BIN") or shutil.which("node")
         self.cloud = Cloud()
         for patch in (
             mock.patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": ACCOUNT}, clear=True),
@@ -270,6 +273,7 @@ class MaintenanceTests(unittest.TestCase):
         encoded = base64.b64encode(worker).decode("ascii")
         program = f'const gate = (await import("data:text/javascript;base64,{encoded}")).default;\n' + """
         import assert from "node:assert/strict";
+        assert.equal(process.env.CLOUDFLARE_ACCOUNT_ID, undefined);
         const env = {QA_IPV4:"1.1.1.1", QA_IPV6:"2606:4700:4700::1111"};
         globalThis.fetch = async request => request;
         async function run(path, ip, method="GET", extra={}, cf={}) {
@@ -297,8 +301,14 @@ class MaintenanceTests(unittest.TestCase):
           await run("other.example/", env.QA_IPV4),
         ]) assert.match(blocked, /Технические/);
         """
-        subprocess.run(["node", "--input-type=module", "-"], input=program, text=True, timeout=15, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not self.node_bin or not Path(self.node_bin).is_absolute() or Path(self.node_bin).name != "node":
+            self.fail("Set PLATFORM_NODE_BIN to an absolute Node 26.3.1 executable or put it on PATH")
+        subprocess.run(
+            [ROOT / "platform/tools/platform_node.sh", "--input-type=module", "-"],
+            env={"PATH": "/usr/bin:/bin", "PLATFORM_NODE_BIN": self.node_bin},
+            input=program, text=True, timeout=15, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
         with self.assertRaises(gate.Refusal):
             gate.render({**FILES, next(iter(FILES)): b"tampered"}, OWNER)
 
@@ -345,18 +355,24 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("needs.sequence.result == 'success'", qa["release"]["if"])
         self.assertEqual(qa["release"]["with"]["phase"], "release")
         self.assertNotIn("PROD_SSH_KEY", str(qa))
+        runtime_paths = [
+            ".github/workflows/platform-security.yml", "platform/tests/test_platform_maintenance.py",
+            "platform/tests/test_platform_release_audit_hardening.py", "platform/docs/development-guide.md",
+            "platform/docs/test-suite-governance.md",
+        ]
         paths = [
+            *runtime_paths,
             edge, gate.DEPLOY, gate.QA, "platform/tools/platform_maintenance.py", "platform/tools/platform_test_catalog.py",
-            "platform/tests/test_platform_maintenance.py", "platform/tests/test_platform_candidate_workflow_contract.py",
+            "platform/tests/test_platform_candidate_workflow_contract.py",
             "platform/tools/platform_host_tools_provision_operator.py", "platform/tests/test_platform_host_tools_bundle.py",
-            "platform/tests/test_platform_secret_job_isolation.py", "platform/tests/test_platform_release_audit_hardening.py",
+            "platform/tests/test_platform_secret_job_isolation.py",
             "platform/deploy/maintenance/index.html", "platform/deploy/maintenance/worker.js",
             "platform/docs/deployment-runbook.md", "platform/docs/cloudflare-production-checklist.md",
             "platform/docs/production-architecture.md", "platform/docs/csp-live-qa-runbook.md",
-            "platform/docs/test-suite-governance.md",
         ]
-        for route in (
-            classifier.classify(paths, event="push", target_sha=OWNER.sha, branch="dev"),
-            classifier.classify_cumulative_baseline_paths(paths, target_sha=OWNER.sha),
-        ):
-            self.assertEqual((route["class"], route["deployable"], route["fallback"]), ("full", True, False))
+        for changed in (runtime_paths, paths):
+            for route in (
+                classifier.classify(changed, event="push", target_sha=OWNER.sha, branch="dev"),
+                classifier.classify_cumulative_baseline_paths(changed, target_sha=OWNER.sha),
+            ):
+                self.assertEqual((route["class"], route["deployable"], route["fallback"]), ("full", True, False))

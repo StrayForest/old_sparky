@@ -436,9 +436,12 @@ tools/platform_run_quiet.sh "$contour" -- \
 ```
 
 Set `contour` to `backend-tool-contract` or `performance-contract` for those
-DB-free contours. The full tools contour needs Node 26.3.1 on `PATH` for
-the Draft bundle import test. Export `PLATFORM_NODE_BIN` to the absolute
-path of a supported local `node` binary if it differs from the default.
+DB-free contours. The full tools contour needs Node 26.3.1 for the Draft
+bundle import and maintenance Worker tests. Export `PLATFORM_NODE_BIN` to
+the absolute path of a supported local `node` binary if it differs from
+the default. Keep its directory on `PATH` for Draft. The hosted DB-free
+job exports the absolute `setup-node` selection as `PLATFORM_NODE_BIN`
+before the tool contour so the test wrapper cannot default to `/usr/bin/node`.
 Use a checkout created with `umask 022` inside its private directory so
 tracked source modes match Git's `0644` and `0755`. Restore that umask
 before the test runner creates its fixtures. The scratch helper removes

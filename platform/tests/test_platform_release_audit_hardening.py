@@ -1691,7 +1691,28 @@ class ReleaseHardeningContractTests(unittest.TestCase):
 
         for path in (*WORKFLOW_DIR.glob("*.yml"), *WORKFLOW_DIR.glob("*.yaml")):
             workflow = path.read_text(encoding="utf-8")
-            if "platform/tools/" in workflow:
+            if path.name == "platform-maintenance.yml":
+                maintenance = _maintenance_sources()
+                self.assertEqual(workflow, maintenance["callee"])
+                _assert_maintenance_boundary(self, maintenance)
+                # The production runner executes only the reviewed raw controller
+                # from this caller's exact commit, without a checkout or redirects.
+                required = (
+                    'source = os.environ["GITHUB_SHA"]',
+                    'http.client.HTTPSConnection("api.github.com", timeout=15)',
+                    'connection.request("GET", "/repos/StrayForest/old_sparky/contents/platform/tools/'
+                    'platform_maintenance.py?ref=" + source,',
+                    '"Accept": "application/vnd.github.raw+json"',
+                    "raw = response.read(65537)",
+                    "if response.status != 200:",
+                    "if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected:",
+                    'exec(compile(raw, "platform_maintenance.py", "exec"))',
+                )
+                for marker in required:
+                    self.assertEqual(workflow.count(marker), 1, marker)
+                positions = [workflow.index(marker) for marker in required]
+                self.assertEqual(positions, sorted(positions))
+            elif "platform/tools/" in workflow:
                 if path.name == "platform-production-backup.yml":
                     # The helper bytes are rederived from the exact source
                     # checkout and compared with the downloaded bundle; the
