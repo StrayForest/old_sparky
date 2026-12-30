@@ -4,6 +4,23 @@ export const MAX_TEAM_NAME_LENGTH = 15;
 export const BAN_COUNTS = Object.freeze([0, 1, 2, 3]);
 export const TIMER_SECONDS = Object.freeze([30, 45, 60, 90]);
 
+// Each captain can submit a rename followed by Ready. A competing write advances
+// the shared version, while presence updates and stale replies can repeat it.
+export function advanceLobbyIntent(intent, room, side) {
+  if (!intent || !side || room.status !== "waiting" || room.ready?.[side]) return { pending: null };
+  if (intent.sentVersion >= room.version) return { pending: intent };
+
+  const rename = intent.name !== room.teamNames[side];
+  if (!rename && !intent.ready) return { pending: null };
+  if (intent.attempts >= 6) return { pending: null, conflict: true };
+  return {
+    pending: { ...intent, sentVersion: room.version, attempts: (intent.attempts ?? 0) + 1 },
+    message: rename
+      ? { type: "team-name", expectedVersion: room.version, name: intent.name }
+      : { type: "ready", expectedVersion: room.version }
+  };
+}
+
 export const PRESETS = {
   standard: { id: "standard", label: "Стандарт", teamSize: 6, timerSeconds: 30, sequence: null },
   "community-6v6": { id: "community-6v6", label: "Community 6v6", teamSize: 6, timerSeconds: 30, sequence: null },

@@ -16,13 +16,19 @@ Standalone public Deadlock picks/bans tool for `https://old-sparky.com/draft`.
 - Online rooms start in a waiting lobby. Each captain claims a seat, may rename
   that team, and must press Ready; drafting starts only after both connected
   captains are ready.
+- Lobby edits use the room version. Presence-only updates do not confirm a
+  rename. A queued Ready waits for the captain's requested name to appear
+  in the room. After six conflicting writes the client shows the server's
+  name and asks the captain to confirm again.
 - Standard room creation exposes team format, bans per team (0–3), first mover,
   finite timer (30/45/60/90 seconds) and an editable pick/ban sequence. The
   selected format and ban count are per-team quotas shown beside the two
   sequence rows. Manual edits cannot exceed those quotas, and the Worker
   validates the submitted sequence again before creating the room.
 - A turn deadline always advances the authoritative sequence with the first
-  unused hero as an automatic pick or ban. There is no pause state.
+  unused hero as an automatic pick or ban. Only connected captains send
+  deadline notifications. Spectators wait for the Worker update. There is
+  no pause state.
 - A completed draft stays on its current room or Solo screen. Draft does not
   create a separate result route or shareable result link.
 - No PostgreSQL, Redis, Celery or durable draft history.

@@ -6,6 +6,7 @@ import {
   MAX_TEAM_NAME_LENGTH,
   TEAM_SIZES,
   TIMER_SECONDS,
+  advanceLobbyIntent,
   applyLocalAction,
   applyLocalTimeout,
   buildRules,
@@ -58,8 +59,7 @@ let swapIndex = null;
 let pendingBan = null;
 let query = "";
 let nameDraft = null;
-let renameInFlight = false;
-let readyAfterRename = false;
+let lobbyIntent = null;
 
 let createMode = "online";
 let selectedTeamSize = DEFAULT_CUSTOM_RULES.teamSize;
@@ -93,8 +93,8 @@ function route() {
   selectedHeroId = null;
   query = "";
   nameDraft = null;
-  readyAfterRename = false;
-  renameInFlight = false;
+  lobbyIntent = null;
+  deadlineSentVersion = null;
   lastError = "";
 
   const path = normalizePath(location.pathname);
@@ -474,13 +474,14 @@ function renderLobby() {
     const label = online ? (isOwn ? "Вы в комнате" : "Игрок подключён") : "Ожидаем игрока";
     const nameControl = isOwn && !ready[side]
       ? `<label class="name-field">${icon("edit")}<input data-team-name="${side}" aria-label="Название команды"
-          maxlength="${MAX_TEAM_NAME_LENGTH}" value="${escapeAttr(nameDraft ?? room.teamNames[side])}" autocomplete="off" /></label>`
+          maxlength="${MAX_TEAM_NAME_LENGTH}" value="${escapeAttr(nameDraft ?? room.teamNames[side])}" autocomplete="off"
+          ${lobbyIntent?.ready ? "disabled" : ""} /></label>`
       : `<strong>${teamName(side)}</strong>`;
     return `<section class="tower lobby-team team-${side}">
       <span class="presence ${online ? "online" : ""}">${label}</span>
       <div>${teamBadge(side)}${nameControl}
       ${isOwn && !ready[side]
-        ? `<button type="button" class="primary-button" id="ready-up" ${connected && !readyAfterRename ? "" : "disabled"}>Я готов</button>`
+        ? `<button type="button" class="primary-button" id="ready-up" ${connected && !lobbyIntent?.ready ? "" : "disabled"}>Я готов</button>`
         : `<span class="ready ${ready[side] ? "online" : ""}">${ready[side] ? icon("pick") + "Готов" : "Не готов"}</span>`}
       </div>
     </section>`;
@@ -513,24 +514,26 @@ function renderLobby() {
   app.querySelector("#copy-opponent")?.addEventListener("click", () => void copyOpponentLink());
 }
 
-// Rename and ready are separate versioned writes. Wait for the accepted name before ready.
 function saveTeamName(ready) {
   const side = captainSide();
-  if (!connected || !side || room.ready?.[side]) return;
+  if (!connected || !side || room.ready?.[side] || lobbyIntent?.ready) return;
   const name = nameDraft?.trim() || room.teamNames[side];
-  if (name !== room.teamNames[side]) {
-    readyAfterRename = ready;
-    if (ready) app.querySelector("#ready-up").disabled = true;
-    if (!renameInFlight) {
-      renameInFlight = true;
-      sendRoomMessage({ type: "team-name", expectedVersion: room.version, name });
-    }
-  } else if (ready) {
-    readyAfterRename = false;
-    sendRoomMessage({ type: "ready", expectedVersion: room.version });
-  } else {
-    nameDraft = null;
+  lobbyIntent = { ...lobbyIntent, name, ready };
+  nameDraft = name;
+  if (ready) {
+    app.querySelector("#ready-up").disabled = true;
+    app.querySelector("[data-team-name]").disabled = true;
   }
+  reconcileLobby();
+}
+
+function reconcileLobby() {
+  if (!lobbyIntent || socket?.readyState !== WebSocket.OPEN) return;
+  const { pending, message, conflict } = advanceLobbyIntent(lobbyIntent, room, captainSide());
+  if (!pending && nameDraft?.trim() === lobbyIntent.name) nameDraft = null;
+  lobbyIntent = pending;
+  if (conflict) lastError = "Не удалось сохранить изменения команды. Проверьте название и подтвердите готовность ещё раз.";
+  if (message) socket.send(JSON.stringify(message));
 }
 
 function formatRoomBans(rules) {
@@ -762,15 +765,6 @@ async function confirmAction() {
   socket.send(JSON.stringify({ type: "action", expectedVersion: room.version, heroId: selectedHeroId }));
 }
 
-function sendRoomMessage(message) {
-  if (socket?.readyState !== WebSocket.OPEN) {
-    lastError = "Соединение ещё не восстановлено";
-    if (room) renderRoom();
-    return;
-  }
-  socket.send(JSON.stringify(message));
-}
-
 function canCurrentSeatAct(step) {
   if (!step || room.status !== "drafting" || !stepHasCapacity(step)) return false;
   return runtimeMode === "solo" || (connected && step.side === captainSide());
@@ -783,11 +777,7 @@ function connectRoom() {
 
   socket.addEventListener("open", (event) => {
     if (event.target !== socket) return;
-    connected = true;
-    reconnectAttempt = 0;
-    lastError = "";
     socket.send(JSON.stringify({ type: "hello", role: seat.role, token: seat.token }));
-    if (room) renderRoom();
   });
 
   socket.addEventListener("message", (event) => {
@@ -800,29 +790,23 @@ function connectRoom() {
     }
     if (message.type === "state" && message.room) {
       if (!room || message.room.version >= room.version) {
+        connected = true;
+        reconnectAttempt = 0;
         if (room?.currentStep !== message.room.currentStep) {
           selectedHeroId = null;
           query = "";
         }
         room = message.room;
-        const side = captainSide();
-        if (side && room.status === "waiting" && renameInFlight) {
-          renameInFlight = false;
-          const accepted = nameDraft?.trim() === room.teamNames[side];
-          if (accepted) nameDraft = null;
-          if (accepted && readyAfterRename) saveTeamName(true);
-          readyAfterRename = false;
-        }
-        deadlineSentVersion = null;
         lastError = "";
+        reconcileLobby();
         renderRoom();
         startTimer();
       }
       return;
     }
     if (message.type === "error") {
-      readyAfterRename = false;
-      renameInFlight = false;
+      lobbyIntent = null;
+      nameDraft = null;
       lastError = message.error || "Действие отклонено";
       if (message.room && (!room || message.room.version >= room.version)) room = message.room;
       renderRoom();
@@ -832,8 +816,8 @@ function connectRoom() {
   socket.addEventListener("close", (event) => {
     if (event.target !== socket) return;
     connected = false;
-    readyAfterRename = false;
-    renameInFlight = false;
+    if (lobbyIntent) lobbyIntent.sentVersion = null;
+    deadlineSentVersion = null;
     if (event.code === 4404) {
       lastError = "Драфт больше не существует";
       renderExpiredRoom();
@@ -952,8 +936,8 @@ function updateTimer() {
     timer.classList.toggle("low", remaining <= 8000);
   }
   if (remaining > 0 || deadlineSentVersion === room.version) return;
-  deadlineSentVersion = room.version;
   if (runtimeMode === "solo") {
+    deadlineSentVersion = room.version;
     room = applyLocalTimeout(room, currentRoomHeroes().map((hero) => hero.id));
     selectedHeroId = null;
     query = "";
@@ -962,7 +946,8 @@ function updateTimer() {
     startTimer();
     return;
   }
-  if (socket?.readyState === WebSocket.OPEN) {
+  if (captainSide() && connected && socket?.readyState === WebSocket.OPEN) {
+    deadlineSentVersion = room.version;
     socket.send(JSON.stringify({ type: "deadline", expectedVersion: room.version }));
   }
 }

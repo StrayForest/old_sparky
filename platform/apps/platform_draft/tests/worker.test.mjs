@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { requireCandidateHeroes } from "../candidate-heroes.mjs";
 import worker, { DraftRoom } from "../worker.js";
-import { buildRules } from "../public/draft-core.js";
+import { advanceLobbyIntent, buildRules } from "../public/draft-core.js";
 import { HERO_CDN_BASE } from "../public/heroes.js";
 
 function makeEnvironment() {
@@ -644,6 +644,74 @@ test("stale lobby commands resync the room without an error notice", async () =>
   assert.equal(room.version, 1);
   assert.equal(host.messages.at(-1).type, "state");
   assert.equal(host.messages.at(-1).error, undefined);
+});
+
+test("simultaneous captain renames and Ready survive a spectator arrival and stale replies", async () => {
+  const { draft, storage, sockets } = await seedDraftRoom();
+  function captain(role, side, name) {
+    const ws = new FakeSocket({ role, authenticated: true, count: 0, windowStartedAt: Date.now() });
+    sockets.push(ws);
+    let intent = { name, ready: false };
+    const reconcile = () => {
+      const { pending, message, conflict } = advanceLobbyIntent(intent, ws.messages.at(-1).room, side);
+      assert.equal(conflict, undefined);
+      intent = pending;
+      return message;
+    };
+    return {
+      ws, reconcile,
+      ready() {
+        intent.ready = true;
+        assert.equal(reconcile(), undefined);
+      }
+    };
+  }
+  const host = captain("host", "A", "Frost");
+  const guest = captain("guest", "B", "Rain");
+  draft.broadcastState(await storage.get("room"));
+  const hostRename = host.reconcile();
+  const guestRename = guest.reconcile();
+  host.ready();
+  guest.ready();
+
+  const spectator = new FakeSocket({ role: "pending" });
+  sockets.push(spectator);
+  await draft.authenticateSocket(spectator, { role: "spectator" }, spectator.deserializeAttachment());
+  assert.equal(host.reconcile(), undefined);
+  assert.equal(guest.reconcile(), undefined);
+
+  const send = (client, command) => draft.webSocketMessage(client.ws, JSON.stringify(command));
+  await send(host, hostRename);
+  const hostReady = host.reconcile();
+  const guestRetry = guest.reconcile();
+  assert.deepEqual(hostReady, { type: "ready", expectedVersion: 2 });
+  assert.deepEqual(guestRetry, { type: "team-name", name: "Rain", expectedVersion: 2 });
+  await send(guest, guestRename);
+  assert.equal(guest.reconcile(), undefined);
+  await send(guest, guestRetry);
+  const guestReady = guest.reconcile();
+  await send(host, hostReady);
+  await send(host, host.reconcile());
+  await send(guest, guestReady);
+  await send(guest, guest.reconcile());
+
+  const room = await storage.get("room");
+  assert.equal(room.status, "drafting");
+  assert.deepEqual(room.teamNames, { A: "Frost", B: "Rain" });
+  assert.deepEqual(room.ready, { A: true, B: true });
+  assert.equal(host.reconcile(), undefined);
+  assert.equal(guest.reconcile(), undefined);
+});
+
+test("persistent version conflicts stop lobby writes and never ready the wrong name", () => {
+  const room = { status: "waiting", teamNames: { A: "Old" } };
+  let intent = { name: "New", ready: true };
+  for (let version = 1; version <= 6; version++) {
+    const { message, pending } = advanceLobbyIntent(intent, { ...room, version }, "A");
+    assert.equal(message.type, "team-name");
+    intent = pending;
+  }
+  assert.deepEqual(advanceLobbyIntent(intent, { ...room, version: 7 }, "A"), { pending: null, conflict: true });
 });
 
 test("ready lobby starts after a captain reconnects", async () => {

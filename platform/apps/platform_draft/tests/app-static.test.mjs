@@ -68,7 +68,8 @@ test("only captains edit their own name until ready and only the host invites an
   assert.match(appSource, /maxlength="\$\{MAX_TEAM_NAME_LENGTH\}"/u);
   assert.match(appSource, /input\.value\.slice\(0, MAX_TEAM_NAME_LENGTH\)/u);
   assert.match(appSource, /isOwn && !ready\[side\]/u);
-  assert.match(appSource, /accepted && readyAfterRename/u);
+  assert.match(appSource, /advanceLobbyIntent\(lobbyIntent, room, captainSide\(\)\)/u);
+  assert.match(appSource, /captainSide\(\) && connected && socket\?\.readyState === WebSocket\.OPEN/u);
   assert.match(appSource, /ownSide === "A" \? .*id="copy-opponent"/u);
   assert.match(appSource, /#join=\$\{encodeURIComponent\(token\)\}/u);
 });
