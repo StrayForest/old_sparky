@@ -471,7 +471,7 @@ test("pencil preview stays out of debounce, focus changes and pagehide until exp
   expect(writes.slice(1)).toEqual([{ display_name: "NextPlayer" }, { show_discord: true }]);
 });
 
-test("profile card fits whole hero portraits and reserves empty slots", async ({ page }, testInfo) => {
+test("profile card fills square hero slots without stretching and keeps empty slots square", async ({ page }, testInfo) => {
   if (testInfo.project.name === "desktop") await page.setViewportSize({ width: 1440, height: 768 });
   await authenticateTestUser(page);
   await page.goto("/profile/me?tab=heroes");
@@ -483,10 +483,10 @@ test("profile card fits whole hero portraits and reserves empty slots", async ({
   const filled = await sizes();
   for (const [index, [width, height]] of filled.entries()) {
     const image = slots.nth(index).locator("img");
-    await expect(image).toHaveCSS("object-fit", "contain");
+    await expect(image).toHaveCSS("object-fit", "cover");
     await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
     expect(await image.evaluate((img) => [img.clientWidth, img.clientHeight])).toEqual([width, height]);
-    expect(width / height).toBeCloseTo(14 / 19, 1);
+    expect(width).toBe(height);
   }
   for (const name of names) {
     await page.getByRole("button", { name: "Убрать " + name, exact: true }).click();

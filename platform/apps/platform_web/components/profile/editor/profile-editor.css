@@ -290,9 +290,9 @@
   white-space: nowrap;
 }
 .profile-card-heroes { gap: 7px; }
-.profile-card-heroes > div { aspect-ratio: 14 / 19; background: linear-gradient(130deg,#323056,#151928); }
+.profile-card-heroes > div { aspect-ratio: 1; background: linear-gradient(130deg,#323056,#151928); }
 .profile-card-heroes > div:empty { background: #151928; }
-.profile-card-heroes img { display: block; object-fit: contain; object-position: center; }
+.profile-card-heroes img { display: block; object-position: 50% 40%; }
 .profile-card-heroes span { line-height: 1.12; background: linear-gradient(0deg,#070917ee,#080a1699 46%,transparent); }
 .profile-card-contacts {
   display: grid;

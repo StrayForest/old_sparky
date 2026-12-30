@@ -1,6 +1,7 @@
 """Offline contracts for the temporary, deployment-owned maintenance route."""
 
 import base64
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -37,6 +38,65 @@ def success(name, **extra):
     return {"name": name, "status": "completed", "conclusion": "success", **extra}
 
 
+def historical_pages(old, current, fingerprint):
+    """Match the four exact attempt inventories without storing Actions responses."""
+    pages = {
+        "/git/commits/" + current.sha: {"sha": current.sha, "parents": [{"sha": old.sha}]},
+        "/git/ref/heads/dev": {"object": {"sha": current.sha}},
+    }
+
+    def run(number, path, title, jobs, *, result="success", sha=old.sha):
+        record = dict(id=number, run_attempt=1, head_sha=sha, head_branch="dev", event="workflow_dispatch",
+                      actor={"login": gate.BOT}, triggering_actor={"login": gate.BOT}, path=path, display_title=title,
+                      repository={"full_name": gate.REPO}, head_repository={"full_name": gate.REPO},
+                      status="completed" if result else "in_progress", conclusion=result)
+        pages[f"/actions/runs/{number}"] = record
+        for job in jobs:
+            job.update(run_id=number, run_attempt=1, head_sha=sha)
+        pages[f"/actions/runs/{number}/attempts/1/jobs?per_page=100"] = {"total_count": len(jobs), "jobs": jobs}
+        query = f"?head_sha={sha}" + ("&branch=dev&event=workflow_dispatch" if sha == current.sha else "")
+        pages[f"/actions/workflows/{path.split('/')[-1]}/runs{query}&per_page=100"] = {
+            "total_count": 1, "workflow_runs": [record],
+        }
+
+    run(52761478994, gate.DEPLOY, "Platform production deploy", [
+        success("Cover production / Guard maintenance route", id=163306424154, steps=[
+            success("Apply exact maintenance policy"), success("Maintenance binding " + fingerprint),
+        ]),
+        success("Candidate acceptance required gate", id=163306320150),
+        success("Deploy production", id=163306697173),
+        success("Dispatch automatic post-deploy live QA", id=163309411229, steps=[
+            success("Dispatch sequencer and bind its exact run ID"), success("Upload parent-issued exact-child authorization"),
+        ]),
+        *(success(f"other {n}", conclusion="skipped" if n < 7 else "success") for n in range(16)),
+    ])
+    run(52763387658, gate.QA, f"Automatic post-deploy QA parent=52761478994.1 source={old.sha}", [
+        success("Confirm maintenance at handoff / Guard maintenance route", id=163309593136,
+                steps=[success("Apply exact maintenance policy")]),
+        success("Validate deployment and run ordered live QA", id=163309741654, steps=[success(step) for step in (
+            "Dispatch public production QA", "Upload exact public child receipt",
+            "Require exact public success and dispatch UserQA", "Upload exact UserQA child receipt",
+            "Require exact UserQA and cleanup success",
+        )]),
+        success("Reopen after verified cleanup / Guard maintenance route", id=163313640031, conclusion="failure", steps=[
+            success("Set up job", number=1), success("Apply exact maintenance policy", number=2, conclusion="failure"),
+            success("Maintenance binding ", number=3, conclusion="skipped"), success("Complete job", number=4),
+        ]),
+    ], result="failure")
+    run(52763501244, ".github/workflows/platform-live-launch.yml", "Platform live launch sanity", [
+        success("Validate live-launch handoff", id=163309972692), success("live-sanity", id=163310214687),
+        success("Sanitize live-launch report", id=163312339751),
+    ])
+    run(52764270256, ".github/workflows/platform-live-user-qa.yml", "Platform live user QA", [
+        success("Validate live-user QA handoff", id=163312575936),
+        success("Automated live-user QA on production server", id=163312793929),
+    ])
+    run(int(current.run), gate.DEPLOY, "Platform production deploy", [
+        success("Candidate acceptance required gate"),
+    ], result=None, sha=current.sha)
+    return pages
+
+
 class Cloud:
     def __init__(self):
         self.routes = [{"pattern": gate.DRAFT[0], "script": gate.DRAFT[1], "id": "4" * 32}]
@@ -45,6 +105,7 @@ class Cloud:
             "foreign": {"id": "foreign", "etag": "untouched"},
         }
         self.after_delete = mock.Mock(return_value=None)
+        self.after_route_delete = mock.Mock(return_value={"id": ROUTE})
         self.reads = []
         self.writes = []
 
@@ -79,8 +140,7 @@ class Cloud:
                 self.routes[1].update(data)
                 return {"id": ROUTE, **data}
             if method == "DELETE":
-                self.routes.pop(1)
-                return {"id": ROUTE}
+                return self.after_route_delete(self.routes.pop(1))
         raise AssertionError("unexpected provider operation")
 
 
@@ -173,6 +233,81 @@ class MaintenanceTests(unittest.TestCase):
                     self.assertEqual(cloud.reads, [candidate.routes, candidate.scripts])
                 self.assertEqual([path for method, path in cloud.writes if method == "DELETE"],
                                  [candidate.routes + "/" + ROUTE, candidate.scripts + "/" + OWNER.script])
+        self._check_inventory_delays(jobs)
+        self._check_route_responses(jobs)
+
+    def _check_inventory_delays(self, jobs):
+        cloud = Cloud()
+        stale = {}
+
+        def delayed(path, method="GET", data=None, *, boundary=None):
+            if method == "GET" and path in stale:
+                return stale.pop(path)
+            if method != "GET" and not path.endswith("/subdomain"):
+                self.assertFalse(stale)
+                stale[controller.routes] = deepcopy(cloud.routes)
+                stale[controller.scripts] = deepcopy(list(cloud.scripts.values()))
+            return cloud(path, method, data, boundary=boundary)
+
+        gate.time.sleep.reset_mock()
+        with mock.patch.object(gate, "cf", delayed), mock.patch.object(gate, "inventory", return_value=jobs):
+            controller = gate.Maintenance(OWNER)
+            controller.activate()
+            controller.release()
+        self.assertFalse(stale)
+        self.assertEqual(gate.time.sleep.call_args_list, [mock.call(2)] * 4)
+        self.assertEqual([method for method, _ in cloud.writes], ["PUT", "POST", "POST", "DELETE", "DELETE"])
+        self.assertEqual((cloud.routes, cloud.scripts), (Cloud().routes, Cloud().scripts))
+
+    def _check_route_responses(self, jobs):
+        for outcome, succeeds in (
+            (None, True), (True, True), ({}, True), ({"id": ""}, True), ({"id": None}, True),
+            ({"id": "5" * 32}, False), ({"id": []}, False), ("retained", False), ("lost", False),
+            ("different route", False), ("changed worker", False), ("missing draft", False), ("partial", False),
+        ):
+            cloud = Cloud()
+
+            def after_route_delete(route):
+                cloud.reads.clear()
+                if outcome == "retained":
+                    cloud.routes.append(route)
+                elif outcome == "lost":
+                    raise gate.Refusal("write response lost")
+                elif outcome == "different route":
+                    cloud.routes.append(dict(route, id="5" * 32))
+                elif outcome == "changed worker":
+                    cloud.scripts[OWNER.script]["modified_on"] = "new"
+                elif outcome == "missing draft":
+                    cloud.routes.clear()
+                elif outcome == "partial":
+                    cloud.routes.append(route)
+                    del cloud.scripts["foreign"]
+                return outcome
+
+            cloud.after_route_delete.side_effect = after_route_delete
+            with self.subTest(route=outcome), mock.patch.object(gate, "cf", cloud), mock.patch.object(
+                gate, "inventory", return_value=jobs,
+            ):
+                candidate = gate.Maintenance(OWNER)
+                candidate.activate()
+                gate.request.reset_mock()
+                gate.time.sleep.reset_mock()
+                if succeeds:
+                    candidate.release()
+                    self.assertEqual(cloud.scripts, Cloud().scripts)
+                    gate.request.assert_called_once()
+                else:
+                    with self.assertRaises(gate.Refusal):
+                        candidate.release()
+                    self.assertIn(OWNER.script, cloud.scripts)
+                    gate.request.assert_not_called()
+                    if outcome == "retained":
+                        self.assertEqual(cloud.reads, [candidate.routes, candidate.scripts] * 6)
+                        self.assertEqual(gate.time.sleep.call_count, 5)
+                    else:
+                        gate.time.sleep.assert_not_called()
+                    self.assertEqual([path for method, path in cloud.writes if method == "DELETE"],
+                                     [candidate.routes + "/" + ROUTE])
 
     def test_atomic_takeover_and_late_release(self):
         first = gate.Maintenance(OWNER)
@@ -263,6 +398,92 @@ class MaintenanceTests(unittest.TestCase):
             ):
                 with mock.patch.dict(doc, change), self.assertRaises(gate.Refusal):
                     gate.previous_owner(OWNER.script, NEXT)
+        self._check_detached_successor()
+
+    def _check_detached_successor(self):
+        old = gate.Owner("52761478994", "1", "e75cedce526ce1ad30ae99677f09bc998324b910")
+        route = "14e3e046a5f84bd88b8b813221a01486"
+        self.assertEqual((gate.DETACHED, gate.DETACHED_ROUTE), (old, route))
+        self.assertEqual(gate.DETACHED_BINDING, "0ca449e9f48a406739c3891fd6a1e744e091928412090c560ab28614f3790bdb")
+        current = gate.Owner("52770000000", "1", NEXT.sha)
+        controller = gate.Maintenance(current)
+        worker = dict(id=old.script, etag="test", created_on="start", modified_on="end")
+        self.cloud.scripts[old.script] = worker
+        with self.assertRaisesRegex(gate.Refusal, "binding mismatch"):
+            controller.activate()
+        fingerprint = controller.binding(old, (route, old.script), ("test", "start", "end"))
+        environment = dict(GITHUB_REPOSITORY=gate.REPO, GITHUB_REF="refs/heads/dev", GITHUB_EVENT_NAME="workflow_dispatch",
+                           GITHUB_WORKFLOW_REF=f"{gate.REPO}/{gate.DEPLOY}@refs/heads/dev", GITHUB_SHA=current.sha,
+                           GITHUB_RUN_ID=current.run, GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR=gate.BOT,
+                           GITHUB_TRIGGERING_ACTOR=gate.BOT, DEPLOY_MODE="deploy")
+        pages = historical_pages(old, current, fingerprint)
+        parent_jobs = pages["/actions/runs/52761478994/attempts/1/jobs?per_page=100"]["jobs"]
+        confirm, sequence, reopen = pages["/actions/runs/52763387658/attempts/1/jobs?per_page=100"]["jobs"]
+        deployments = pages["/actions/workflows/platform-production-deploy.yml/runs"
+                            f"?head_sha={current.sha}&branch=dev&event=workflow_dispatch&per_page=100"]
+        with (
+            mock.patch.object(gate, "DETACHED_BINDING", fingerprint),
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(gate, "github", side_effect=pages.__getitem__),
+        ):
+            for row, change in (
+                (worker, {"modified_on": "changed"}), (worker, {"created_on": "later"}), (worker, {"etag": "changed"}),
+                (self.cloud.scripts, {OWNER.script: dict(worker, id=OWNER.script)}),
+                (parent_jobs[0], {"id": 0}), (parent_jobs[0]["steps"][1], {"name": "Maintenance binding " + "0" * 64}),
+                (parent_jobs[3]["steps"][0], {"conclusion": "skipped"}), (confirm, {"id": 0}),
+                (sequence["steps"][-1], {"conclusion": "skipped"}), (reopen, {"id": 0}),
+                (reopen["steps"][1], {"conclusion": "success"}), (reopen["steps"][2], {"name": "other"}),
+                (pages["/actions/runs/52763501244"], {"run_attempt": 2}),
+                (pages["/actions/runs/52764270256"], {"head_sha": current.sha}),
+                (pages["/actions/runs/52764270256/attempts/1/jobs?per_page=100"], {"total_count": 1}),
+                (pages["/actions/runs/52763387658"], {"conclusion": "success"}),
+                (pages["/actions/runs/52761478994"], {"conclusion": "failure"}),
+                (pages["/git/ref/heads/dev"]["object"], {"sha": old.sha}),
+                (pages["/git/commits/" + current.sha], {"parents": [{"sha": OWNER.sha}]}),
+                (deployments, {"total_count": 2}), (deployments["workflow_runs"][0], {"id": 0}),
+                (os.environ, {"GITHUB_ACTOR": "foreign"}), (os.environ, {"DEPLOY_MODE": "baseline-reconcile"}),
+            ):
+                with self.subTest(change=change), mock.patch.dict(row, change), self.assertRaises(gate.Refusal):
+                    controller.activate()
+            with mock.patch.object(controller, "owner", gate.Owner(current.run, "2", current.sha)), self.assertRaises(
+                gate.Refusal,
+            ):
+                controller.activate()
+            with mock.patch.object(gate, "request", return_value=(b"", {gate.MARKER: old.key})), self.assertRaises(
+                gate.Refusal,
+            ):
+                controller.activate()
+
+            def move_worker(*_args, **_kwargs):
+                worker["etag"] = "moved"
+                return b"", {}
+
+            with mock.patch.dict(worker), mock.patch.object(gate, "request", side_effect=move_worker), self.assertRaises(
+                gate.Refusal,
+            ):
+                controller.activate()
+            self.assertFalse(self.cloud.writes)
+            gate.production_addresses.assert_not_called()
+
+            # An ambiguous DELETE cannot be repeated by dispatching the same source again.
+            detached_path = controller.scripts + "/" + old.script
+            with mock.patch.dict(self.cloud.scripts), mock.patch.object(
+                self.cloud, "after_delete", side_effect=gate.Refusal("write response lost"),
+            ), self.assertRaises(gate.Refusal):
+                controller.activate()
+            with mock.patch.dict(deployments, total_count=2, workflow_runs=[
+                *deployments["workflow_runs"], dict(deployments["workflow_runs"][0], id=52770000001),
+            ]), self.assertRaises(gate.Refusal):
+                controller.activate()
+            self.assertEqual(self.cloud.writes, [("DELETE", detached_path)])
+            with mock.patch.object(gate, "cf", Cloud()) as clean:
+                clean.scripts[old.script] = worker
+                controller.activate()
+                self.assertEqual(clean.writes[0], ("DELETE", detached_path))
+                self.assertEqual([op for op, _ in clean.writes], ["DELETE", "PUT", "POST", "POST"])
+                self.assertEqual(clean.routes[1]["script"], current.script)
+                self.assertEqual(clean.scripts["foreign"], Cloud().scripts["foreign"])
+                self.assertNotIn(old.script, clean.scripts)
 
     def test_exact_handoff_and_cleanup_authorize_release(self):
         sequence = success("Validate deployment and run ordered live QA", steps=[success(step) for step in (
@@ -400,6 +621,12 @@ class MaintenanceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fixture"}):
             gate.request.return_value = (b'{"success":true}', {})
             self.assertIsNone(cloud_request("/accounts/fixture/workers/scripts/owned", "DELETE"))
+            self.assertIsNone(cloud_request("/zones/fixture/workers/routes/owned", "DELETE"))
+            for refusal in (b'{"success":false}', b'{"success":true,"errors":[{}]}', b'{"success":true,"errors":null}'):
+                gate.request.return_value = (refusal, {})
+                with self.assertRaises(gate.Refusal):
+                    cloud_request("/zones/fixture/workers/routes/owned", "DELETE")
+            gate.request.return_value = (b'{"success":true}', {})
             with self.assertRaises(gate.Refusal):
                 cloud_request("/accounts/fixture/workers/scripts")
             for invalid in (

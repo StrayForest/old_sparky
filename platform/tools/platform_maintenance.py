@@ -28,6 +28,8 @@ NUMBER = r"[1-9][0-9]{0,17}"
 HEX_ID = r"[a-f0-9]{32}"
 SOURCE = r"[a-f0-9]{40}"
 MARKER = "X-Old-Sparky-Maintenance"
+# Leave room for setup, finalization and the current request in the eight-minute job.
+deadline = float("inf")
 FILES = {
     "platform/deploy/maintenance/worker.js": "7ce9e6d366aeb59341ed77401fa16eadcc037ed8e3475bbb8385d5eeaf27158a",
     "platform/deploy/maintenance/index.html": "50299d1f485f7669da9fdf5c886531d9f1fd58572c96ad66aa005c8d7126f811",
@@ -57,6 +59,7 @@ def encode(value):
 
 def request(host, path, *, stage="edge", method="GET", headers=None, body=None, limit=2_000_000, status=200):
     # No redirect following, proxy inheritance, retry of writes, or response logging.
+    require(time.monotonic() < deadline, "maintenance time budget exhausted")
     connection = http.client.HTTPSConnection(host, timeout=15)
     try:
         connection.request(method, path, body=body, headers={"User-Agent": "OldSparky-maintenance", **(headers or {})})
@@ -97,7 +100,7 @@ def cf(path, method="GET", data=None, *, boundary=None):
     raw, _ = request("api.cloudflare.com", "/client/v4" + path, stage=stage, method=method, headers=headers, body=data)
     answer = json.loads(raw)
     require(isinstance(answer, dict) and answer.get("success") is True
-            and answer.get("errors", []) == [] and ("result" in answer or stage == "CF script removal"),
+            and answer.get("errors", []) == [] and ("result" in answer or method == "DELETE"),
             f"{stage} refused")
     result = answer.get("result")
     if method == "GET":
@@ -128,6 +131,12 @@ class Owner:
     @property
     def script(self):
         return f"osa-maint-{self.run}-{self.attempt}-{self.sha[:12]}"
+
+
+# This exact reopen stopped at route confirmation, before issuing a Worker DELETE.
+DETACHED = Owner("52761478994", "1", "e75cedce526ce1ad30ae99677f09bc998324b910")
+DETACHED_ROUTE = "14e3e046a5f84bd88b8b813221a01486"
+DETACHED_BINDING = "0ca449e9f48a406739c3891fd6a1e744e091928412090c560ab28614f3790bdb"
 
 
 def actions_run(owner, path, *, parent=False):
@@ -190,16 +199,21 @@ def validate_caller(phase):
         return None  # The existing exceptional manual path has no maintenance authority.
     require(parent["triggering_actor"]["login"] == BOT, "unexpected parent rerun")
     if phase == "release":
-        require(parent["status"] == "completed" and parent["conclusion"] == "success", "deploy not successful")
-        handoff = require_pass(parent_jobs, "Dispatch automatic post-deploy live QA")
-        require_pass(handoff["steps"], "Dispatch sequencer and bind its exact run ID")
-        require_pass(handoff["steps"], "Upload parent-issued exact-child authorization")
-        sequence = require_pass(jobs, "Validate deployment and run ordered live QA")
-        for step in ("Dispatch public production QA", "Upload exact public child receipt",
-                     "Require exact public success and dispatch UserQA", "Upload exact UserQA child receipt",
-                     "Require exact UserQA and cleanup success"):
-            require_pass(sequence["steps"], step)
+        require_delivery(parent, parent_jobs, jobs)
     return owner
+
+
+def require_delivery(parent, parent_jobs, jobs):
+    require(parent["status"] == "completed" and parent["conclusion"] == "success", "deploy not successful")
+    handoff = require_pass(parent_jobs, "Dispatch automatic post-deploy live QA")
+    require_pass(handoff["steps"], "Dispatch sequencer and bind its exact run ID")
+    require_pass(handoff["steps"], "Upload parent-issued exact-child authorization")
+    sequence = require_pass(jobs, "Validate deployment and run ordered live QA")
+    for step in ("Dispatch public production QA", "Upload exact public child receipt",
+                 "Require exact public success and dispatch UserQA", "Upload exact UserQA child receipt",
+                 "Require exact UserQA and cleanup success"):
+        require_pass(sequence["steps"], step)
+    return handoff, sequence
 
 
 def render(files, owner):
@@ -308,6 +322,7 @@ def verify_visitor(owner, html):
 
 def wait_for_cover(owner, html):
     for attempt in range(12):
+        require(time.monotonic() < deadline, "maintenance time budget exhausted")
         try:
             verify_visitor(owner, html)
             return
@@ -335,6 +350,11 @@ def previous_owner(script, successor):
         comparison = github(f"/compare/{prior.sha}...{successor.sha}?per_page=1")
         require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == prior.sha,
                 "divergent maintenance owner")
+    require_terminal_qa(prior, run)
+    return prior
+
+
+def require_terminal_qa(prior, run):
     for workflow in ("platform-live-launch.yml", "platform-live-user-qa.yml", "platform-postdeploy-live-qa.yml"):
         page = github(f"/actions/workflows/{workflow}/runs?head_sha={prior.sha}&per_page=100")
         runs = page["workflow_runs"]
@@ -349,7 +369,71 @@ def previous_owner(script, successor):
                 and matches[0]["event"] == "workflow_dispatch" and matches[0]["head_branch"] == "dev"
                 and matches[0]["run_attempt"] == 1 and matches[0]["conclusion"] in ("failure", "cancelled"),
                 "missing terminal failed QA evidence")
-    return prior
+
+
+def require_detached_history():
+    parent = actions_run(DETACHED, DEPLOY)
+    parent_jobs = inventory(DETACHED)
+    require(len(parent_jobs) == 20 and all(
+        job["status"] == "completed" and job["conclusion"] in ("success", "skipped") for job in parent_jobs
+    ), "unexpected historical deployment")
+    activation = require_pass(parent_jobs, "Cover production / Guard maintenance route")
+    require(activation["id"] == 163306424154
+            and require_pass(parent_jobs, "Candidate acceptance required gate")["id"] == 163306320150
+            and require_pass(parent_jobs, "Deploy production")["id"] == 163306697173,
+            "wrong historical deployment")
+    require_pass(activation["steps"], "Apply exact maintenance policy")
+    require_pass(activation["steps"], "Maintenance binding " + DETACHED_BINDING)
+
+    sequencer = Owner("52763387658", "1", DETACHED.sha)
+    run = actions_run(sequencer, QA)
+    jobs = inventory(sequencer)
+    require(run["display_title"] == f"Automatic post-deploy QA parent=52761478994.1 source={DETACHED.sha}"
+            and run["status"] == "completed" and run["conclusion"] == "failure" and len(jobs) == 3,
+            "wrong historical QA run")
+    handoff, sequence = require_delivery(parent, parent_jobs, jobs)
+    confirm = require_pass(jobs, "Confirm maintenance at handoff / Guard maintenance route")
+    require(handoff["id"] == 163309411229 and confirm["id"] == 163309593136 and sequence["id"] == 163309741654,
+            "wrong historical handoff")
+    require_pass(confirm["steps"], "Apply exact maintenance policy")
+    reopen = [job for job in jobs if job["name"] == "Reopen after verified cleanup / Guard maintenance route"]
+    require(len(reopen) == 1 and reopen[0]["id"] == 163313640031 and reopen[0]["status"] == "completed"
+            and reopen[0]["conclusion"] == "failure" and [
+                (step["number"], step["name"], step["status"], step["conclusion"]) for step in reopen[0]["steps"]
+            ] == [
+                (1, "Set up job", "completed", "success"),
+                (2, "Apply exact maintenance policy", "completed", "failure"),
+                (3, "Maintenance binding ", "completed", "skipped"),
+                (4, "Complete job", "completed", "success"),
+            ], "wrong historical reopen failure")
+    for run_id, workflow, job_ids in (
+        ("52763501244", "platform-live-launch.yml", {163309972692, 163310214687, 163312339751}),
+        ("52764270256", "platform-live-user-qa.yml", {163312575936, 163312793929}),
+    ):
+        child = Owner(run_id, "1", DETACHED.sha)
+        result = actions_run(child, ".github/workflows/" + workflow)
+        rows = inventory(child)
+        require(result["status"] == "completed" and result["conclusion"] == "success"
+                and len(rows) == len(job_ids) and {row["id"] for row in rows} == job_ids
+                and all(row["status"] == "completed" and row["conclusion"] == "success" for row in rows),
+                "historical QA child unconfirmed")
+    require_terminal_qa(DETACHED, parent)
+
+
+def require_first_successor(owner):
+    # A rerun, a second dispatch or a later commit must never retry an uncertain DELETE.
+    require(owner.attempt == "1" and int(owner.run) > int(DETACHED.run) and os.environ["DEPLOY_MODE"] == "deploy",
+            "not the first deployment")
+    commit = github("/git/commits/" + owner.sha)
+    require(commit["sha"] == owner.sha and [item["sha"] for item in commit["parents"]] == [DETACHED.sha],
+            "not the immediate successor")
+    page = github("/actions/workflows/platform-production-deploy.yml/runs"
+                  f"?head_sha={owner.sha}&branch=dev&event=workflow_dispatch&per_page=100")
+    runs = page["workflow_runs"]
+    require(len(runs) == page["total_count"] == 1 and runs[0]["id"] == int(owner.run)
+            and runs[0]["head_sha"] == owner.sha and runs[0]["run_attempt"] == 1
+            and runs[0]["path"] == DEPLOY and runs[0]["event"] == "workflow_dispatch"
+            and validate_caller("activate") == owner, "ambiguous successor deployment")
 
 
 class Maintenance:
@@ -402,12 +486,32 @@ class Maintenance:
         require(DRAFT[1] in scripts, "Draft Worker missing")
         return scripts
 
-    def bound_inventory(self):
-        route = self.route()
-        scripts = self.script_inventory()
+    def snapshot(self):
+        return self.route(), self.script_inventory()
+
+    @staticmethod
+    def require_bound(route, scripts):
         maintenance = {name for name in scripts if name.startswith("osa-maint-")}
         require(maintenance == ({route[1]} if route else set()), "unbound maintenance Worker")
-        return route, scripts
+
+    def bound_inventory(self):
+        state = self.snapshot()
+        self.require_bound(*state)
+        return state
+
+    def wait_inventory(self, before, matches, *, deleted=None, result=None):
+        # Only an intact pre-write snapshot permits another read. Never retry
+        # writes or wait through a partial, malformed or contradictory state.
+        for attempt in range(6):
+            if attempt:
+                time.sleep(2)
+            observed = self.snapshot()
+            if deleted and isinstance(result, dict):
+                require(result.get("id") in (None, "", deleted), "conflicting deletion identity")
+            if observed != before:
+                require(matches(observed), "unexpected maintenance inventory change")
+                return observed
+        raise Refusal("maintenance inventory propagation timed out")
 
     def binding(self, owner, route, script):
         require(route and route[1] == owner.script and script, "unowned maintenance route")
@@ -422,9 +526,9 @@ class Maintenance:
         require(self.bound_inventory() == (route, scripts), "maintenance ownership changed")
         return route, scripts
 
-    def change_route(self, owner, before):
+    def change_route(self, owner, before, scripts):
         data = {"pattern": PATTERN, "script": owner.script}
-        require(self.route() == before, "route changed before write")
+        require(self.snapshot() == (before, scripts), "route changed before write")
         if before:
             response = cf(self.routes + "/" + before[0], "PUT", data)
             require(response["id"] == before[0], "route replacement uncertain")
@@ -433,31 +537,45 @@ class Maintenance:
         require(re.fullmatch(HEX_ID, response["id"]) and all(response.get(key, value) == value for key, value in data.items()),
                 "unexpected route write response")
         route = response["id"], owner.script
-        require(self.route() == route, "route write uncertain")
+        self.wait_inventory((before, scripts), lambda state: state == (route, scripts))
         print(f"Maintenance route={route[0]} script={owner.script} owner={owner.key}")
         return route
 
-    def remove_route(self, route):
+    def remove_route(self, route, scripts):
+        require(self.snapshot() == (route, scripts), "route removal ownership changed")
         result = cf(self.routes + "/" + route[0], "DELETE")
-        require(result["id"] == route[0] and self.route() is None, "route deletion uncertain")
+        self.wait_inventory((route, scripts), lambda state: state == (None, scripts),
+                            deleted=route[0], result=result)
 
     def remove_script(self, owner, scripts, remaining_route):
-        # Only the Worker just detached by this transaction may be removed.
+        before = remaining_route, scripts
         require(owner.script in scripts and (not remaining_route or remaining_route[1] != owner.script)
-                and self.route() == remaining_route and self.script_inventory() == scripts,
-                "Worker removal ownership changed")
-        result = cf(self.scripts + "/" + owner.script, "DELETE")
-        # A success payload is not a deletion receipt. Reject a contradictory
-        # identity and prove the exact change independently, without a retry.
-        observed = self.bound_inventory()
-        if isinstance(result, dict):
-            require(result.get("id") in (None, "", owner.script), "conflicting Worker deletion identity")
+                and self.snapshot() == before, "Worker removal ownership changed")
         remaining = {name: fields for name, fields in scripts.items() if name != owner.script}
-        require(observed == (remaining_route, remaining), "Worker removal uncertain")
+        self.require_bound(remaining_route, remaining)
+        result = cf(self.scripts + "/" + owner.script, "DELETE")
+        self.wait_inventory(before, lambda state: state == (remaining_route, remaining),
+                            deleted=owner.script, result=result)
+        return remaining
+
+    def activation_inventory(self):
+        route, scripts = self.snapshot()
+        if route is None and DETACHED.script in scripts:
+            self.require_bound(None, {name: row for name, row in scripts.items() if name != DETACHED.script})
+            require(self.draft_id != DETACHED_ROUTE and self.binding(
+                DETACHED, (DETACHED_ROUTE, DETACHED.script), scripts[DETACHED.script],
+            ) == DETACHED_BINDING, "detached Worker binding mismatch")
+            verify_public()
+            require_detached_history()
+            require_first_successor(self.owner)
+            verify_public()
+            scripts = self.remove_script(DETACHED, scripts, None)
+        self.require_bound(route, scripts)
+        return route, scripts
 
     def activate(self):
         owner = self.owner
-        previous, initial = self.bound_inventory()
+        previous, initial = self.activation_inventory()
         require(owner.script not in initial, "Worker name already exists")
         if previous:
             prior = previous_owner(previous[1], owner)
@@ -471,11 +589,17 @@ class Maintenance:
         require(upload["id"] == owner.script, "Worker upload identity invalid")
         subdomain = cf(path + "/subdomain", "POST", {"enabled": False, "previews_enabled": False})
         require(subdomain["enabled"] is False and subdomain["previews_enabled"] is False, "public preview enabled")
-        staged = self.script_inventory()
-        script = staged.get(owner.script)
-        require(script and script[0] == upload["etag"] and staged == {**initial, owner.script: script},
-                "Worker upload uncertain")
-        route = self.change_route(owner, previous)
+
+        def uploaded(state):
+            current, scripts = state
+            script = scripts.get(owner.script)
+            return current == previous and script and script[0] == upload["etag"] and scripts == {
+                **initial, owner.script: script,
+            }
+
+        _, staged = self.wait_inventory((previous, initial), uploaded)
+        script = staged[owner.script]
+        route = self.change_route(owner, previous, staged)
         try:
             wait_for_cover(owner, self.html)
             require(self.route() == route and self.script_inventory() == staged, "activation changed")
@@ -484,10 +608,10 @@ class Maintenance:
             # job may undo the new route. A lost write response is never retried.
             require(self.route() == route and self.script_inventory() == staged, "rollback ownership uncertain")
             if previous:
-                self.change_route(prior, route)
+                self.change_route(prior, route, staged)
                 wait_for_cover(prior, self.html)
             else:
-                self.remove_route(route)
+                self.remove_route(route, staged)
             self.remove_script(owner, staged, previous)
             raise
         if previous:
@@ -496,9 +620,10 @@ class Maintenance:
 
     def release(self):
         route, scripts = self.verify(self.owner)
-        self.remove_route(route)
+        self.remove_route(route, scripts)
         self.remove_script(self.owner, scripts, None)
         for attempt in range(12):
+            require(time.monotonic() < deadline, "maintenance time budget exhausted")
             try:
                 verify_public()
                 return
@@ -509,6 +634,8 @@ class Maintenance:
 
 
 def main():
+    global deadline
+    deadline = time.monotonic() + 360
     phase = os.environ["PHASE"]
     try:
         owner = validate_caller(phase)

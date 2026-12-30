@@ -54,8 +54,8 @@ advertising consent. Session cookies and request protections remain in use.
   unlinking requires server permission and confirmation. New-password
   confirmation is an independent browser field. Only the password manager
   may fill both fields.
-- The player card shows the first three heroes in selection order. Each
-  portrait fits in full without cropping. Empty slots keep the same size.
+- The player card shows the first three heroes in selection order. Portraits
+  fill square slots without stretching. Empty slots keep the same size.
   The API accepts existing pools of up to twelve heroes. Profile and teammate choices
   accept all 44 bundled heroes alongside live catalog additions, including
   during partial catalog refreshes.
