@@ -388,12 +388,15 @@ class MaintenanceTests(unittest.TestCase):
 
     def _check_failed_upload(self):
         prior = gate.FAILED_UPLOAD
-        owner = gate.Owner("52798502902", "1", "f" * 40)
+        skipped = gate.SKIPPED_COVER
+        owner = gate.Owner("52806306722", "1", "f" * 40)
         module, _ = gate.render(FILES, prior)
         self.assertEqual(len(module), 65883)
         self.assertEqual(gate.digest(module), "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae")
         for outcome in ("exact", "optional", "unknown", "source", "metadata", "failed", "wrong-step", "step-time",
-                        "handoff", "deploy", "rerun",
+                        "handoff", "deploy", "rerun", "wrong-history", "skipped-rerun", "skipped-ref", "skipped-id",
+                        "skipped-parent", "cover-ran", "cover-steps", "gate-steps", "deploy-steps", "qa-steps",
+                        "baseline", "extra-failure", "target", "cleanup", "foreign", "skipped-qa", "missing-run",
                         "parent", "intervening", "late-run", "active-qa", "caller", "denied", "public", "version",
                         "extra", "wrong-id", "etag", "wrong-time", "version-time", "secret", "extra-binding",
                         "apex", "other", "preview", "module", "drift", "lost", "delta"):
@@ -413,18 +416,43 @@ class MaintenanceTests(unittest.TestCase):
                                      conclusion="failure", started_at=gate.FAILED_START, completed_at=gate.FAILED_END),
                                 dict(name="Maintenance binding ", number=3, status="completed", conclusion="skipped"),
                                 success("Complete job", number=4)])
-            jobs = [cover, success("Candidate acceptance required gate", id=163433310362),
-                    dict(name="Deploy production", id=163433766310, status="completed", conclusion="skipped", steps=[]),
-                    dict(name="Dispatch automatic post-deploy live QA", id=163433767603, status="completed",
-                         conclusion="skipped", steps=[]), *[success(f"other {i}", id=i) for i in range(16)]]
-            for job in jobs:
-                job.update(run_id=int(prior.run), run_attempt=1, head_sha=prior.sha)
+            def historical(name, job_id, count):
+                return dict(id=job_id, name=name, status="completed", conclusion="success" if count else "skipped",
+                            steps=[success(f"step {i}", number=i) for i in range(1, count + 1)])
+
+            gate_name = "Candidate acceptance required gate"
+            baseline_name = "Exact baseline journeys and migration compatibility"
+            jobs = [historical(name, first, n) for name, first, _, n in gate.SHARED_JOBS]
+            jobs.extend([cover, historical(gate_name, 163433310362, 3), historical(baseline_name, 163430543793, 21)])
+            skipped_jobs = [historical(name, second, n) for name, _, second, n in gate.SHARED_JOBS]
+            baseline = historical(baseline_name, 163457079751, 21)
+            baseline["conclusion"] = "failure"
+            for step in baseline["steps"][16:]:
+                step["number"] += 12
+            for index in (13, 14, 16, 17):
+                baseline["steps"][index]["conclusion"] = "skipped"
+            baseline["steps"][12].update(
+                name="Run the full journey suite against the exact active baseline E artifact", conclusion="failure",
+                started_at="2026-12-30T17:53:28Z", completed_at="2026-12-30T17:55:48Z",
+            )
+            baseline["steps"][15]["name"] = "Remove baseline acceptance data"
+            skipped_jobs.extend([historical(gate_name, 163460304758, 0), historical("Cover production", 163460304753, 0),
+                                 baseline])
+            by_id = {job["id"]: job for job in jobs + skipped_jobs}
+            target = by_id[163457079784]["steps"][11]
+            target["name"] = "Run full journeys against the immutable candidate artifact"
+            for attempt, records in ((prior, jobs), (skipped, skipped_jobs)):
+                for job in records:
+                    job.update(run_id=int(attempt.run), run_attempt=1, head_sha=attempt.sha, head_branch="dev")
             run = dict(id=int(prior.run), run_attempt=1, head_sha=prior.sha, head_branch="dev", event="workflow_dispatch",
                        actor={"login": gate.BOT}, triggering_actor={"login": gate.BOT}, path=gate.DEPLOY,
                        repository={"full_name": gate.REPO}, head_repository={"full_name": gate.REPO},
-                       status="completed", conclusion="failure", workflow_id=24, run_number=12)
-            runs = [run, dict(run, id=int(owner.run), head_sha=owner.sha, run_number=13)]
-            commit = {"sha": owner.sha, "parents": [{"sha": prior.sha}]}
+                       status="completed", conclusion="failure", workflow_id=339062690, run_number=1315)
+            failed = dict(run, id=int(skipped.run), head_sha=skipped.sha, run_number=1316)
+            runs = [run, failed, dict(run, id=int(owner.run), head_sha=owner.sha, run_number=1317,
+                                      status="in_progress", conclusion=None)]
+            commit = {"sha": owner.sha, "parents": [{"sha": skipped.sha}]}
+            predecessor = {"sha": skipped.sha, "parents": [{"sha": prior.sha}]}
             if outcome == "optional":
                 del version["metadata"], cloud.detail["metadata"], cloud.detail["resources"]["script"]
             elif outcome == "unknown":
@@ -440,15 +468,43 @@ class MaintenanceTests(unittest.TestCase):
             elif outcome == "step-time":
                 cover["steps"][1]["completed_at"] = gate.FAILED_START
             elif outcome == "handoff":
-                jobs[3]["steps"] = [success("dispatch")]
+                by_id[163433767603]["steps"] = [success("dispatch")]
             elif outcome == "deploy":
-                jobs[2]["conclusion"] = "success"
+                by_id[163433766310]["conclusion"] = "success"
             elif outcome == "rerun":
                 run["run_attempt"] = 2
+            elif outcome == "wrong-history":
+                failed["workflow_id"] += 1
+            elif outcome == "skipped-rerun":
+                failed["run_attempt"] = 2
+            elif outcome == "skipped-ref":
+                failed["head_sha"] = prior.sha
+            elif outcome == "skipped-id":
+                by_id[163460304753]["id"] += 1
+            elif outcome == "skipped-parent":
+                predecessor["parents"] = []
+            elif outcome == "cover-ran":
+                by_id[163460304753]["conclusion"] = "success"
+            elif outcome in ("cover-steps", "gate-steps", "deploy-steps", "qa-steps"):
+                selected = {"cover-steps": 163460304753, "gate-steps": 163460304758,
+                            "deploy-steps": 163460306722, "qa-steps": 163460306168}
+                by_id[selected[outcome]]["steps"] = [success("Set up job")]
+            elif outcome == "baseline":
+                baseline["steps"][12]["name"] = "another failure"
+            elif outcome == "extra-failure":
+                baseline["steps"][13] = dict(baseline["steps"][12], number=14)
+            elif outcome == "target":
+                target["conclusion"] = "skipped"
+            elif outcome == "cleanup":
+                baseline["steps"][15]["conclusion"] = "skipped"
+            elif outcome == "foreign":
+                failed["actor"] = {"login": "foreign"}
+            elif outcome == "missing-run":
+                runs.pop(1)
             elif outcome == "parent":
                 commit["parents"].append({"sha": "0" * 40})
             elif outcome == "intervening":
-                runs[1]["run_number"] += 1
+                runs[2]["run_number"] += 1
             elif outcome == "version":
                 version["number"] = 2
             elif outcome == "extra":
@@ -481,12 +537,22 @@ class MaintenanceTests(unittest.TestCase):
                     return run
                 if path == f"/actions/runs/{prior.run}/attempts/1/jobs?per_page=100":
                     return {"jobs": jobs, "total_count": len(jobs)}
+                if path == "/actions/runs/" + skipped.run:
+                    return failed
+                if path == f"/actions/runs/{skipped.run}/attempts/1/jobs?per_page=100":
+                    return {"jobs": skipped_jobs, "total_count": len(skipped_jobs)}
                 if path == "/git/commits/" + owner.sha:
                     return commit
+                if path == "/git/commits/" + skipped.sha:
+                    return predecessor
                 if path.startswith("/actions/workflows/platform-production-deploy.yml/runs?"):
                     return {"workflow_runs": runs, "total_count": len(runs)}
                 if path.startswith("/actions/workflows/") and "head_sha=" + prior.sha in path:
                     return {"workflow_runs": [], "total_count": int(outcome == "active-qa")}
+                if path.startswith("/actions/workflows/") and "head_sha=" + skipped.sha in path:
+                    children = [dict(status="completed", head_sha=skipped.sha,
+                                     path=".github/workflows/" + path.split("/")[3])] if outcome == "skipped-qa" else []
+                    return {"workflow_runs": children, "total_count": len(children)}
                 raise AssertionError("unexpected historical read")
 
             def public():

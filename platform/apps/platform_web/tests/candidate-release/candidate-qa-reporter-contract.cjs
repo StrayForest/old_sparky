@@ -6018,6 +6018,30 @@ async function lifecycleCleanupHelperContract() {
   });
 }
 
+const inviteReadinessSteps = [
+  homeHydrationCheck.replace("page.locator", "playerPage.locator"),
+  'await expect.poll(() => playerPage.evaluate(() => document.visibilityState)).toBe("visible");',
+  'await expect(playerPage.getByLabel("Код приглашения")).toBeEditable();',
+  'await settleCandidatePendingRscFetchesBeforeNavigation(playerPage, true, "tournament_list_navigation");',
+];
+function hasCandidateInviteReadiness(source) {
+  const parsed = typescript.createSourceFile(candidateSourceFile, source, typescript.ScriptTarget.Latest, true);
+  const workflow = parsed.statements.find((step) => typescript.isExpressionStatement(step)
+    && typescript.isCallExpression(step.expression)
+    && step.expression.expression.getText(parsed) === "test"
+    && step.expression.arguments[0]?.text === "candidate:user-workflow");
+  const steps = workflow?.expression.arguments[1].body.statements.find(typescript.isTryStatement)
+    ?.tryBlock.statements.map((step) => step.getText(parsed)) ?? [];
+  const list = steps.indexOf('await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"), "registration_ui");');
+  const waiter = steps.findIndex((step) => step.startsWith("const inviteFlightWaiter = candidateInviteFlight.waitForCandidateInviteFlight("));
+  return list >= 0 && waiter > list + inviteReadinessSteps.length
+    && inviteReadinessSteps.every((step, index) => steps[list + 1 + index] === step);
+}
+assert.ok(hasCandidateInviteReadiness(candidateAcceptanceSource));
+for (const step of inviteReadinessSteps) {
+  assert.ok(!hasCandidateInviteReadiness(candidateAcceptanceSource.replace(step, `if (false) { ${step} }`)));
+}
+
 async function candidateInviteFlightWaiterContract() {
   const page = new EventEmitter();
   const frame = {};

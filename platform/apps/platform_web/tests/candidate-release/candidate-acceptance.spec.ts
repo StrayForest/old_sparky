@@ -4638,6 +4638,12 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     }
     workflowCheckpoint = "registration_ui";
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"), "registration_ui");
+    // The invite field exists in server HTML. Let the client start and finish
+    // list-page RSC requests before the code triggers router.push.
+    await expect(playerPage.locator('next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]')).toHaveCount(1);
+    await expect.poll(() => playerPage.evaluate(() => document.visibilityState)).toBe("visible");
+    await expect(playerPage.getByLabel("Код приглашения")).toBeEditable();
+    await settleCandidatePendingRscFetchesBeforeNavigation(playerPage, true, "tournament_list_navigation");
     const normalizedInviteCode = invite.code.trim().toUpperCase();
     const inviteTargetPath = `/tournaments/${encodeURIComponent(slug)}`;
     const inviteFlightWaiter = candidateInviteFlight.waitForCandidateInviteFlight(playerPage, {

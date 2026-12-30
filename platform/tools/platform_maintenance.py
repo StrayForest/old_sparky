@@ -180,6 +180,29 @@ class Owner:
 
 
 FAILED_UPLOAD = Owner("52798502901", "1", "8f5e689aaf5b5a166939a1d7fcce1dfad6960f05")
+SKIPPED_COVER = Owner("52806306721", "1", "c28f154afc0f0eba87099559e3ecc25893629b46")
+DEPLOY_WORKFLOW_ID = 339062690
+# The two authenticated attempts share these jobs. Columns are the job ID
+# in run 1315, job ID in run 1316 and step count (zero means skipped).
+SHARED_JOBS = (
+    ("Validate deployment dispatch", 163429645009, 163456340370, 8),
+    ("Build deterministic host-tools bundle in CI", 163429782914, 163456469607, 12),
+    ("Validate exact classifier artifact before build", 163429782952, 163456469941, 10),
+    ("Build deploy-only immutable release artifact in CI", 163429955480, 163456780180, 6),
+    ("Verify immutable production host capabilities", 163430005386, 163456628296, 38),
+    ("Production preflight", 163430542681, 163457080083, 0),
+    ("Publish exact non-runtime no-op source receipt", 163430543692, 163457080608, 0),
+    ("Authenticate exact report-only failed release and active baseline", 163430543742, 163457080456, 0),
+    ("Exact target artifact acceptance", 163430543762, 163457079784, 19),
+    ("Authenticate active production baseline and cumulative route", 163430543835, 163457079512, 0),
+    ("Dispatch exact-target baseline runtime proof", 163430545040, 163457080968, 0),
+    ("Validate exact-target baseline runtime proof", 163430545857, 163457081948, 0),
+    ("Build immutable release artifact in CI", 163430547221, 163457083066, 0),
+    ("Validate exact security provenance", 163431435270, 163458261282, 6),
+    ("Verify and seal exact target and baseline archives", 163431604821, 163458407828, 21),
+    ("Deploy production", 163433766310, 163460306722, 0),
+    ("Dispatch automatic post-deploy live QA", 163433767603, 163460306168, 0),
+)
 FAILED_MODULE_SHA = "8d9b89d21d7d9e0827eb6aa53f5748dcfb4ccb59237ad42a3876d9857287cfae"
 FAILED_START = "2026-12-30T17:11:56Z"
 FAILED_END = "2026-12-30T17:12:09Z"
@@ -399,7 +422,7 @@ def previous_owner(script, successor):
     return prior
 
 
-def require_terminal_qa(prior, run):
+def require_terminal_qa(prior, run, *, expect_empty=False):
     for workflow in ("platform-live-launch.yml", "platform-live-user-qa.yml", "platform-postdeploy-live-qa.yml"):
         page = github(f"/actions/workflows/{workflow}/runs?head_sha={prior.sha}&per_page=100")
         runs = page["workflow_runs"]
@@ -407,6 +430,7 @@ def require_terminal_qa(prior, run):
             item["status"] == "completed" and item["head_sha"] == prior.sha
             and item["path"] == ".github/workflows/" + workflow for item in runs
         ), "previous QA may still be active")
+        require(not expect_empty or not runs, "unexpected QA for historical failure")
     if run["conclusion"] == "success":
         title = f"Automatic post-deploy QA parent={prior.run}.{prior.attempt} source={prior.sha}"
         matches = [item for item in runs if item["display_title"] == title]
@@ -416,22 +440,50 @@ def require_terminal_qa(prior, run):
                 "missing terminal failed QA evidence")
 
 
+def repair_history(owner):
+    require(owner in (FAILED_UPLOAD, SKIPPED_COVER), "unknown repair history")
+    first = owner == FAILED_UPLOAD
+    run = actions_run(owner, DEPLOY)
+    require(type(run["run_attempt"]) is int and run["status"] == "completed" and run["conclusion"] == "failure"
+            and run["workflow_id"] == DEPLOY_WORKFLOW_ID and run["run_number"] == (1315 if first else 1316),
+            "wrong historical deployment")
+    expected = {
+        name: (upload_id if first else skipped_id, "success" if count else "skipped", count)
+        for name, upload_id, skipped_id, count in SHARED_JOBS
+    }
+    if first:
+        expected.update({
+            "Exact baseline journeys and migration compatibility": (163430543793, "success", 21),
+            "Candidate acceptance required gate": (163433310362, "success", 3),
+            "Cover production / Guard maintenance route": (163433519289, "failure", 4),
+        })
+    else:
+        expected.update({
+            "Exact baseline journeys and migration compatibility": (163457079751, "failure", 21),
+            "Candidate acceptance required gate": (163460304758, "skipped", 0),
+            "Cover production": (163460304753, "skipped", 0),
+        })
+    jobs = inventory(owner)
+    require(len(jobs) == len(expected) and {row["name"] for row in jobs} == expected.keys(),
+            "historical deployment inventory differs")
+    for job in jobs:
+        require(job["status"] == "completed" and job["head_branch"] == "dev"
+                and type(job["run_attempt"]) is int and isinstance(job.get("steps"), list)
+                and (job["id"], job["conclusion"], len(job["steps"])) == expected[job["name"]],
+                "historical deployment job differs")
+        for step in job["steps"]:
+            require(step["status"] == "completed" and (step["conclusion"] in ("success", "skipped")
+                    or (step["conclusion"] == "failure" and job["conclusion"] == "failure")),
+                    "unexpected historical deployment step")
+    require_terminal_qa(owner, run, expect_empty=True)
+    return {row["name"]: row for row in jobs}
+
+
 def require_failed_upload():
-    run = actions_run(FAILED_UPLOAD, DEPLOY)
-    require(type(run["run_attempt"]) is int and run["status"] == "completed" and run["conclusion"] == "failure",
-            "wrong failed upload run")
-    jobs = inventory(FAILED_UPLOAD)
-    cover = [row for row in jobs if row["name"] == "Cover production / Guard maintenance route"]
-    require(len(jobs) == 20 and len({row["id"] for row in jobs}) == 20
-            and all(row["status"] == "completed" and row["conclusion"] in ("success", "skipped", "failure")
-                    for row in jobs)
-            and [row["id"] for row in jobs if row["conclusion"] == "failure"] == [163433519289]
-            and len(cover) == 1 and cover[0]["id"] == 163433519289
-            and cover[0]["started_at"] == "2026-12-30T17:11:55Z"
-            and cover[0]["completed_at"] == "2026-12-30T17:12:11Z"
-            and require_pass(jobs, "Candidate acceptance required gate")["id"] == 163433310362,
-            "wrong failed upload jobs")
-    steps = cover[0]["steps"]
+    cover = repair_history(FAILED_UPLOAD)["Cover production / Guard maintenance route"]
+    require(cover["started_at"] == "2026-12-30T17:11:55Z" and cover["completed_at"] == "2026-12-30T17:12:11Z",
+            "wrong failed upload job window")
+    steps = cover["steps"]
     require([(s["number"], s["name"], s["status"], s["conclusion"]) for s in steps] == [
         (1, "Set up job", "completed", "success"),
         (2, "Apply exact maintenance policy", "completed", "failure"),
@@ -439,34 +491,52 @@ def require_failed_upload():
         (4, "Complete job", "completed", "success"),
     ] and steps[1]["started_at"] == FAILED_START and steps[1]["completed_at"] == FAILED_END,
             "wrong failed upload steps")
-    for name, job_id in (("Deploy production", 163433766310), ("Dispatch automatic post-deploy live QA", 163433767603)):
-        rows = [row for row in jobs if row["name"] == name]
-        require(len(rows) == 1 and rows[0]["id"] == job_id and rows[0]["conclusion"] == "skipped"
-                and rows[0]["steps"] == [], "failed upload reached deployment or QA")
-    require_terminal_qa(FAILED_UPLOAD, run)
-    return run
 
 
-def require_first_successor(owner, prior):
-    # Even a failed or cancelled successor consumes this authorization.
-    require(owner.attempt == "1" and int(owner.run) > int(FAILED_UPLOAD.run)
+def require_skipped_cover():
+    jobs = repair_history(SKIPPED_COVER)
+    baseline = jobs["Exact baseline journeys and migration compatibility"]
+    steps = baseline["steps"]
+    require([s["number"] for s in steps] == [*range(1, 17), *range(29, 34)]
+            and [s["conclusion"] for s in steps] == [
+                *(["success"] * 12), "failure", "skipped", "skipped", "success",
+                "skipped", "skipped", "success", "success", "success",
+            ], "wrong historical baseline steps")
+    failures = [(s["number"], s["name"], s["started_at"], s["completed_at"])
+                for s in steps if s["conclusion"] == "failure"]
+    require(failures == [(13, "Run the full journey suite against the exact active baseline E artifact",
+                          "2026-12-30T17:53:28Z", "2026-12-30T17:55:48Z")],
+            "wrong historical baseline failure")
+    target = jobs["Exact target artifact acceptance"]["steps"]
+    require(require_pass(steps, "Remove baseline acceptance data")["number"] == 16
+            and require_pass(target, "Run full journeys against the immutable candidate artifact")["number"] == 12,
+            "wrong historical acceptance steps")
+
+
+def require_first_successor(owner):
+    # Only the reviewed, never-started cover is accounted for. A later
+    # failure, cancellation or rerun cannot reuse this authorization.
+    require(owner.attempt == "1" and int(owner.run) > int(SKIPPED_COVER.run)
             and os.environ["DEPLOY_MODE"] == "deploy", "not the first upload successor")
-    commit = github("/git/commits/" + owner.sha)
-    require(commit["sha"] == owner.sha and [item["sha"] for item in commit["parents"]] == [FAILED_UPLOAD.sha],
-            "not the direct upload successor")
+    for sha, parent in ((owner.sha, SKIPPED_COVER.sha), (SKIPPED_COVER.sha, FAILED_UPLOAD.sha)):
+        commit = github("/git/commits/" + sha)
+        require(commit["sha"] == sha and [item["sha"] for item in commit["parents"]] == [parent],
+                "not the direct repair successor")
     page = github("/actions/workflows/platform-production-deploy.yml/runs"
                   "?branch=dev&created=%3E%3D2026-12-30&per_page=100")
     runs = page["workflow_runs"]
     require(len(runs) == page["total_count"] < 100 and all(
-        row["path"] == DEPLOY and row["head_branch"] == "dev" and row["workflow_id"] == prior["workflow_id"]
+        row["path"] == DEPLOY and row["head_branch"] == "dev" and row["workflow_id"] == DEPLOY_WORKFLOW_ID
         and type(row["id"]) is int and type(row["run_number"]) is int and type(row["run_attempt"]) is int
         for row in runs
     ), "incomplete successor history")
-    recent = sorted((row["id"], row["run_number"], row["head_sha"], row["run_attempt"]) for row in runs
-                    if row["id"] >= int(FAILED_UPLOAD.run))
+    recent = sorted((row["id"], row["run_number"], row["head_sha"], row["run_attempt"],
+                     row["status"], row["conclusion"]) for row in runs
+                    if row["id"] >= int(FAILED_UPLOAD.run) or row["run_number"] >= 1315)
     require(recent == [
-        (int(FAILED_UPLOAD.run), prior["run_number"], FAILED_UPLOAD.sha, 1),
-        (int(owner.run), prior["run_number"] + 1, owner.sha, 1),
+        (int(FAILED_UPLOAD.run), 1315, FAILED_UPLOAD.sha, 1, "completed", "failure"),
+        (int(SKIPPED_COVER.run), 1316, SKIPPED_COVER.sha, 1, "completed", "failure"),
+        (int(owner.run), 1317, owner.sha, 1, "in_progress", None),
     ] and validate_caller("activate") == owner, "intervening or ambiguous deployment")
 
 
@@ -682,8 +752,9 @@ class Maintenance:
         remaining = dict(scripts)
         script = remaining.pop(FAILED_UPLOAD.script)
         self.require_bound(None, remaining)
-        prior = require_failed_upload()
-        require_first_successor(self.owner, prior)
+        require_failed_upload()
+        require_skipped_cover()
+        require_first_successor(self.owner)
         module, _ = render(self.files, FAILED_UPLOAD)
         require(len(module) == 65883 and digest(module) == FAILED_MODULE_SHA, "failed upload source differs")
         path = self.scripts + "/" + FAILED_UPLOAD.script
@@ -692,7 +763,7 @@ class Maintenance:
         verify_module(path, module)
         require_disabled(path)
         require(self.snapshot() == (None, scripts), "failed upload inventory changed")
-        require_first_successor(self.owner, prior)
+        require_first_successor(self.owner)
         verify_public()
         # remove_script checks both inventories immediately before the only
         # DELETE and verifies the exact delta. No route operation is allowed.

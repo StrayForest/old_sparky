@@ -229,8 +229,8 @@ following evidence for the same source.
 
 #### Verify the failed upload
 
-Only the first automatic deploy of a direct child of
-`8f5e689aaf5b5a166939a1d7fcce1dfad6960f05` may remove the detached
+Only automatic deployment number 1317 on attempt one, for a direct child of
+`c28f154afc0f0eba87099559e3ecc25893629b46`, may remove the detached
 `osa-maint-52798502901-1-8f5e689aaf5b` before starting setup.
 Review the controller and exact source independently before publication.
 The existing production job performs all checks with the configured account.
@@ -238,9 +238,17 @@ Do not invoke it manually.
 
 1. Require the exact bot run 52798502901/1, passed acceptance gate,
    failed cover job 163433519289 with no binding, skipped deploy and QA
-   dispatch with empty steps, and no active QA. Require the immediate
-   next workflow run number on attempt one and complete deployment history
-   without an intervening run. Revalidate the current caller before removal.
+   dispatch with empty steps, and no QA runs. Bind this source
+   `8f5e689aaf5b5a166939a1d7fcce1dfad6960f05` as the sole parent of
+   the skipped-cover source above. Require workflow 339062690 runs 1315,
+   1316 and 1317 in order, without any extra attempt or delivery.
+   Verify both historical 20-job inventories with the command above.
+   For bot run 52806306721/1 require successful target acceptance and
+   only baseline job 163457079751 failing at step 13, with successful cleanup.
+   Check `.jobs[] | select(.conclusion=="skipped") | [.id,.name,.steps]`.
+   The gate (163460304758), cover (163460304753), deploy (163460306722)
+   and QA dispatch (163460306168) must all be skipped with empty step arrays.
+   Require no QA runs for either source. Revalidate the history and caller before removal.
 2. Require the Draft route alone, no other maintenance Worker, and a fresh
    unmarked visitor HTTP 200. If the script is absent, skip repair.
    Require creation and modification within the failed step on 2026-12-30
