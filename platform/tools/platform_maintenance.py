@@ -96,12 +96,18 @@ def cf(path, method="GET", data=None, *, boundary=None):
         stage = {"GET": "CF script read", "PUT": "CF upload", "DELETE": "CF script removal"}[method]
     raw, _ = request("api.cloudflare.com", "/client/v4" + path, stage=stage, method=method, headers=headers, body=data)
     answer = json.loads(raw)
-    require(answer["success"] is True and not answer.get("errors"), f"{stage} refused")
-    result = answer["result"]
-    info = answer.get("result_info") or {}
-    if isinstance(result, list):
-        require(info.get("total_pages", 1) <= 1 and info.get("total_count", len(result)) == len(result),
-                "incomplete Cloudflare list")
+    require(isinstance(answer, dict) and answer.get("success") is True
+            and answer.get("errors", []) == [] and ("result" in answer or stage == "CF script removal"),
+            f"{stage} refused")
+    result = answer.get("result")
+    if method == "GET":
+        require(isinstance(result, list), "invalid Cloudflare list")
+        info = answer.get("result_info")
+        if info is not None:
+            expected = {"page": 1, "total_pages": 1, "count": len(result), "total_count": len(result)}
+            require(isinstance(info, dict) and not info.get("cursor") and not info.get("cursors")
+                    and all(key not in info or type(info[key]) is int and info[key] == value
+                            for key, value in expected.items()), "incomplete Cloudflare list")
     return result
 
 
@@ -287,6 +293,11 @@ def multipart(module, pair):
     return raw, boundary
 
 
+def verify_public():
+    _, headers = request(DOMAIN, "/?reopened=" + secrets.token_hex(8), status=200)
+    require(headers.get(MARKER) is None, "maintenance still visible")
+
+
 def verify_visitor(owner, html):
     for path, body, mime in (("/", html, "text/html"), ("/api/", b'{"status":"maintenance"}', "application/json")):
         data, headers = request(DOMAIN, path + "?maintenance=" + secrets.token_hex(8), status=503, limit=131072)
@@ -353,28 +364,50 @@ class Maintenance:
                 and zones[0]["status"] == "active" and re.fullmatch(HEX_ID, zones[0]["id"]), "wrong active zone")
         self.routes = f"/zones/{zones[0]['id']}/workers/routes"
         self.scripts = f"/accounts/{account}/workers/scripts"
+        self.draft_id = None
 
     def route(self):
         routes = cf(self.routes)
-        apex = [r for r in routes if r["pattern"] == PATTERN]
-        draft = [r for r in routes if (r["pattern"], r.get("script")) == DRAFT]
+        require(isinstance(routes, list) and all(
+            isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(HEX_ID, row["id"])
+            and isinstance(row.get("script"), str) and row["script"] for row in routes
+        ), "invalid route inventory")
+        apex = [r for r in routes if r.get("pattern") == PATTERN]
+        draft = [r for r in routes if (r.get("pattern"), r["script"]) == DRAFT]
         require(len(apex) <= 1 and len(draft) == 1 and len(routes) == len(apex) + 1,
                 "unexpected route inventory")
+        require(self.draft_id in (None, draft[0]["id"]), "Draft route changed")
+        self.draft_id = draft[0]["id"]
         if not apex:
             return None
         row = apex[0]
-        require(re.fullmatch(HEX_ID, row["id"]) and row["id"] != draft[0]["id"] and row.get("script"),
-                "invalid maintenance route")
+        require(row["id"] != self.draft_id, "invalid maintenance route")
         return row["id"], row["script"]
 
-    def script(self, owner):
-        found = [row for row in cf(self.scripts) if row["id"] == owner.script]
-        if not found:
-            return None
-        require(len(found) == 1, "ambiguous Worker")
-        fields = tuple(found[0][field] for field in ("etag", "created_on", "modified_on"))
-        require(all(isinstance(field, str) and field for field in fields), "missing Worker identity")
-        return fields
+    def script_inventory(self):
+        rows = cf(self.scripts)
+        require(isinstance(rows, list), "invalid Worker inventory")
+        scripts = {}
+        for row in rows:
+            name = row.get("id") if isinstance(row, dict) else None
+            require(isinstance(name, str) and name and name == name.strip() and name not in scripts,
+                    "invalid or duplicate Worker identity")
+            fields = tuple(row.get(field) for field in ("etag", "created_on", "modified_on"))
+            if name.startswith("osa-maint-"):
+                # Keep the original three-field activation fingerprint.
+                require(all(isinstance(field, str) and field for field in fields), "missing Worker identity")
+            else:
+                fields += (row.get("tag"), row.get("deployment_id"))
+            scripts[name] = fields
+        require(DRAFT[1] in scripts, "Draft Worker missing")
+        return scripts
+
+    def bound_inventory(self):
+        route = self.route()
+        scripts = self.script_inventory()
+        maintenance = {name for name in scripts if name.startswith("osa-maint-")}
+        require(maintenance == ({route[1]} if route else set()), "unbound maintenance Worker")
+        return route, scripts
 
     def binding(self, owner, route, script):
         require(route and route[1] == owner.script and script, "unowned maintenance route")
@@ -382,13 +415,12 @@ class Maintenance:
         return digest(encode([owner.key, self.routes, route, script, digest(module)]))
 
     def verify(self, owner):
-        route = self.route()
-        script = self.script(owner)
-        fingerprint = self.binding(owner, route, script)
+        route, scripts = self.bound_inventory()
+        fingerprint = self.binding(owner, route, scripts.get(owner.script))
         evidence(owner, fingerprint)
         verify_visitor(owner, self.html)
-        require(self.route() == route and self.script(owner) == script, "maintenance ownership changed")
-        return route, script
+        require(self.bound_inventory() == (route, scripts), "maintenance ownership changed")
+        return route, scripts
 
     def change_route(self, owner, before):
         data = {"pattern": PATTERN, "script": owner.script}
@@ -409,61 +441,66 @@ class Maintenance:
         result = cf(self.routes + "/" + route[0], "DELETE")
         require(result["id"] == route[0] and self.route() is None, "route deletion uncertain")
 
-    def remove_script(self, owner, script):
-        route = self.route()
-        require((not route or route[1] != owner.script) and script and self.script(owner) == script,
-                "script still active or changed")
+    def remove_script(self, owner, scripts, remaining_route):
+        # Only the Worker just detached by this transaction may be removed.
+        require(owner.script in scripts and (not remaining_route or remaining_route[1] != owner.script)
+                and self.route() == remaining_route and self.script_inventory() == scripts,
+                "Worker removal ownership changed")
         result = cf(self.scripts + "/" + owner.script, "DELETE")
-        require(result is None or result.get("id") == owner.script, "unexpected Worker deletion response")
-        require(self.script(owner) is None, "script removal uncertain")
+        # A success payload is not a deletion receipt. Reject a contradictory
+        # identity and prove the exact change independently, without a retry.
+        observed = self.bound_inventory()
+        if isinstance(result, dict):
+            require(result.get("id") in (None, "", owner.script), "conflicting Worker deletion identity")
+        remaining = {name: fields for name, fields in scripts.items() if name != owner.script}
+        require(observed == (remaining_route, remaining), "Worker removal uncertain")
 
     def activate(self):
         owner = self.owner
-        body, boundary = multipart(self.module, production_addresses(owner))
-        previous = self.route()
-        require(self.script(owner) is None, "Worker name already exists")
+        previous, initial = self.bound_inventory()
+        require(owner.script not in initial, "Worker name already exists")
         if previous:
             prior = previous_owner(previous[1], owner)
-            checked, previous_script = self.verify(prior)
-            require(checked == previous, "stale route changed")
+            require(self.verify(prior) == (previous, initial), "stale route changed")
+        else:
+            verify_public()
+        body, boundary = multipart(self.module, production_addresses(owner))
+        require(self.bound_inventory() == (previous, initial), "pre-activation inventory changed")
         path = self.scripts + "/" + owner.script
         upload = cf(path, "PUT", body, boundary=boundary)
         require(upload["id"] == owner.script, "Worker upload identity invalid")
         subdomain = cf(path + "/subdomain", "POST", {"enabled": False, "previews_enabled": False})
         require(subdomain["enabled"] is False and subdomain["previews_enabled"] is False, "public preview enabled")
-        script = self.script(owner)
-        require(script and script[0] == upload["etag"], "Worker upload uncertain")
-        if previous:
-            require(self.script(prior) == previous_script, "old Worker changed")
+        staged = self.script_inventory()
+        script = staged.get(owner.script)
+        require(script and script[0] == upload["etag"] and staged == {**initial, owner.script: script},
+                "Worker upload uncertain")
         route = self.change_route(owner, previous)
         try:
             wait_for_cover(owner, self.html)
-            require(self.route() == route and self.script(owner) == script, "activation changed")
+            require(self.route() == route and self.script_inventory() == staged, "activation changed")
         except Exception:
             # Only a positively identified setup failure before the production
             # job may undo the new route. A lost write response is never retried.
-            require(self.route() == route and self.script(owner) == script, "rollback ownership uncertain")
+            require(self.route() == route and self.script_inventory() == staged, "rollback ownership uncertain")
             if previous:
-                require(self.script(prior) == previous_script, "previous Worker changed")
                 self.change_route(prior, route)
                 wait_for_cover(prior, self.html)
             else:
                 self.remove_route(route)
-            require(self.route() == previous, "rollback uncertain")
-            self.remove_script(owner, script)
+            self.remove_script(owner, staged, previous)
             raise
         if previous:
-            self.remove_script(prior, previous_script)
+            self.remove_script(prior, staged, route)
         return self.binding(owner, route, script)
 
     def release(self):
-        route, script = self.verify(self.owner)
+        route, scripts = self.verify(self.owner)
         self.remove_route(route)
-        self.remove_script(self.owner, script)
+        self.remove_script(self.owner, scripts, None)
         for attempt in range(12):
             try:
-                _, headers = request(DOMAIN, "/?reopened=" + secrets.token_hex(8))
-                require(not headers.get(MARKER), "maintenance still visible")
+                verify_public()
                 return
             except (OSError, http.client.HTTPException, Refusal):
                 if attempt == 11:

@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,8 @@ from tools import platform_maintenance as gate
 
 read_addresses = gate.production_addresses
 verify_edge = gate.verify_visitor
+http_request = gate.request
+cloud_request = gate.cf
 ROOT = Path(__file__).resolve().parents[2]
 FILES = {path: (ROOT / path).read_bytes() for path in gate.FILES}
 OWNER = gate.Owner("100", "1", "a" * 40)
@@ -37,13 +40,19 @@ def success(name, **extra):
 class Cloud:
     def __init__(self):
         self.routes = [{"pattern": gate.DRAFT[0], "script": gate.DRAFT[1], "id": "4" * 32}]
-        self.scripts = {}
+        self.scripts = {
+            gate.DRAFT[1]: {"id": gate.DRAFT[1]},
+            "foreign": {"id": "foreign", "etag": "untouched"},
+        }
+        self.after_delete = mock.Mock(return_value=None)
+        self.reads = []
         self.writes = []
 
     def __call__(self, path, method="GET", data=None, *, boundary=None):
         routes = f"/zones/{ZONE}/workers/routes"
         scripts = f"/accounts/{ACCOUNT}/workers/scripts"
         if method == "GET":
+            self.reads.append(path)
             if path == f"/zones?name={gate.DOMAIN}&account.id={ACCOUNT}":
                 return [{"account": {"id": ACCOUNT}, "name": gate.DOMAIN, "status": "active", "id": ZONE}]
             if path == routes:
@@ -61,8 +70,7 @@ class Cloud:
                 self.scripts[name] = dict(id=name, etag="test", created_on="start", modified_on="end")
                 return self.scripts[name]
             if method == "DELETE":
-                del self.scripts[name]
-                return None
+                return self.after_delete(self.scripts.pop(name))
         if method == "POST" and path == routes:
             self.routes.append(dict(data, id=ROUTE))
             return {"id": ROUTE, **data}
@@ -87,6 +95,7 @@ class MaintenanceTests(unittest.TestCase):
             mock.patch.object(gate, "github", side_effect=lambda path, raw: FILES[path.split("?")[0][10:]]),
             mock.patch.object(gate, "production_addresses", return_value=(IPV4, IPV6)),
             mock.patch.object(gate, "verify_visitor"),
+            mock.patch.object(gate, "request", return_value=(b"", {})),
             mock.patch.object(gate.time, "sleep"),
         ):
             patch.start()
@@ -95,6 +104,8 @@ class MaintenanceTests(unittest.TestCase):
     def test_owner_only_release_and_changed_binding(self):
         controller = gate.Maintenance(OWNER)
         fingerprint = controller.activate()
+        self.assertEqual(gate.request.call_args.kwargs["status"], 200)
+        gate.request.reset_mock()
         jobs = [success("Cover production / Guard maintenance route",
                         steps=[success("Maintenance binding " + fingerprint)])]
         with mock.patch.object(gate, "inventory", return_value=jobs):
@@ -109,10 +120,59 @@ class MaintenanceTests(unittest.TestCase):
                 with mock.patch.dict(item, change), self.assertRaises(gate.Refusal):
                     controller.release()
             self.assertEqual(self.cloud.routes[1]["script"], OWNER.script)
-            with mock.patch.object(gate, "request", return_value=(b"", {})):
-                controller.release()
-        self.assertEqual(len(self.cloud.routes), 1)
-        self.assertEqual(self.cloud.scripts, {})
+            controller.release()
+        self.assertEqual(self.cloud.routes, Cloud().routes)
+        self.assertEqual(self.cloud.scripts, Cloud().scripts)
+        gate.request.assert_called_once()
+
+        # The response is opaque unless it explicitly identifies a Worker.
+        # Only a complete, unchanged inventory minus this one script proves deletion.
+        for outcome, succeeds in (
+            ({}, True), ({"id": OWNER.script}, True), ({"status": "ok"}, True), (True, True),
+            ({"id": None}, True), ({"id": ""}, True), ({"id": "foreign"}, False), ({"id": []}, False),
+            ("retained", False), ("missing", False), ("changed", False), ("draft", False),
+            ("duplicate", False), ("route", False), ("lost", False),
+        ):
+            cloud = Cloud()
+
+            def after_delete(worker):
+                cloud.reads.clear()
+                if outcome == "retained":
+                    cloud.scripts[worker["id"]] = worker
+                elif outcome == "missing":
+                    del cloud.scripts["foreign"]
+                elif outcome == "changed":
+                    cloud.scripts["foreign"]["etag"] = "changed"
+                elif outcome == "draft":
+                    del cloud.scripts[gate.DRAFT[1]]
+                elif outcome == "duplicate":
+                    cloud.scripts["unexpected"] = {"id": "foreign"}
+                elif outcome == "route":
+                    cloud.routes[0]["id"] = "9" * 32
+                elif outcome == "lost":
+                    raise gate.Refusal("write response lost")
+                return outcome
+
+            cloud.after_delete.side_effect = after_delete
+            with self.subTest(outcome=outcome), mock.patch.object(gate, "cf", cloud), mock.patch.object(
+                gate, "inventory", return_value=jobs,
+            ):
+                candidate = gate.Maintenance(OWNER)
+                self.assertEqual(candidate.activate(), fingerprint)
+                gate.request.reset_mock()
+                if succeeds:
+                    candidate.release()
+                    self.assertEqual(cloud.routes, Cloud().routes)
+                    self.assertEqual(cloud.scripts, Cloud().scripts)
+                    gate.request.assert_called_once()
+                else:
+                    with self.assertRaises(gate.Refusal):
+                        candidate.release()
+                    gate.request.assert_not_called()
+                if isinstance(outcome, dict):
+                    self.assertEqual(cloud.reads, [candidate.routes, candidate.scripts])
+                self.assertEqual([path for method, path in cloud.writes if method == "DELETE"],
+                                 [candidate.routes + "/" + ROUTE, candidate.scripts + "/" + OWNER.script])
 
     def test_atomic_takeover_and_late_release(self):
         first = gate.Maintenance(OWNER)
@@ -123,10 +183,19 @@ class MaintenanceTests(unittest.TestCase):
             gate, "previous_owner", return_value=OWNER,
         ):
             second = gate.Maintenance(NEXT)
+            gate.request.reset_mock()
+            with mock.patch.object(gate, "wait_for_cover", side_effect=[gate.Refusal("probe"), None]):
+                with self.assertRaises(gate.Refusal):
+                    second.activate()
+            self.assertEqual(first.route(), (ROUTE, OWNER.script))
+            self.assertIn(OWNER.script, self.cloud.scripts)
+            self.assertNotIn(NEXT.script, self.cloud.scripts)
             second.activate()
             with self.assertRaises(gate.Refusal):
                 first.release()
         self.assertEqual(second.route(), (ROUTE, NEXT.script))
+        gate.request.assert_not_called()
+        self.assertEqual(self.cloud.scripts["foreign"], Cloud().scripts["foreign"])
         self.assertNotIn(OWNER.script, self.cloud.scripts)
         self.assertFalse(any(method == "DELETE" and "/routes/" in path for method, path in self.cloud.writes))
 
@@ -137,9 +206,17 @@ class MaintenanceTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(gate.Refusal):
                 controller.activate()
             self.cloud.routes.pop()
-        self.cloud.scripts[OWNER.script] = dict(id=OWNER.script, etag="old", created_on="start", modified_on="end")
-        with self.assertRaises(gate.Refusal):
+        for name in (OWNER.script, NEXT.script):
+            worker = dict(id=name, etag="old", created_on="start", modified_on="end")
+            with mock.patch.dict(self.cloud.scripts, {name: worker}), self.assertRaises(gate.Refusal):
+                controller.activate()
+        with mock.patch.dict(self.cloud.scripts, {}, clear=True), self.assertRaises(gate.Refusal):
             controller.activate()
+        gate.request.assert_not_called()
+        for result in ((b"", {gate.MARKER: OWNER.key}), (b"", {gate.MARKER: ""}), gate.Refusal("edge HTTP 503")):
+            with mock.patch.object(gate, "request", side_effect=[result]), self.assertRaises(gate.Refusal):
+                controller.activate()
+        gate.production_addresses.assert_not_called()
         self.assertFalse(self.cloud.writes)
 
     def test_predeployment_probe_failure_undoes_only_known_writes(self):
@@ -147,7 +224,7 @@ class MaintenanceTests(unittest.TestCase):
         with mock.patch.object(gate, "wait_for_cover", side_effect=gate.Refusal("probe")), self.assertRaises(gate.Refusal):
             controller.activate()
         self.assertIsNone(controller.route())
-        self.assertEqual(self.cloud.scripts, {})
+        self.assertEqual(self.cloud.scripts, Cloud().scripts)
 
         def drift(*_):
             self.cloud.routes[1]["script"] = "foreign"
@@ -317,8 +394,23 @@ class MaintenanceTests(unittest.TestCase):
             response = factory.return_value.getresponse.return_value
             response.status = 403
             with self.assertRaisesRegex(gate.Refusal, r"^CF zone HTTP 403$"):
-                gate.request("api.cloudflare.com", "/private", stage="CF zone")
+                http_request("api.cloudflare.com", "/private", stage="CF zone")
             response.read.assert_not_called()
+        envelope = {"success": True, "errors": [], "result": [{"id": gate.DRAFT[1]}]}
+        with mock.patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fixture"}):
+            gate.request.return_value = (b'{"success":true}', {})
+            self.assertIsNone(cloud_request("/accounts/fixture/workers/scripts/owned", "DELETE"))
+            with self.assertRaises(gate.Refusal):
+                cloud_request("/accounts/fixture/workers/scripts")
+            for invalid in (
+                {"success": False}, {"errors": [{"code": 1}]}, {"errors": None}, {"result": {}},
+                {"result_info": {"total_pages": 2}}, {"result_info": {"total_count": 2}},
+                {"result_info": {"page": 2}}, {"result_info": {"count": 0}},
+                {"result_info": {"cursor": "more"}}, {"result_info": {"cursors": {"after": "next"}}},
+            ):
+                gate.request.return_value = (json.dumps({**envelope, **invalid}).encode(), {})
+                with self.subTest(invalid=invalid), self.assertRaises(gate.Refusal):
+                    cloud_request("/accounts/fixture/workers/scripts")
         html = b"maintenance page"
         headers = {gate.MARKER: OWNER.key, "Cache-Control": "no-store", "Retry-After": "60"}
         page = (html, {**headers, "Content-Type": "text/html"})
@@ -370,7 +462,12 @@ class MaintenanceTests(unittest.TestCase):
             "platform/docs/deployment-runbook.md", "platform/docs/cloudflare-production-checklist.md",
             "platform/docs/production-architecture.md", "platform/docs/csp-live-qa-runbook.md",
         ]
-        for changed in (runtime_paths, paths):
+        cleanup_paths = [
+            edge, "platform/tools/platform_maintenance.py", "platform/tests/test_platform_maintenance.py",
+            "platform/tests/test_platform_secret_job_isolation.py", "platform/docs/cloudflare-production-checklist.md",
+            "platform/docs/csp-live-qa-runbook.md", "platform/docs/test-suite-governance.md",
+        ]
+        for changed in (runtime_paths, paths, cleanup_paths):
             for route in (
                 classifier.classify(changed, event="push", target_sha=OWNER.sha, branch="dev"),
                 classifier.classify_cumulative_baseline_paths(changed, target_sha=OWNER.sha),

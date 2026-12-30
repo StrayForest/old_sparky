@@ -167,7 +167,11 @@ with `gh api "repos/StrayForest/old_sparky/actions/runs/$RUN/attempts/$ATTEMPT/j
 Repeat with the authorized post-deploy run and attempt. Require all of the
 following evidence for the same source.
 
-1. `Cover production / Guard maintenance route` records the route ID,
+1. Before any activation write, require complete same-account Worker and
+   same-zone route inventories. The only allowed `osa-maint-*` script is one
+   bound to the proven prior apex route. An uncovered apex must answer a
+   fresh visitor GET with HTTP 200 and no maintenance header before setup.
+   `Cover production / Guard maintenance route` records the route ID,
    `osa-maint-<run>-<attempt>-<short-sha>` and the full owner identity.
    The successful binding step commits to that route, script metadata,
    rendered module and source. Both `/` and `/api/` from a hosted runner
@@ -178,11 +182,17 @@ following evidence for the same source.
 2. Require the exact authorized [QA sequence](csp-live-qa-runbook.md#automatic-post-deployment-qa-and-explicit-diagnostics).
    `Confirm maintenance at handoff` checks the same binding and 503 responses.
    Only successful Public QA, authenticated UserQA and cleanup let
-   `Reopen after verified cleanup` recheck the owner, remove the route and
-   script, verify the remaining Draft route and confirm a public 200 with
-   no maintenance marker. Keep install and reopening results separate.
-3. On failure retain cover. Record the fixed stage, HTTP status if present
-   and non-secret owner evidence. Correct the underlying cause through the
+   `Reopen after verified cleanup` recheck the owner and remove the exact
+   route and Worker. Require HTTP 200 and provider success without errors.
+   A DELETE payload can omit the Worker ID. A conflicting ID stops the job.
+   Require fresh complete inventories proving that only the target vanished.
+   The Draft route ID and binding, remaining Worker names and available
+   identity metadata must be unchanged. Finally require public HTTP 200
+   without `X-Old-Sparky-Maintenance`, even as an empty header.
+3. Record install, QA child results, UserQA cleanup, edge removal and
+   visitor reopening separately. A failure after route removal can leave
+   the site open. Retain any remaining cover and record the fixed stage,
+   HTTP status if present and non-secret owner evidence. Correct the cause through the
    [release procedure](deployment-runbook.md). A fresh automatic deployment
    can replace the same route in one write only after proof of the older
    terminal deployment, no active QA children, failed or cancelled matching
@@ -192,9 +202,34 @@ following evidence for the same source.
 4. For missing evidence, drift, partial setup, failed removal or a foreign
    route, stop. Have the account owner compare the read-only route and script
    inventory, timestamps and deployment evidence under independent review.
-   Retain any still-active protection. Require a reviewed, exact-owner repair
-   plan before changes, including cleanup of any proven detached script.
-   Never delete a route by pattern, retry a lost write or bypass QA to reopen.
+   Bind the account, zone, deployment run, attempt, source, route ID and
+   script name to the activation record. Record whether the exact route is
+   absent and whether the script remains detached. A fresh activation never
+   adopts or deletes detached scripts. If one remains, require a reviewed
+   exact-owner repair plan. Never delete by pattern, retry DELETE or replay
+   QA to repair the workflow conclusion.
+
+After uncertain removal, use this read-only check from a visitor network
+outside production egress. It discards the body and reports no headers.
+
+```bash
+/usr/bin/python3 -I -B - <<'PY'
+import http.client, secrets
+connection = http.client.HTTPSConnection("old-sparky.com", timeout=15)
+try:
+    connection.request("GET", "/?reopened=" + secrets.token_hex(8))
+    response = connection.getresponse()
+    if response.status != 200 or response.getheader("X-Old-Sparky-Maintenance") is not None:
+        raise SystemExit("Public reopening unconfirmed")
+    print("Visitor HTTP 200, maintenance marker absent")
+finally:
+    connection.close()
+PY
+```
+
+Record the observation with the exact source and attempt. It proves public
+availability only. Keep the original sequencer conclusion and require the
+next automatic release to earn its own install, QA and reopening evidence.
 
 ## Origin protection
 

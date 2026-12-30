@@ -74,7 +74,7 @@ jobs:
               response = connection.getresponse()
               raw = response.read(65537)
               connection.close()
-              expected = "37dbc1ccf6897c80ba965509deb9c7eaf21786b23b60eff63bf2161a7a0679cc"
+              expected = "f8e76633faf1fe5ea3fa3fe13a71d991207b2b04d8b4f9ba3b2b50586dfaedf7"
               if response.status != 200:
                   raise SystemExit(f"GitHub controller HTTP {response.status}")
               if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected:
