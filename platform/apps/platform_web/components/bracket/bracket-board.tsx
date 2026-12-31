@@ -25,6 +25,7 @@ import { BracketTeams, TeamCrest } from "./bracket-teams";
 import "./bracket.css";
 
 const PANNING_IGNORE_SELECTOR = "button:not(.team-name-label),input,select,textarea,a,[role='button']";
+const initialSize = { width: 1016, height: 523 };
 
 type PanState = {
   pointerId: number;
@@ -191,7 +192,9 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onV
   const zoomPoint = useRef<{ x: number; y: number; col: number; row: number; index: number } | null>(null);
   const [notice, setNotice] = useState("");
   const [workline, setWorkline] = useState<HTMLDivElement | null>(null);
-  const [size, setSize] = useState(restore?.size ?? { width: 1016, height: 523 });
+  const [measuredSize, setSize] = useState(restore?.size);
+  const size = measuredSize ?? initialSize;
+  const firstLayout = useRef(!restore);
   const [scroll, setScroll] = useState(restore?.scroll ?? { x: 0, y: 0 });
   const pendingScroll = useRef(restore?.scroll);
   const [busy, setBusy] = useState(true);
@@ -208,7 +211,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onV
     const observer = new ResizeObserver(() => {
       const width = shell.clientWidth;
       const height = Math.max(1, shell.clientHeight - 43);
-      setSize((prev) => prev.width === width && prev.height === height ? prev : { width, height });
+      setSize((prev) => prev?.width === width && prev.height === height ? prev : { width, height });
     });
     observer.observe(shell);
     return () => observer.disconnect();
@@ -395,10 +398,19 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onV
     if (keyboard) setQuery("");
     const offset = size.width < 738 && column <= size.width * .56
       ? (current === rounds.length - 2 ? .5 : -.5) * column : 0;
-    shell.scrollTo(card.x + cardWidth / 2 + offset - size.width / 2, geometry.center - size.height / 2);
+    let top = geometry.center - size.height / 2;
+    if (firstLayout.current && measuredSize) {
+      firstLayout.current = false;
+      // On short screens the shell's center can be below the fold. Pan only
+      // the initial grid, keeping the match below the sticky round headings.
+      const visibleHeight = window.innerHeight - shell.getBoundingClientRect().top - 43;
+      const cardBottom = card.y + 100 * scale;
+      top = Math.max(top, Math.min(card.y - 8, cardBottom + 8 - visibleHeight));
+    }
+    shell.scrollTo(card.x + cardWidth / 2 + offset - size.width / 2, top);
     if (keyboard) requestAnimationFrame(() => shell.querySelector<HTMLElement>(
       `[data-bracket-match-index="${index}"]`)?.focus({ preventScroll: true }));
-  }, [cards, cardWidth, column, current, geometry.center, numbers, rounds.length, size]);
+  }, [cards, cardWidth, column, current, geometry.center, measuredSize, numbers, rounds.length, scale, size]);
   const zoomAt = useCallback((value: number, x = size.width / 2, y = size.height / 2) => {
     const shell = shellRef.current;
     const next = Math.min(1.65, Math.max(mode ? .88 : .55, value));
@@ -577,7 +589,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onV
       {!expanded && rail && createPortal(map, rail)}
       {showMap && <div className="inline-map">{map}</div>}
       <section className={panning ? "bracket-shell is-panning" : "bracket-shell"}
-        aria-label={t("tournament.bracketTitle")} tabIndex={0} data-testid="bracket-shell"
+        aria-label={t("tournament.bracketTitle")} tabIndex={0} data-testid="bracket-shell" data-measured={Boolean(measuredSize)}
         onScroll={(event) => {
           const shell = event.currentTarget;
           const i = Math.floor((shell.scrollLeft + size.width / 2 - geometry.pad) / column);

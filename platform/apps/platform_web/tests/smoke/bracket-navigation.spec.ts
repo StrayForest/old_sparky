@@ -667,7 +667,7 @@ test("a 64-team bracket opens from detail and responds to zoom", async ({ page }
         // Keep Playwright actionability checks and protocol round trips out of the paint estimate.
         function observeBoard() {
           const matches = document.querySelectorAll('[data-testid="bracket-match"]');
-          const label = document.querySelector('[data-highlight="selected"] .team-name-label');
+          const label = document.querySelector('[data-measured="true"] [data-highlight="selected"] .team-name-label');
           const rect = label?.getBoundingClientRect();
           if (matches.length === 63 && label?.textContent === "Команда 1" && rect
             && label.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))) {
@@ -683,6 +683,7 @@ test("a 64-team bracket opens from detail and responds to zoom", async ({ page }
     await expect(page).toHaveURL(`${detail}/bracket`);
     await expect(page.getByTestId("bracket-match")).toHaveCount(63);
     await page.waitForFunction(() => performance.getEntriesByName("board-frame").length > 0);
+    await expect(page.locator('[data-highlight="selected"]')).toBeInViewport({ ratio: 0.99 });
 
     const canvas = page.locator(".bracket-canvas");
     const before = await canvas.evaluate((node) => node.getBoundingClientRect().width);
