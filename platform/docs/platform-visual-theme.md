@@ -64,7 +64,10 @@ their team. Infer membership from the roster only for legacy responses
 that omit the team field.
 
 Use the [board](../apps/platform_web/components/bracket/bracket-board.tsx)
-in the Bracket tab for both viewing and management. Align the round labels
+in the Bracket tab for both viewing and management. On direct entry and
+reload, show a single server-rendered board and hydrate it in place with
+the tournament shell. Keep edits disabled until the board is interactive.
+Align the round labels
 and format badges with their columns. Center the selected branch and connect
 the match frames at each zoom level. Keep search and manager actions above
 the canvas, zoom and round navigation below. Limit scrolling to the canvas

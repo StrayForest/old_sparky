@@ -56,6 +56,7 @@ test.describe("server-rendered manager bracket", () => {
 
   test("score and schedule controls stay disabled until hydration", async ({ page }) => {
     await page.goto("/tournaments/bracket-manager-smoke/bracket");
+    await expect(page.getByTestId("bracket-shell")).toBeVisible();
     const cards = page.getByTestId("bracket-match");
     await expect(cards).toHaveCount(3);
     await expect(cards.locator("input, .bracket-pencil")).toHaveCount(0);
@@ -486,6 +487,33 @@ test("match back restores an expanded panned grid and find targets the opened ma
     const head = area.querySelector(".bracket-heads")!.getBoundingClientRect();
     return Math.abs(box.top + box.height / 2 - (head.bottom + area.getBoundingClientRect().bottom) / 2);
   })).toBeLessThan(8);
+});
+
+test("direct navigation and reload hydrate one server-rendered bracket", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error" && /hydrat|React error #418/i.test(message.text())) errors.push(message.text());
+  });
+  await page.addInitScript(() => {
+    // Include hidden stream segments and replacements before Playwright can
+    // interact. The first server node must also be the only interactive one.
+    const seen = new Set<Element>();
+    new MutationObserver(() => {
+      document.querySelectorAll('[data-testid="bracket-shell"]').forEach((shell) => seen.add(shell));
+      Reflect.set(window, "bracketShellCount", seen.size);
+    }).observe(document, { childList: true, subtree: true });
+  });
+  for (const visit of ["direct", "reload"]) {
+    const response = visit === "direct" ? await page.goto("/tournaments/large-board-smoke/bracket") : await page.reload();
+    const html = await response!.text();
+    expect(html.match(/data-testid="bracket-shell"/g)).toHaveLength(1);
+    await expect(page.getByTestId("bracket-shell")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Матч #1", exact: true })).toBeEnabled();
+    await expect(page.getByTestId("bracket-match")).toHaveCount(63);
+    expect(await page.evaluate(() => Reflect.get(window, "bracketShellCount"))).toBe(1);
+    expect(errors).toEqual([]);
+  }
 });
 
 test("bracket connectors, jumps and mouse panning remain aligned", async ({ page }, testInfo) => {

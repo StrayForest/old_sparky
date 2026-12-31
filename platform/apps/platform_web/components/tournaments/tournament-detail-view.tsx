@@ -7,7 +7,6 @@ import { BookText, CalendarDays, ChevronRight, CircleCheck, CircleX, Clock, Eye,
 import { useEffect, useMemo, useState } from "react";
 import { CopyButton } from "@/components/editor/copy-button";
 import { useI18n } from "@/components/i18n-provider";
-import { RouteLoadingPanel } from "@/components/layout/loading-shells";
 import { CspImage } from "@/components/media/csp-image";
 import { PreparedMedia } from "@/components/media/prepared-media";
 import { deadlockRankIconPath } from "@/lib/deadlock";
@@ -18,9 +17,9 @@ import { useTournamentRegistration } from "./tournament-registration-actions";
 import { currentStage, formatRule, stageDate, TournamentStages } from "./tournament-stages";
 import styles from "./tournament-workspace.module.css";
 
-const Board = dynamic(() => import("@/components/bracket/bracket-board").then((module) => module.BracketBoard), {
-  loading: () => <RouteLoadingPanel />
-});
+// Hydrate the board with its parent. A nested loading boundary lets the
+// parent's rail ref update replace a still-streaming server board.
+const Board = dynamic(() => import("@/components/bracket/bracket-board").then((module) => module.BracketBoard));
 
 const tabs = ["overview", "teams", "bracket", "rules"] as const;
 const icons = [LayoutGrid, Users, Workflow, BookText];
