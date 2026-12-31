@@ -121,6 +121,10 @@ test("the final recap reserves portrait columns for incomplete and short rows", 
   assert.doesNotMatch(stylesSource, /\.recap li \{[^}]*\bflex\s*:/u);
 });
 
+test("the final two-pick lineups fit whole portraits inside their wider slots", () => {
+  assert.match(stylesSource, /\.results \.picks:has\(> \.slot:nth-child\(2\):last-child\) \.slot img \{[^}]*object-fit: contain;/u);
+});
+
 test("desktop and portrait share a stable confirmation button, hero search and unscaled portraits", () => {
   assert.equal(activeSource.match(/renderActionBar\(/gu).length, 1);
   assert.match(activeSource, /type="search"/u);
