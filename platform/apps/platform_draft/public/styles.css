@@ -53,16 +53,23 @@ h1 { font-size: clamp(26px, 2.25vw, 35px); letter-spacing: -.035em; line-height:
 h2 { font-size: 18px; letter-spacing: -.025em; line-height: 1.25; }
 h2 > svg, .heading button { color: var(--primary); }
 small, .heading > span, .hint, .legend { color: var(--muted); font-size: 13px; font-weight: 500; }
-.draft-header { background: #090c17f5; border-bottom: 1px solid var(--line); }
-.draft-bar, .app-shell { width: min(1544px, 93%); margin: auto; }
-.draft-bar, .brand { display: flex; align-items: center; }
-.draft-bar { min-height: 68px; justify-content: space-between; }
-.brand { gap: 5px; font-size: 15px; line-height: 1.1; font-weight: 800; letter-spacing: -.4px; }
-.brand small { display: block; margin-top: 5px; color: #b5a2ff; font-size: 10px; font-weight: 700; letter-spacing: .55em; }
-.draft-bar a { display: grid; place-items: center; width: 44px; height: 44px; color: var(--muted); }
-.draft-bar a:hover { color: var(--primary); }
-.draft-bar svg { width: 24px; height: 24px; }
-.app-shell { padding: clamp(20px, 4vh, 48px) 0; }
+.app-shell { width: min(100%, 1880px); margin: 0 auto; padding: 18px clamp(12px, 2vw, 28px) 28px; }
+#app { width: min(1544px, 93vw); max-width: 100%; margin: auto; }
+.draft-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 54px;
+  margin-bottom: 14px;
+  color: #f7f8fc;
+  line-height: normal;
+}
+.draft-brand__identity { display: flex; align-items: baseline; gap: 10px; }
+.draft-brand__name { font-size: 18px; font-weight: 850; letter-spacing: .08em; }
+.draft-brand__section { color: #a78bfa; font-size: 12px; font-weight: 800; letter-spacing: .22em; text-transform: uppercase; }
+.draft-brand__back { color: #8590a6; font-size: 13px; text-decoration: none; }
+.draft-brand__back:hover { color: inherit; filter: none; }
 .panel {
   background: linear-gradient(135deg, #141a2bfa, #0e1322fc);
   border: 1px solid var(--line);
@@ -225,7 +232,6 @@ button, .primary-button { justify-content: center; font-weight: 600; }
 .lobby-team button { min-height: 44px; flex: none; }
 
 /* Active draft */
-.app-shell:has(.arena) { padding-block: 1.5vh; }
 .arena { grid-template-columns: 20% minmax(0, 1fr) 20%; grid-template-rows: auto 1fr auto; }
 .roster { display: flex; flex-direction: column; padding: 14px; gap: 14px; }
 .arena .roster { grid-row: 1 / 4; }
@@ -326,13 +332,9 @@ button, .primary-button { justify-content: center; font-weight: 600; }
 .notice, .error-box { background: #0a1823; border: 1px solid var(--secondary); padding: 10px 14px; }
 .error-box { background: #381925; color: #ffbec5; border-color: #d0556a; margin: 12px 0; }
 
-@media (max-height: 820px), (max-width: 650px) {
-  .draft-bar { min-height: 56px; }
-}
 @media (min-width: 1051px) and (max-height: 820px) {
   :root { --gap: 12px; --pad: 17px; }
   .settings, .fields { gap: 12px; }
-  .app-shell { padding-block: 20px; }
   .segmented button { height: 36px; }
 }
 @media (max-width: 1200px) {
@@ -346,7 +348,7 @@ button, .primary-button { justify-content: center; font-weight: 600; }
 }
 @media (max-width: 1050px) {
   :root { --gap: 12px; --pad: 15px; }
-  .draft-bar, .app-shell { width: 96%; }
+  #app { width: 96vw; }
   .tower > div { gap: 9px; padding: 12px; font-size: 19px; }
   .lobby-team > div { padding-block: 7px; }
   .tower .badge { font-size: 28px; }
@@ -374,10 +376,15 @@ button, .primary-button { justify-content: center; font-weight: 600; }
   .turn button { padding: 8px; }
   .clock { width: 130px; }
 }
+@media (max-width: 820px) {
+  .app-shell { padding: 8px 8px 18px; }
+  .draft-brand { min-height: 44px; margin: 0 4px 8px; }
+  .draft-brand__name { font-size: 15px; }
+  .draft-brand__section { font-size: 10px; }
+}
 @media (max-width: 650px) {
   :root { --gap: 10px; --pad: 13px; }
-  .draft-bar, .app-shell { width: calc(100% - 24px); }
-  .app-shell { padding-top: 16px; }
+  #app { width: calc(100vw - 24px); }
   .titlebar { gap: 12px; margin-bottom: 14px; }
   h1 { font-size: 25px; }
   h2 { font-size: 16px; }
@@ -430,6 +437,8 @@ button, .primary-button { justify-content: center; font-weight: 600; }
   .recap .slot { height: clamp(38px, 12vw, 62px); }
 }
 @media (max-width: 380px) {
+  .draft-brand { gap: 6px; }
+  .draft-brand__identity { gap: 6px; }
   .segmented button { font-size: 12px; }
   .segmented [data-first-move="random"] svg, .turn button svg { display: none; }
   .bans .slot { width: 22px; }

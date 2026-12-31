@@ -24,15 +24,13 @@ test("setup keeps the control order and offers the two room modes without name f
   assert.doesNotMatch(createSource, /<input|data-team-name|<header/u);
 });
 
-test("the shared shell keeps the brand and site return outside the live draft on every screen", async () => {
-  const header = shellSource.match(/<header\b[\s\S]*?<\/header>/u)[0];
-  assert.ok(shellSource.indexOf(header) < shellSource.indexOf('<main id="app"'));
-  assert.match(header, /src="\/draft\/old-sparky\.webp"[\s\S]+OLD SPARKY<small>DRAFT<\/small>/u);
-  assert.match(header, /href="\/" aria-label="Вернуться на сайт Old Sparky"/u);
-  assert.doesNotMatch(header, /<button|<nav/u);
-  assert.ok(buildSource.includes('"old-sparky.webp"'));
-  const logo = await readFile(new URL("../public/old-sparky.webp", import.meta.url));
-  assert.equal(logo.toString("ascii", 8, 12), "WEBP");
+test("the shared shell keeps the inline wordmark and labeled site link outside the live draft", () => {
+  const header = shellSource.slice(shellSource.indexOf('class="draft-brand"'), shellSource.indexOf('<main id="app"'));
+  assert.match(header, /draft-brand__name">OLD SPARKY<\/span>\s*<span class="draft-brand__section">DRAFT<\/span>/u);
+  assert.ok(header.includes('<a class="draft-brand__back" href="/">← На Old Sparky</a>'));
+  assert.doesNotMatch(header, /<button|<nav|<svg|<img/u);
+  assert.match(stylesSource, /\.draft-brand__identity \{[^}]*align-items: baseline/u);
+  assert.doesNotMatch(stylesSource, /\.draft-brand\b[^{}]*\{[^}]*display: none/u);
 });
 
 test("setup and lobby select local illustrations by panel shape and preserve their proportions", async () => {

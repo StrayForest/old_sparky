@@ -31,8 +31,8 @@ advertising consent. Session cookies and request protections remain in use.
 ## Standalone Draft
 
 The [public Draft tool](../apps/platform_draft/README.md) at `/draft` starts
-with Frost on the left and Rain on the right. A compact Old Sparky Draft
-header on every screen includes a return arrow to the main site.
+with Frost on the left and Rain on the right. Every screen shows the inline
+OLD SPARKY DRAFT wordmark and a «← На Old Sparky» link to the main site.
 In setup and in the lobby each team panel selects a portrait, square,
 landscape or wide illustration to match its shape. The artwork scales
 proportionally to fill the panel.

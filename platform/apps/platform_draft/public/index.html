@@ -12,18 +12,16 @@
     <link rel="stylesheet" href="/draft/styles.css" />
   </head>
   <body>
-    <header class="draft-header">
-      <div class="draft-bar">
-        <div class="brand">
-          <img src="/draft/old-sparky.webp" width="44" height="44" alt="" />
-          <span>OLD SPARKY<small>DRAFT</small></span>
+    <div class="app-shell">
+      <div class="draft-brand">
+        <div class="draft-brand__identity">
+          <span class="draft-brand__name">OLD SPARKY</span>
+          <span class="draft-brand__section">DRAFT</span>
         </div>
-        <a href="/" aria-label="Вернуться на сайт Old Sparky" title="Вернуться на сайт Old Sparky">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12H3m7-7-7 7 7 7" /></svg>
-        </a>
+        <a class="draft-brand__back" href="/">← На Old Sparky</a>
       </div>
-    </header>
-    <main id="app" class="app-shell" aria-live="polite"></main>
+      <main id="app" aria-live="polite"></main>
+    </div>
     <noscript>Для работы драфта требуется JavaScript.</noscript>
     <script type="module" src="/draft/app.js"></script>
   </body>

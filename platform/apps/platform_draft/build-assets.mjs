@@ -4,7 +4,7 @@ const sourceRoot = new URL("./public/", import.meta.url);
 const distRoot = new URL("./dist/", import.meta.url);
 const draftRoot = new URL("./dist/draft/", import.meta.url);
 const files = [
-  "index.html", "styles.css", "app.js", "draft-core.js", "heroes.js", "old-sparky.webp",
+  "index.html", "styles.css", "app.js", "draft-core.js", "heroes.js",
   "frost.webp", "frost-portrait.webp", "frost-square.webp", "frost-wide.webp",
   "rain.webp", "rain-portrait.webp", "rain-square.webp", "rain-wide.webp"
 ];
