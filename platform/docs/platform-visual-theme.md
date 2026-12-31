@@ -66,8 +66,13 @@ or the relevant list and preserve the controls in expanded view.
 Show a pencil immediately after the round name or match time (after the match
 number when unscheduled) in scheduling mode. In scoring mode use the status
 corner and edit the points in the team rows. Keep confirmation and cancellation
-beside the fields. Pressing the active mode button exits editing. The separate
-match view is read-only. “К сетке” restores the previous pan, zoom and
+beside the fields. Pressing the active mode button exits editing. If an
+edit or its refresh returns 401 or 403, discard the draft immediately,
+remove both manager modes and show an access error. Keep editing disabled
+even if the private bracket cannot be refreshed. On a revision conflict,
+retain the draft only while the refreshed permissions permit that edit.
+
+The separate match view is read-only. “К сетке” restores the previous pan, zoom and
 expanded state. “В сетке” centers the opened match in the same display
 mode. Keep the score between the two team crests. Link each crest
 directly to its roster, show the reserve separately and offer a

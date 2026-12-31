@@ -10,6 +10,7 @@ from sqlalchemy import delete, func, select
 
 from apps.platform_api.app.api.routes import tournaments as tournament_routes
 from apps.platform_api.app.main import create_app
+from apps.platform_api.app.services import match_reports
 from apps.platform_api.app.services.tournament_teams import (
     materialize_assignment_run_teams,
 )
@@ -672,6 +673,8 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
             201,
         )
         self.assertEqual(final_payload["round_number"], 2)
+        self.assertIsNone(final_payload["home_source_match_id"])
+        self.assertIsNone(final_payload["away_source_match_id"])
 
         blocked_backfill = await organizer["client"].post(
             f"/api/v1/tournaments/{slug}/matches",
@@ -709,6 +712,9 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
             skipped_round.json()["detail"],
         )
 
+        await self._check_manual_final_qualifiers(
+            organizer["client"], slug, semifinal_one["id"], final_payload["id"],
+        )
         self._assert_status(
             await organizer["client"].post(
                 f"/api/v1/tournaments/{slug}/matches/{final_payload['id']}/report",
@@ -735,6 +741,63 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
             "Matches cannot be added after the tournament is completed or cancelled.",
             blocked_after_final.json()["detail"],
         )
+
+    async def _check_manual_final_qualifiers(
+        self, client: httpx.AsyncClient, slug: str, semifinal_id: str, final_id: str,
+    ) -> None:
+        base = f"/api/v1/tournaments/{slug}"
+
+        async def graph():
+            return self._assert_status(await client.get(f"{base}/bracket?teams_view=summary"), 200)
+
+        async def score(match_id, home, away, revision, status=200):
+            return self._assert_status(
+                await client.post(
+                    f"{base}/matches/{match_id}/report?return_bracket=summary",
+                    json={
+                        "home_score": home, "away_score": away,
+                        "expected_revision": revision, "series_score": True,
+                    },
+                    headers=same_origin_request_headers(client),
+                ),
+                status,
+            )
+
+        with (
+            patch.object(
+                match_reports, "reactivate_team_commitments", wraps=match_reports.reactivate_team_commitments,
+            ) as reactivate,
+            patch.object(
+                match_reports, "release_active_commitments", wraps=match_reports.release_active_commitments,
+            ) as release,
+        ):
+            before = await graph()
+            for state in ("scheduled", "live"):
+                if state == "live":
+                    before = await score(final_id, 1, 0, before["revision"])
+                self.assertEqual(before["matches"][-1]["status"], state)
+                revision = before["revision"]
+                for home, away in ((0, 2), (1, 0), (0, 0)):
+                    rejected = await score(semifinal_id, home, away, revision, 409)
+                    self.assertIn("Completed matches in round 1 cannot be reset", rejected["detail"])
+                rejected = self._assert_status(
+                    await client.patch(
+                        f"{base}/matches/{semifinal_id}/status",
+                        json={"status": "scheduled", "expected_revision": revision},
+                        headers=same_origin_request_headers(client),
+                    ),
+                    409,
+                )
+                self.assertIn("Completed matches in round 1 cannot be reset", rejected["detail"])
+                self.assertEqual(await graph(), before)
+
+            corrected = await score(semifinal_id, 2, 1, before["revision"])
+            self.assertEqual(corrected["revision"], before["revision"] + 1)
+            self.assertEqual(corrected["matches"][0]["score_b"], 1)
+            self.assertEqual(corrected["matches"][1:], before["matches"][1:])
+            self.assertEqual(await graph(), corrected)
+            reactivate.assert_not_awaited()
+            release.assert_not_awaited()
 
     async def test_manual_match_creation_rejects_non_locked_team_ids(self) -> None:
         organizer = await self._register_user("locked-team-organizer")

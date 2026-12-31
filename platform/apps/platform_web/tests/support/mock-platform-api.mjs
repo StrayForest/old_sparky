@@ -774,6 +774,8 @@ const server = createServer((request, response) => {
       tournament ? {
         tournament: {
           ...tournament,
+          ...(tournament === bracketManagerTournament && url.searchParams.get("invite_code") === "BRACKET2026"
+            ? { visibility: "invite_only", invite_code: "BRACKET2026" } : {}),
           ...((request.headers.cookie ?? "").includes("registered-closed-smoke=1") ? { status: "registration_closed" } : {}),
           current_user_participant_status: participantStatusForRequest(request)
         },

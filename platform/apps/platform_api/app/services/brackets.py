@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from python_packages.platform_domain.tournaments import (
     TournamentWorkflowError,
     bracket_round_count,
+    ensure_completed_match_reopen_allowed,
     ensure_match_schedule_allowed,
     match_title_for_round,
     strength_seed_team_ids,
@@ -373,17 +374,26 @@ async def propagate_match_winner(
         destination.away_label = winner_label
     return destination
 
+
 async def clear_match_result_and_progression(
     db_session: AsyncSession,
     *,
     match: TournamentMatch,
+    latest_round_number: int,
 ) -> TournamentMatch | None:
     destination = await destination_match_for_source(
         db_session,
         tournament_id=match.tournament_id,
         source_match_id=match.id,
     )
-    if destination is not None:
+    if destination is None:
+        # A manually staged later round has no source links. We cannot
+        # safely identify or replace its qualifiers from team labels.
+        ensure_completed_match_reopen_allowed(
+            current_round_number=match.round_number,
+            latest_round_number=latest_round_number,
+        )
+    else:
         if (
             destination.status != "scheduled"
             or destination.home_score is not None

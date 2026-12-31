@@ -5711,7 +5711,9 @@ async def update_tournament_match_status(
     reactivated_commitments = 0
     if current_status == "completed" and payload.status == "scheduled":
         try:
-            reactivated_commitments = await reopen_match(db_session, match=match, now=auth_session.now)
+            reactivated_commitments = await reopen_match(
+                db_session, match=match, latest_round_number=latest_round, now=auth_session.now,
+            )
         except TournamentWorkflowError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     else:
@@ -5922,6 +5924,7 @@ async def report_tournament_match(
             tournament=tournament,
             match=match,
             report=report,
+            latest_round_number=latest_round,
             is_final_match=is_final_match,
             now=auth_session.now,
             actor_user_id=auth_session.user.id,

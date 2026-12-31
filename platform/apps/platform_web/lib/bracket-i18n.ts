@@ -29,6 +29,8 @@ export const bracketMessages = {
   "bracket.instructionsTime": "Выберите раунд или матч. Время указано по Москве.",
   "bracket.instructionsScore": "Выберите матч, чтобы изменить счёт серии.",
   "bracket.finalNotice": "Победа в финале завершит турнир.",
+  "bracket.accessDenied": "Нет доступа к управлению сеткой. Режим редактирования закрыт.",
+  "bracket.laterRoundExists": "Нельзя сбросить результат раунда {current} или сменить победителя. Уже созданы матчи раунда {latest}. Сначала удалите матчи последующих раундов.",
   "bracket.statusPlaying": "Идёт",
   "bracket.statusPlanned": "По плану",
   "bracket.rank": "Ранг",

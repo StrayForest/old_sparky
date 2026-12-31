@@ -37,6 +37,14 @@ type PanState = {
 type BoardView = "bracket" | "teams";
 type Navigation = { teamId?: string; matchId?: string; focusId?: string };
 
+function readOnlyBracket(bracket: Bracket): Bracket {
+  return {
+    ...bracket,
+    canManage: false,
+    capabilities: { canManage: false, canReportMatches: false, canScheduleMatches: false },
+  };
+}
+
 type GridPosition = {
   tournamentId: string;
   selectedId: string;
@@ -230,13 +238,26 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId,
     activeMutation.current = controller;
     setBusy(true);
     setError(null);
+    let denied = false;
+    const revokeManagement = () => {
+      if (denied || controller.signal.aborted) return;
+      denied = true;
+      bracketEtag.current = null;
+      setMode(null);
+      setTarget(null);
+      setNotice("");
+      setError(t("bracket.accessDenied"));
+      onBracketChange(readOnlyBracket(bracket));
+    };
     try {
       let result: unknown;
       let conflict: PlatformApiError | undefined;
       try {
         result = await platformApiRequest(path, { ...init, signal: controller.signal });
       } catch (caught) {
-        if (caught instanceof PlatformApiError && caught.status === 409) {
+        if (caught instanceof PlatformApiError && (caught.status === 401 || caught.status === 403)) {
+          revokeManagement();
+        } else if (caught instanceof PlatformApiError && caught.status === 409) {
           conflict = caught;
         } else if (!(caught instanceof SyntaxError)) {
           throw caught;
@@ -252,10 +273,20 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId,
         inviteCode,
         signal: controller.signal,
         ifNoneMatch: bracketEtag.current,
-        cachedBracket: bracket,
-        onResponse: (response) => { etag = response.headers.get("etag"); },
+        cachedBracket: denied ? null : bracket,
+        onResponse: (response) => {
+          if (response.status === 401 || response.status === 403) revokeManagement();
+          etag = response.headers.get("etag");
+        },
       });
       if (controller.signal.aborted) {
+        return false;
+      }
+      if (denied) {
+        // A refresh can update results, but cannot undo the denied write's permission downgrade.
+        if (next && next.tournamentId === bracket.tournamentId && next.revision >= bracket.revision) {
+          onBracketChange(readOnlyBracket(next));
+        }
         return false;
       }
       if (next && next.tournamentId === bracket.tournamentId && next.revision >= bracket.revision) {
@@ -285,7 +316,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId,
       setNotice(t("bracket.saved"));
       return true;
     } catch (caught) {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && !denied) {
         setError(t("bracket.actionFailed"));
       }
       return false;
@@ -580,7 +611,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId,
             </svg>
             {visible.map(({ match, index }) => (
               <MatchCard {...editor} match={match} layoutIndex={index}
-                key={`${match.id}-${match.teamAId}-${match.teamBId}`}
+                key={`${match.id}-${match.teamAId}-${match.teamBId}-${scores}`}
                 highlight={index === focus ? "selected" : route.has(match.id) ? "route" : undefined}
                 openTeam={(id) => onViewChange("teams", { teamId: id })}
                 openMatch={() => {

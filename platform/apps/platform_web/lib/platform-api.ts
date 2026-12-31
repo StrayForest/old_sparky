@@ -839,6 +839,8 @@ export function platformApiMessage(error: unknown, fallback: string, conflictFal
     const readyKey = readyCheckErrorKeys.get(error.message);
     if (readyKey) return translate(readyKey);
     if (error.status === 409) {
+      const staged = /^Completed matches in round (\d+) cannot be reset while round (\d+) matches already exist\. Delete later-round matches first\.$/u.exec(error.message);
+      if (staged) return translate("bracket.laterRoundExists", { current: staged[1], latest: staged[2] });
       const key = tournamentConflictKeys.get(error.message);
       return key ? translate(key) : conflictFallback ?? error.message;
     }

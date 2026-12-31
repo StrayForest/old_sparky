@@ -188,6 +188,7 @@ restore the projection after an interrupted refresh.
 Match writers check manager access before taking the tournament row lock,
 refresh the ORM state and recheck access. The last three indexed bracket slots
 distinguish a [sole final, two semifinals or an earlier round](product-reference.md#tournament-contract).
+When a later round exists, reopening a result requires an unplayed destination linked by source match ID.
 Winner propagation, commitments, audit and revision commit together.
 The default response returns the committed match and round context.
 
@@ -206,7 +207,6 @@ capabilities reflect completion. Shared caches never store manager responses.
 
 The board replaces the graph and clears its GET validator only at the next revision for the same tournament.
 A legacy response, invalid graph or conflict triggers one summary GET. The board ignores stale reads and never resubmits an edit.
-
 
 Only `detail` and `bracket` workspace queries include Ready Check data.
 Authenticated workspace and conditional reads join the active viewer's unique

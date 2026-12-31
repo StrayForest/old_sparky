@@ -388,9 +388,11 @@ exceptions live in the [security audit](application-security-audit.md).
   in progress. A nonzero score below the winning threshold leaves the series
   live, including a tie. A 0–0 reset returns it to scheduled. One team reaching
   the required wins completes the match and advances the winner. Changing
-  a previous winner requires a still-unplayed dependent match and successful
-  reacquisition of the eliminated team's commitments. A score correction that
-  preserves the winner leaves later matches unchanged.
+  or clearing a winner requires reacquiring the eliminated team's commitments.
+  Once a later round exists, the match must also have a linked, unplayed
+  destination. A manually staged round without that link blocks the change
+  with `409`, even before play begins. A score correction that preserves
+  the winner leaves later matches unchanged.
 - Match scheduling and result changes use tournament locks and revision checks.
   The bracket page requests `workspace_view=bracket_board` with
   `participants_limit=0` and `include_current_user=false`. It receives the

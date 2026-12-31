@@ -158,6 +158,85 @@ test("a conflict with revoked privileges drops the draft and both manager modes"
   await expect(first.locator(".score-value")).toHaveText(["0", "1"]);
 });
 
+for (const status of [401, 403]) {
+  test(`manager denial ${status} closes editors before the bracket refresh and stays read-only`, async ({ page }) => {
+    const path = "/api/v1/tournaments/bracket-manager-smoke";
+    const privateBoard = status === 403;
+    const writes: string[] = [];
+    const reads: string[] = [];
+    let release!: () => void;
+    const holdRead = new Promise<void>((resolve) => { release = resolve; });
+    const endpoint = privateBoard ? "matches/*/report?*" : "rounds/1/schedule";
+    await page.route(`**${path}/${endpoint}`, async (route) => {
+      writes.push(route.request().url());
+      await route.fulfill({ status, json: { detail: privateBoard ? "Forbidden" : "Authentication required." } });
+    });
+    await page.route(`**${path}/bracket?*`, async (route) => {
+      reads.push(route.request().url());
+      await holdRead;
+      if (privateBoard) {
+        await route.fulfill({ status: 403, json: { detail: "Forbidden" } });
+      } else {
+        // Simulate a stale manager projection after a failed write.
+        await route.continue();
+      }
+    });
+    await page.goto("/tournaments/bracket-manager-smoke/bracket" + (privateBoard ? "?invite_code=BRACKET2026" : ""));
+    const first = page.getByTestId("bracket-match").first();
+    const controls = page.locator(".grid-manage, .bracket-pencil, .bracket-workline, .series-input, .match-schedule-controls");
+    const alert = page.locator(".bracket-error");
+    try {
+      if (privateBoard) {
+        await page.getByTestId("bracket-score-mode").click();
+        await first.locator(".bracket-pencil").click();
+        await first.getByRole("spinbutton").first().fill("1");
+        await first.locator(".bracket-accept").click();
+      } else {
+        await page.getByTestId("bracket-schedule-mode").click();
+        await page.locator(".bracket-round .bracket-pencil").first().click();
+        await page.getByLabel("Дата раунда 1").fill("2099-07-26");
+        await page.getByLabel("Время раунда 1").fill("18:00");
+        await page.locator(".bracket-round .bracket-accept").click();
+      }
+      await expect.poll(() => reads.length).toBe(1);
+      await expect(alert).toContainText("Нет доступа к управлению сеткой");
+      await expect(controls).toHaveCount(0);
+      await expect(first.locator(".score-value")).toHaveText(["0", "1"]);
+      expect(writes).toHaveLength(1);
+      expect(new URL(writes[0]).searchParams.has("invite_code")).toBe(false);
+      expect(new URL(reads[0]).searchParams.get("invite_code")).toBe(privateBoard ? "BRACKET2026" : null);
+    } finally {
+      release();
+    }
+    const open = first.locator(".team-name-label").first();
+    await expect(open).toBeEnabled();
+    await expect(alert).toContainText("Нет доступа к управлению сеткой");
+    await expect(controls).toHaveCount(0);
+    await open.click();
+    await page.getByRole("button", { name: "К сетке" }).click();
+    await expect(open).toBeEnabled();
+    await expect(controls).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+    expect(reads).toHaveLength(1);
+  });
+}
+
+test("a manual later round conflict explains why the winner cannot be changed", async ({ page }) => {
+  const path = "/api/v1/tournaments/bracket-manager-smoke";
+  await page.route(`**${path}/matches/*/report?*`, (route) => route.fulfill({
+    status: 409,
+    json: { detail: "Completed matches in round 1 cannot be reset while round 2 matches already exist. Delete later-round matches first." },
+  }));
+  await page.goto("/tournaments/bracket-manager-smoke/bracket");
+  await page.getByTestId("bracket-score-mode").click();
+  const first = page.getByTestId("bracket-match").first();
+  await first.locator(".bracket-pencil").click();
+  await first.getByRole("spinbutton").first().fill("2");
+  await first.locator(".bracket-accept").click();
+  await expect(page.locator(".bracket-error")).toContainText("Уже созданы матчи раунда 2");
+  await expect(first.getByRole("spinbutton").first()).toHaveValue("2");
+});
+
 test("organizer schedule drafts survive conflicts and terminal status removes both editors", async ({ page }) => {
   const slug = "bracket-manager-smoke";
   let revision = 0;

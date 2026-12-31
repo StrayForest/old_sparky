@@ -46,14 +46,22 @@ def _losing_team(match: TournamentMatch) -> str:
     )
 
 
-async def reopen_match(db_session: AsyncSession, *, match: TournamentMatch, now: datetime) -> int:
+async def reopen_match(
+    db_session: AsyncSession,
+    *,
+    match: TournamentMatch,
+    latest_round_number: int,
+    now: datetime,
+) -> int:
     eliminated_team_id = _losing_team(match)
     locked_run = await deadlock_locked_auto_assignment_run_for_tournament(
         db_session, tournament_id=match.tournament_id,
     )
     if locked_run is None:
         raise TournamentWorkflowError("The locked roster for this match is missing.")
-    await clear_match_result_and_progression(db_session, match=match)
+    await clear_match_result_and_progression(
+        db_session, match=match, latest_round_number=latest_round_number,
+    )
     try:
         return await reactivate_team_commitments(
             db_session,
@@ -76,6 +84,7 @@ async def apply_match_report(
     tournament: Tournament,
     match: TournamentMatch,
     report: MatchReportResult,
+    latest_round_number: int,
     is_final_match: bool,
     now: datetime,
     actor_user_id: str,
@@ -84,7 +93,9 @@ async def apply_match_report(
     previous_winner = match.winner_team_id
     reactivated = 0
     if match.status == "completed" and previous_winner != winner:
-        reactivated = await reopen_match(db_session, match=match, now=now)
+        reactivated = await reopen_match(
+            db_session, match=match, latest_round_number=latest_round_number, now=now,
+        )
 
     match.status = report.status
     match.home_score = report.home_score
