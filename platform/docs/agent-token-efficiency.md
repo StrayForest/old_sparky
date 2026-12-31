@@ -33,7 +33,8 @@ chain. Its detailed commands and abort/restore behavior live in the
   archived source copy under task scratch when Git metadata is unnecessary, and
   make a separate clone only when independent repository metadata is required.
   Record each exact path and owner, then close only your copy when its local
-  work is complete.
+  work is complete. For an independent private clone use the
+  [exact clone procedure](#close-a-private-task-clone).
 - The ordinary startup inventory is read-only and allows legitimate parallel
   work. From the selected primary checkout, use the agreed task base:
 
@@ -129,6 +130,98 @@ chain. Its detailed commands and abort/restore behavior live in the
   when a dependency or handoff needs it. Keep the final handoff concise.
 - Token efficiency never justifies dropping security checks, required tests,
   independent review or release/production gates.
+
+## Close a private task clone
+
+Only the recorded owner may close a disposable `git clone --no-hardlinks`
+of this project under a root-owned 0700 `/tmp/oldsparky-task-XXXXXXXX`.
+Use this procedure after integration into `dev`. The clone and every linked
+checkout must be separate direct children of that root. The helper leaves
+the parent, all other siblings and the trusted primary untouched. The
+ordinary scratch finalizer continues to reject all Git metadata.
+
+1. Match the root, checkout paths, branches and full commit IDs to the
+   task handoff. Finish reviews, release all claims and credentials, stop
+   consumers and close all writers. Resolve each lock with its owner.
+   The owner can run `git worktree unlock "$linked"` from the owning clone
+   for their own recorded lock. Preserve all private evidence, credentials
+   and reports in their existing owner locations. Never remove a lock or
+   move an active registry to make a check pass.
+2. From the trusted primary, refresh `origin/dev`. Use only the integrated
+   helper from that checkout. Substitute the exact verified paths and
+   bindings. Repeat `--linked` once per registered linked checkout and omit
+   it when none exists.
+
+   ```bash
+   set -euo pipefail
+   cd /root/old_sparky/platform
+   git fetch --no-tags origin refs/heads/dev:refs/remotes/origin/dev
+   task_root='/tmp/oldsparky-task-XXXXXXXX'
+   clone="$task_root/work"
+   linked="$task_root/registry"
+   bindings=(--clone "$clone" '<clone-branch>' '<clone-40-digit-head>'
+             --linked "$linked" '<linked-branch>' '<linked-40-digit-head>')
+   ```
+
+3. If the private coordination directory exists, retain it as an exact
+   sibling after confirming every task in this clone is closed and the
+   registry owner has authorized the move. Confirm both parents are real
+   directories in this private root on the same filesystem. This step
+   moves the inactive registry intact. Keep the retained path in the owner
+   handoff. If identity or activity is unclear, stop before moving anything.
+
+   ```bash
+   registry="$clone/.git/codex-agent-tasks"
+   retained="$task_root/retained-agent-tasks"
+   test -d "$registry"
+   test ! -L "$registry"
+   test ! -e "$retained"
+   test ! -L "$retained"
+   mv -nT -- "$registry" "$retained"
+   test ! -e "$registry"
+   test -d "$retained"
+   ```
+
+4. Preview in the same trusted directory with no `GIT_*` overrides. The
+   command requires root for full process checks. It prints each verified
+   path, branch and full HEAD, the checkout count, the live `dev` SHA and a
+   digest.
+
+   ```bash
+   /usr/bin/python3 -B -m tools.platform_task_clone_closeout "${bindings[@]}"
+   ```
+
+   Check every supplied binding and the printed count and SHA. Every
+   local and remote ref and reflog commit must be in published `dev`
+   history. All objects, including unreachable ones, must exist in the
+   primary. If a missing object is a transient GitHub-generated PR merge,
+   independently verify its full SHA and parents on GitHub first. Only for
+   that verified remote object, fetch it into the primary without updating
+   refs or `FETCH_HEAD`, then preview again.
+
+   ```bash
+   git fetch --no-write-fetch-head --no-tags --no-recurse-submodules origin '<verified-GitHub-merge-SHA>'
+   ```
+
+5. To remove the named checkouts, repeat the exact bindings with the
+   reviewed digest. This discards the clone's private Git database and
+   integrated local branch refs. It never deletes GitHub branches.
+
+   ```bash
+   /usr/bin/python3 -B -m tools.platform_task_clone_closeout "${bindings[@]}" \
+     --apply --expected-digest '<64-lowercase-hex-preview-digest>'
+   ```
+
+   Require `closed` and confirm only the named checkouts and their
+   `.cleanup` quarantine names are absent. Review retained siblings
+   separately with their owners. Unknown files, extra registrations,
+   custom hooks, active consumers, private metadata, locks, mounts,
+   hardlinks and changed inventories block removal. Disposable dependency
+   and build directories may contain symlink leaves. Their targets are
+   never followed. On refusal or interruption preserve the original and
+   `.cleanup` paths, including partial quarantines. Resolve ownership and
+   restore any missing work from the verified primary before retrying with
+   a fresh preview. Never sweep the parent or delete by prefix.
 
 ## Keep context small and current
 
@@ -227,8 +320,10 @@ chain. Its detailed commands and abort/restore behavior live in the
   and owner output. Confirm the child/consumer is stopped and inspect the
   contents before removing it. Do not create a second inventory or quarantine
   protocol for a root whose closed inventory was already managed by the helper.
-  Older scratch and clones without helper ownership have no automatic cleanup:
-  keep them for owner review unless an existing private inventory binds the
+  For an integrated independent clone use the
+  [private clone procedure](#close-a-private-task-clone). Older scratch and
+  other clones without helper ownership require owner review unless an
+  existing private inventory binds the
   exact root, every descendant and retained evidence. Names, age, cache type
   and directory prefixes do not establish ownership. Shared-host legacy caches
   and worktrees use the separate [operator storage-retention procedure](operator-storage-retention-runbook.md).

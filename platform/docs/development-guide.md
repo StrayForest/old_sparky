@@ -52,6 +52,11 @@ temporary source-copy output. Keep durable reports and evidence at their
 existing owner paths. Follow native documented workflows for database,
 production, privileged or cross-UID work and their required evidence.
 
+For an integrated private task clone and its internal worktrees, follow
+the [exact clone closeout](agent-token-efficiency.md#close-a-private-task-clone)
+from the trusted primary. The private root and unrelated siblings remain
+with their owners.
+
 For every local Playwright launch, including a one-off diagnostic, provision
 a fresh browser cache with `tools/platform_web_hermetic_browsers.py` in
 task scratch and set `PLAYWRIGHT_BROWSERS_PATH` to that directory. Follow

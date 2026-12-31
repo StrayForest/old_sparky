@@ -8,6 +8,8 @@ import unittest
 from unittest import mock
 
 from tools import platform_operator_storage_retention as retention
+from tools import platform_task_clone_closeout as clone
+from tools import platform_task_scratch as scratch
 from tools import platform_task_worktree_closeout as closeout
 
 
@@ -402,6 +404,204 @@ class TaskWorktreeCloseoutTests(unittest.TestCase):
         with self.assertRaisesRegex(closeout.CloseoutRefused, "published branch"):
             self.invoke(apply=True)
         self.assertTrue(self.worktree.exists())
+
+
+class TaskCloneCloseoutTests(unittest.TestCase):
+    git = staticmethod(TaskWorktreeCloseoutTests.git)
+
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / "oldsparky-task-a1b2c3_4"
+        self.root.mkdir(mode=0o700)
+        self.primary = self.tmp / "primary"
+        self.work = self.root / "work"
+        self.linked = self.root / "registry"
+        self.git(self.tmp, "init", "-b", "dev", str(self.primary))
+        self.git(self.primary, "config", "user.name", "Clone Test")
+        self.git(self.primary, "config", "user.email", "clone@example.invalid")
+        (self.primary / "platform").mkdir()
+        (self.primary / "platform/.env.platform.example").write_text("EXAMPLE=1\n")
+        (self.primary / ".gitignore").write_text("*.private\n")
+        (self.primary / "README.md").write_text("published\n")
+        self.git(self.primary, "add", ".")
+        self.git(self.primary, "commit", "-m", "seed")
+        self.head = self.git(self.primary, "rev-parse", "HEAD")
+        self.git(self.primary, "update-ref", "refs/remotes/origin/dev", self.head)
+        self.git(self.tmp, "clone", "--no-hardlinks", str(self.primary), str(self.work))
+        self.git(self.work, "remote", "set-url", "origin", "https://github.com/StrayForest/old_sparky.git")
+        self.git(self.work, "worktree", "add", "-b", "fix/linked", str(self.linked))
+        for checkout in (self.work, self.linked):
+            (checkout / "platform/.env.platform.example").chmod(0o644)
+        self.items = (
+            clone.Checkout(self.work, "dev", self.head),
+            clone.Checkout(self.linked, "fix/linked", self.head),
+        )
+        self.enterContext(mock.patch.object(scratch, "TMP_ROOT", self.tmp))
+        self.enterContext(mock.patch.object(scratch, "_validate_tmp_root"))
+        self.enterContext(mock.patch.object(retention, "MAIN_CHECKOUT", self.primary))
+        self.enterContext(mock.patch.object(clone, "_verify_sources"))
+        self.published = self.enterContext(mock.patch.object(clone, "_published_head", return_value=self.head))
+        self.busy = self.enterContext(mock.patch.object(scratch, "_process_references", return_value=False))
+
+    def preview(self) -> str:
+        result = clone.closeout(self.items)
+        for item in self.items:
+            self.assertIn(f"path={item.path} branch={item.branch} head={item.head}", result)
+        return result.split("digest=")[1]
+
+    def apply(self, digest: str) -> str:
+        return clone.closeout(self.items, apply=True, expected_digest=digest)
+
+    def test_preview_then_apply_preserves_siblings_primary_and_generated_link_targets(self) -> None:
+        sibling = self.root / "private"
+        sibling.mkdir(mode=0o700)
+        keep = sibling / "evidence"
+        keep.write_text("owner-only")
+        output = self.work / "platform/.venv_platform/bin"
+        output.mkdir(parents=True)
+        (output / "python").symlink_to(keep)
+        (self.linked / "platform/__pycache__").mkdir()
+        with self.assertRaisesRegex(scratch.ScratchRefused, "Git metadata"):
+            scratch._scan_tree(self.root)
+        digest = self.preview()
+        self.assertEqual(self.preview(), digest)
+        self.assertTrue(self.work.exists() and self.linked.exists())
+        self.assertIn("closed", self.apply(digest))
+        self.assertEqual(set(self.root.iterdir()), {sibling})
+        self.assertEqual(keep.read_text(), "owner-only")
+        self.assertEqual(self.git(self.primary, "rev-parse", "HEAD"), self.head)
+
+    def test_private_root_exact_members_locks_and_reciprocal_binding(self) -> None:
+        with self.assertRaises(closeout.CloseoutRefused):
+            clone.closeout((clone.Checkout(self.primary, "dev", self.head),))
+        with self.assertRaises(closeout.CloseoutRefused):
+            clone.closeout(self.items[:1])
+        self.root.chmod(0o755)
+        with self.assertRaises(scratch.ScratchRefused):
+            self.preview()
+        self.root.chmod(0o700)
+        self.git(self.work, "worktree", "lock", str(self.linked))
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "locked"):
+            self.preview()
+        self.git(self.work, "worktree", "unlock", str(self.linked))
+        (self.linked / ".git").write_text(f"gitdir: {self.primary / '.git'}\n")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "reciprocal"):
+            self.preview()
+
+    def test_hidden_changes_and_staged_changes_are_refused(self) -> None:
+        path = self.linked / "README.md"
+        self.git(self.linked, "update-index", "--skip-worktree", "README.md")
+        path.write_text("private\n")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "published bytes"):
+            self.preview()
+        self.git(self.linked, "update-index", "--no-skip-worktree", "README.md")
+        self.git(self.linked, "rm", "--cached", "README.md")
+        path.write_text("published\n")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "index changes"):
+            self.preview()
+
+    def test_private_unknown_ignored_and_shared_content_survives(self) -> None:
+        for relative in (
+            ".git/codex-agent-tasks", ".git/oldsparky-release-prepush-evidence/publish-tickets",
+            "platform/.venv_platform/.git", "platform/.env.local", "archive.private",
+        ):
+            with self.subTest(relative=relative):
+                path = self.work / relative
+                path.mkdir(parents=True)
+                (path / "private").write_text("preserve")
+                with self.assertRaises(closeout.CloseoutRefused):
+                    self.preview()
+                self.assertEqual((path / "private").read_text(), "preserve")
+                (path / "private").unlink()
+                path.rmdir()
+        shared = self.work / "platform/.venv_platform/shared"
+        shared.hardlink_to(self.primary / "README.md")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "hard link"):
+            self.preview()
+
+    def test_unpublished_history_and_dangling_blob_are_refused(self) -> None:
+        log = self.work / ".git/logs/HEAD"
+        saved = log.read_bytes()
+        log.write_bytes(saved + b"f" * 40 + b" " + self.head.encode() + b" synthetic\n")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "reflog"):
+            self.preview()
+        log.write_bytes(saved)
+        self.git(self.work, "hash-object", "-w", "--stdin", input="never published")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "objects missing"):
+            self.preview()
+
+    def test_execution_indirection_and_escape_are_refused(self) -> None:
+        for marker in ("commondir", "shallow", "info/grafts", "objects/info/alternates", "objects/info/http-alternates"):
+            with self.subTest(marker=marker):
+                path = self.primary / ".git" / marker
+                path.write_text(f"{self.work / '.git/objects'}\n")
+                with self.assertRaisesRegex(closeout.CloseoutRefused, "independent"):
+                    self.preview()
+                path.unlink()
+        for directory in (".git", ".git/objects"):
+            with self.subTest(directory=directory):
+                path = self.primary / directory
+                moved = path.rename(self.primary / "moved")
+                path.symlink_to(moved)
+                with self.assertRaisesRegex(closeout.CloseoutRefused, "independent"):
+                    self.preview()
+                path.unlink()
+                moved.rename(path)
+        marker = self.root / "executed"
+        self.git(self.work, "config", "core.fsmonitor", f"touch {marker}")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "configuration"):
+            self.preview()
+        self.assertFalse(marker.exists())
+        self.git(self.work, "config", "--unset", "core.fsmonitor")
+        alternates = self.work / ".git/objects/info/alternates"
+        alternates.write_text(f"{self.primary / '.git/objects'}\n")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "metadata"):
+            self.preview()
+        alternates.unlink()
+        (self.work / "platform/.venv_platform").symlink_to(self.primary)
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "symlink"):
+            self.preview()
+
+    def test_changed_preview_mount_busy_process_and_remote_drift_stop_apply(self) -> None:
+        with self.assertRaises(closeout.CloseoutRefused):
+            clone.closeout(self.items, apply=True)
+        digest = self.preview()
+        (self.work / "platform/__pycache__").mkdir()
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "preview changed"):
+            self.apply(digest)
+        generated = self.work / "platform/__pycache__/example.pyc"
+        generated.write_bytes(b"first")
+        digest = self.preview()
+        generated.write_bytes(b"later")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "preview changed"):
+            self.apply(digest)
+        with mock.patch.object(scratch, "_mountpoints", return_value={str(self.linked / "platform")}):
+            with self.assertRaisesRegex(closeout.CloseoutRefused, "mounted"):
+                self.preview()
+        self.busy.return_value = True
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "active"):
+            self.preview()
+        self.busy.return_value = False
+        digest = self.preview()
+        self.published.side_effect = [self.head, "f" * 40]
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "refresh"):
+            self.apply(digest)
+        self.assertEqual(set(self.root.iterdir()), {self.work, self.linked})
+
+    def test_quarantine_race_preserves_target_and_linked_worktree(self) -> None:
+        digest = self.preview()
+        rename = scratch._rename_noreplace
+
+        def inject(source: Path, destination: Path) -> None:
+            rename(source, destination)
+            if source == self.linked:
+                (destination / "new").write_text("concurrent")
+
+        with mock.patch.object(scratch, "_rename_noreplace", side_effect=inject):
+            with self.assertRaisesRegex(closeout.CloseoutRefused, "quarantine"):
+                self.apply(digest)
+        self.assertEqual((self.linked / "new").read_text(), "concurrent")
+        self.assertTrue((self.work / ".git").is_dir())
 
 
 if __name__ == "__main__":
