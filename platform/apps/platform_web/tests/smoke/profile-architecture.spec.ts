@@ -140,9 +140,26 @@ test("profile instructions expand independently and link to settings without edi
   await headings.first().click();
   await expect(panel.locator("details[open]")).toHaveCount(3);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+  async function expectSettingsPanel(label: string) {
+    await expect(page.getByRole("tab", { name: label })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("tabpanel", { name: label })).toBeVisible();
+    // History and focus can change before React unmounts the instructions.
+    await expect(page.locator("#panel-instructions details")).toHaveCount(0);
+  }
+
+  async function expectClosedInstructions() {
+    await expect(page).toHaveURL("/profile/me?tab=instructions");
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expect(panel).toBeVisible();
+    await expect(headings).toHaveCount(4);
+    await expect(panel.locator("details[open]")).toHaveCount(0);
+  }
+
   await page.getByRole("tab", { name: "Капитан" }).click();
+  await expectSettingsPanel("Капитан");
   await tab.click();
-  await expect(panel.locator("details[open]")).toHaveCount(0);
+  await expectClosedInstructions();
 
   const jumps = [
     { text: "можно повысить", label: "Игровые данные", id: "tournament", section: 1 },
@@ -158,9 +175,9 @@ test("profile instructions expand independently and link to settings without edi
     await shortcut.click();
     await expect(page).toHaveURL("/profile/me?tab=" + id);
     await expect(page.getByRole("tab", { name: label })).toBeFocused();
+    await expectSettingsPanel(label);
     await page.goBack();
-    await expect(tab).toHaveAttribute("aria-selected", "true");
-    await expect(panel.locator("details[open]")).toHaveCount(0);
+    await expectClosedInstructions();
   }
   expect(writes).toEqual([]);
 });
