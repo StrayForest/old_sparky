@@ -459,6 +459,48 @@ test("quick roster changes discard a delayed scoped profile without a loading fl
   expect(calls).toBe(1);
 });
 
+test("rapid roster switches never expose a removed player while revalidating the first team", async ({ page }) => {
+  await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
+  await page.goto("/tournaments/night-veil-open-5/bracket");
+  await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
+  const roster = page.locator(".bracket-squad");
+  await roster.getByRole("button", { name: /ShadowHawk/ }).click();
+  await expect(roster.locator(".profile-card-name a")).toHaveText("ShadowHawk");
+
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const requested: string[] = [];
+  await page.route("**/tournaments/night-veil-open-5/bracket?*", async (route) => {
+    const id = new URL(route.request().url()).searchParams.get("team_id");
+    if (!id) return route.continue();
+    const response = await route.fetch();
+    const payload = await response.json();
+    requested.push(id);
+    await delayed;
+    if (id === "2") {
+      const team = payload.teams.find((item: { id: string }) => item.id === id);
+      team.members = team.members.filter((member: { user_id: string }) => member.user_id !== "u_shadow");
+    }
+    await route.fulfill({ response, json: payload });
+  });
+  const teams = page.locator(".bracket-team-list");
+  const allTeams = page.locator(".all-teams");
+  try {
+    if (await allTeams.isVisible()) await allTeams.click();
+    else await teams.getByRole("button", { name: /Aqua Wardens/ }).click();
+    await expect.poll(() => requested).toEqual(["1"]);
+    await teams.getByRole("button", { name: /Neon Revenants/ }).click();
+    await expect.poll(() => requested).toEqual(["1", "2"]);
+    await expect(page.locator(".roster-pending")).toHaveAttribute("aria-busy", "true");
+    await expect(roster).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(roster.getByRole("button", { name: /EchoBlade/ })).toBeVisible();
+  await expect(roster).not.toContainText("ShadowHawk");
+  await expect(page.locator(".roster-player")).toHaveCount(0);
+});
+
 test("team filtering clears the player card and cannot retain a filtered-out roster", async ({ page }) => {
   await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
   await page.goto("/tournaments/night-veil-open-5/bracket");

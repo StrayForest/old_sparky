@@ -205,6 +205,9 @@ The site requests `workspace_view=detail&teams_view=summary`. After registration
 The default detail view retains full rosters for existing clients. The two representations use distinct validators. Both `detail` and `bracket_board`
 include a registration preview after workspace authorization, even when `participants_limit=0`. It selects the first five active participants by
 creation time and participant ID. A viewer among those five receives one additional entry for immediate replacement after a successful withdrawal.
+An empty count skips the preview. Otherwise the preview statement checks the participant generation captured with the count. A change triggers
+the bounded workspace retry with fresh authorization before media lookup or cache publication. The active participant index scopes the tournament
+but lacks creation order, so ranking may scan all its active registrations. Only five or six rows proceed to the profile join.
 Only user IDs and ready avatar URLs leave the projection. Media resolution uses one batch and prefers the 128 px variant. The shared public snapshot
 contains at most five entries. Conditional reads follow the workspace version, so an avatar-only change may require an unconditional read.
 

@@ -1,5 +1,5 @@
 import { Bolt, ChevronLeft, ChevronRight, Crown, GitFork, Search, Eye, Feather, Flame, Gem, Shield, Star, Sun, Triangle, UserRound, Users } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
@@ -36,8 +36,6 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
   const [teamId, setTeamId] = useState(initialTeamId);
   const [limit, setLimit] = useState(60);
   const card = usePlayerCard(actorUserId, slug);
-  const userId = card.selected?.userId;
-  const profile = card.selected?.profile;
   const [query, setQuery] = useState("");
   const [request, setRequest] = useState(0);
   const [loaded, setLoaded] = useState<{ id: string; team: Team | null }>();
@@ -54,6 +52,13 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
   const missingId = selected?.members.length ? undefined : selected?.id;
   const team = missingId ? loaded?.id === missingId ? loaded.team : undefined : selected;
   const members = team?.members ?? [];
+  const userId = members.find((member) => member.userId === card.selected?.userId)?.userId;
+  const profile = card.selected?.profile;
+  const rosterKey = JSON.stringify([selected?.id, members.map((member) => member.userId)]);
+  const closeCard = useEffectEvent(card.close);
+
+  // Invalidate both an open card and a profile prepared by hover or focus.
+  useEffect(() => () => closeCard(), [rosterKey]);
 
   useEffect(() => {
     if (!missingId) return;
@@ -66,7 +71,10 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
         setLoaded({ id: missingId, team: team ?? null });
       })
       .catch(() => { if (!controller.signal.aborted) setLoaded({ id: missingId, team: null }); });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      setLoaded(undefined);
+    };
   }, [slug, inviteCode, bracket.tournamentId, bracket.revision, request, missingId]);
 
   const number = origin && [...bracket.matches].sort((a, b) => a.roundNumber - b.roundNumber || a.matchOrder - b.matchOrder)

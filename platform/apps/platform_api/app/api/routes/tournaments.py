@@ -2731,13 +2731,20 @@ def validated_workspace_invite_code(
 
 
 async def registration_preview(
-    db_session: AsyncSession, tournament_id: str, *, participant_user_id: str | None,
+    db_session: AsyncSession, tournament_id: str, *, expected_generation: int, participant_user_id: str | None,
 ) -> list[TournamentRegistrationPreview]:
+    # The participant trigger bumps this generation on every membership
+    # change. Test it once in the same statement snapshot as the preview.
+    current_generation = select(Tournament.id).where(
+        Tournament.id == tournament_id,
+        Tournament.profile_access_generation == expected_generation,
+    ).exists()
     # Keep one replacement for an immediate local withdrawal. Limit the
     # ordered registrations before resolving any profile or media fields.
     earliest = (
         select(TournamentParticipant.user_id, TournamentParticipant.created_at, TournamentParticipant.id)
         .where(
+            current_generation,
             TournamentParticipant.tournament_id == tournament_id,
             TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
         )
@@ -2750,6 +2757,10 @@ async def registration_preview(
         .outerjoin(PlayerProfile, PlayerProfile.user_id == earliest.c.user_id)
         .order_by(earliest.c.created_at, earliest.c.id)
     )).all()
+    # Only a positive count reaches this query. An empty result means the
+    # workspace must recheck access and counts before it can publish a view.
+    if not rows:
+        raise TournamentViewChanged
     if not any(user_id == participant_user_id for user_id, _ in rows[:5]):
         rows = rows[:5]
     descriptors = await load_media_descriptors(db_session, tuple(asset_id for _, asset_id in rows))
@@ -8266,6 +8277,7 @@ async def _render_tournament_workspace(
             preview = await registration_preview(
                 db_session,
                 tournament.id,
+                expected_generation=tournament.profile_access_generation,
                 participant_user_id=(
                     auth_session.user.id if auth_session is not None and participant_record is not None else None
                 ),

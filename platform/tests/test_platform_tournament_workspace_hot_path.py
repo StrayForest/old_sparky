@@ -40,7 +40,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                 tournament_routes, "load_media_descriptors", return_value={"avatar-0": avatar},
             ) as load:
                 preview = await tournament_routes.registration_preview(
-                    db, "cup", participant_user_id=participant,
+                    db, "cup", expected_generation=13, participant_user_id=participant,
                 )
                 self.assertEqual([p.user_id for p in preview], [row[0] for row in rows[:count]])
                 self.assertEqual(preview[0].model_dump(), {"user_id": "user-0", "avatar_url": "/small"})
@@ -50,11 +50,62 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                     dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True},
                 ))
                 self.assertIn("tournament_id = 'cup'", sql)
+                self.assertIn("platform.tournaments.id = 'cup'", sql)
+                self.assertIn("platform.tournaments.profile_access_generation = 13", sql)
                 self.assertIn("status NOT IN ('withdrawn', 'disqualified')", sql)
                 self.assertIn("ORDER BY platform.tournament_participants.created_at, platform.tournament_participants.id", sql)
                 self.assertIn(f"LIMIT {6 if participant else 5}", sql)
                 self.assertLess(sql.index("LIMIT"), sql.index("LEFT OUTER JOIN"))
                 self.assertNotIn("contact", sql)
+
+    async def _check_registration_preview_retry(self, before: int, after: int) -> None:
+        now = datetime.now(timezone.utc)
+        cup = tournament_routes.TournamentResponse(
+            id="cup", slug="public-cup", name="Cup", description=None, visibility="public",
+            status="registration_open", format_slug="solo", organizer_user_id="owner", created_at=now,
+        )
+
+        def base(generation, count):
+            tournament = SimpleNamespace(**cup.model_dump())
+            tournament.updated_at = now
+            tournament.bracket_revision = 0
+            tournament.profile_access_generation = generation
+            return SimpleNamespace(first=lambda: (tournament, "Owner", None, count, 0))
+
+        db = AsyncMock()
+        # A concurrent join/withdrawal invalidates the first statement's
+        # generation, even when both reads see the same timestamp.
+        results = [base(12, before), SimpleNamespace(all=lambda: []), base(13, after)]
+        if after:
+            results.append(SimpleNamespace(all=lambda: [(f"user-{i}", None) for i in range(after)]))
+        db.execute.side_effect = results
+        request = Request({"type": "http", "headers": [], "query_string": b""})
+        with (
+            patch.object(tournament_routes, "get_optional_authenticated_session", return_value=None) as auth,
+            patch.object(tournament_routes, "tournament_media_descriptors", return_value=(None, None)),
+            patch.object(tournament_routes, "load_media_descriptors", return_value={}) as media,
+            patch.object(tournament_routes, "_set_public_workspace_snapshot_cache") as publish,
+            patch.object(tournament_routes, "serialize_tournament", side_effect=[
+                cup.model_copy(update={"participant_count": count}) for count in (before, after)
+            ]),
+        ):
+            result = await tournament_routes.get_tournament_workspace(
+                cup.slug, request, Response(), participants_limit=0, participants_offset=0,
+                workspace_view="detail", include_current_user=False, invite_code=None, auth_session=None, db_session=db,
+            )
+        auth.assert_awaited_once()
+        self.assertEqual(db.execute.await_count, len(results))
+        for generation, call in enumerate(db.execute.await_args_list[1::2], start=12):
+            sql = str(call.args[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+            self.assertIn(f"platform.tournaments.profile_access_generation = {generation}", sql)
+        self.assertEqual(media.await_count, int(after > 0))
+        publish.assert_called_once()
+        snapshot = publish.call_args.kwargs["response"]
+        self.assertEqual(snapshot.tournament.participant_count, after)
+        self.assertEqual(len(snapshot.registration_preview), after)
+        payload = json.loads(result.body)
+        self.assertEqual(payload["participants_total"], after)
+        self.assertEqual([p["user_id"] for p in payload["registration_preview"]], [f"user-{i}" for i in range(after)])
 
     async def _check_selected_team(self) -> None:
         tournament = SimpleNamespace(
@@ -966,6 +1017,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
 
     async def _check_workspace_invite_retry(self, tournament, request, auth_session):
         tournament.bracket_revision = 3
+        tournament.profile_access_generation = 12
         invite = SimpleNamespace(code="ABCDEFGHIJ", revoked_at=None, expires_at=None)
         expired = SimpleNamespace(
             code=invite.code, revoked_at=None, expires_at=datetime.min.replace(tzinfo=timezone.utc),
@@ -985,6 +1037,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             patch.object(tournament_routes, "get_optional_authenticated_session", return_value=None),
             patch.object(tournament_routes, "_get_public_workspace_snapshot_cache") as get_public,
             patch.object(tournament_routes, "_set_public_workspace_snapshot_cache") as set_public,
+            patch.object(tournament_routes, "registration_preview", return_value=[]),
             patch.object(tournament_routes, "tournament_media_descriptors", return_value=(None, None)),
             patch.object(tournament_routes, "serialize_tournament", return_value=tournament_routes.TournamentResponse(
                 id=tournament.id, slug=tournament.slug, name="Cup", description=None,
@@ -1325,6 +1378,9 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         db_session.execute.assert_awaited_once()
 
     async def test_registration_open_detail_does_not_query_assignment_state(self) -> None:
+        for before, after in ((1, 2), (6, 5), (1, 0)):
+            with self.subTest("preview retries across participant changes", before=before, after=after):
+                await self._check_registration_preview_retry(before, after)
         published_lookup = AsyncMock(return_value=None)
         tournament = SimpleNamespace(
             id="tournament-1",
