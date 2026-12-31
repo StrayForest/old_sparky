@@ -17,7 +17,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, create_autospec, patch
 
 from tools import platform_release_active_artifact_proof as proof
 from tools import platform_release_capture_probe as capture_probe
@@ -526,6 +526,7 @@ class FallbackMarkerRecoveryTests(unittest.TestCase):
             with patch.dict(sys.modules, {machine: fallback._load(machine)}):
                 guard = fallback._load("platform_live_qa_guard")
             app, live = root / "app", root / "live"
+            live.mkdir(mode=0o700)
             payloads = live / "releases"
             active = payloads / fallback.CURRENT
             (app / "shared").mkdir(parents=True)
@@ -537,9 +538,10 @@ class FallbackMarkerRecoveryTests(unittest.TestCase):
             installer.ACTIVE_MANIFEST = live / "active-manifest.json"
             installer.ACTIVE_POINTER = live / "active"
             installer.CSP_LIVE_QA_BUNDLE_PATH = live / "csp-live-qa.json"
+            installer.MAILBOX_HELPER_PATH = live / "platform_live_qa_mailbox_helper.py"
             installer._require_release_lock = Mock()
             installer._trusted_chain = Mock(side_effect=lambda path: self.assertTrue(path.is_relative_to(root)))
-            installer._validate_payload = Mock()
+            installer._validate_payload = create_autospec(installer._validate_payload)
             installer._protected_shas = Mock(return_value={fallback.CURRENT})
             guard._assert_runtime_unit_collected = Mock()
             guard._validate_root_secret_parent = Mock()
@@ -638,6 +640,9 @@ class FallbackMarkerRecoveryTests(unittest.TestCase):
             self.assertEqual(f.dest.stat().st_ino, original.st_ino)
             self.assertFalse(f.source.exists())
             self.assertEqual(f.guard._validate_legacy_fallback_runtime_cache()["tree_sha256"], fallback.TREE_SHA)
+            self.assertTrue(f.installer._validate_payload.called)
+            for call in f.installer._validate_payload.call_args_list:
+                self.assertEqual(call.kwargs, dict(app_dir=f.app, allow_post_userqa_mailbox_helper_omission=True))
             with self.assertRaises((ValueError, f.installer.InstallerError)):
                 f.run(digest)
 
@@ -656,6 +661,11 @@ class FallbackMarkerRecoveryTests(unittest.TestCase):
 
         for change in (
             consumer, substitute_content,
+            lambda f: f.installer.MAILBOX_HELPER_PATH.touch(),
+            lambda f: f.installer.CSP_LIVE_QA_BUNDLE_PATH.touch(),
+            lambda f: f.installer.MAILBOX_HELPER_PATH.symlink_to("missing"),
+            lambda f: f.installer.CSP_LIVE_QA_BUNDLE_PATH.symlink_to("missing"),
+            lambda f: f.installer.TRUSTED_ROOT.chmod(0o755),
             lambda f: f.source.chmod(0o444),
             lambda f: f.source.write_bytes(b"x"),
             lambda f: (f.source.parent / "shell").chmod(0o644),

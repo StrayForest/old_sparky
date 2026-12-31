@@ -77,6 +77,11 @@ following private operator evidence against the reviewed helper pins.
   `gha-52866726200-1-b5465bfc6dfa` retain their exact release receipts.
   Active LiveQA points to `releases/a51c4186b0f26fdbf9be3986e9a6df3ff1a90441`
   with manifest SHA-256 `f4f5a1fa5f565ffe2f737e7da9a1e8a0793f3fe1db33f63265f8d6150e715aa4`.
+- Require completed [post-UserQA cleanup](liveqa-post-userqa-cleanup.md).
+  Both `csp-live-qa.json` and `platform_live_qa_mailbox_helper.py` must be
+  absent from the trusted root. A remaining file, dangling link or access
+  error blocks recovery. The installer still verifies the mailbox helper
+  inside the immutable payload. Do not recreate either trusted-root file.
 - The only difference in the retained cache is
   `/var/lib/oldsparky-liveqa/runtime-4a04b2dffaf0d02c2d3910e7ba28dca9b89de209/browsers/chromium_headless_shell-1228/DEPENDENCIES_VALIDATED`.
   Require device 2049, cache inode 767248, parent inode 1051697 and file

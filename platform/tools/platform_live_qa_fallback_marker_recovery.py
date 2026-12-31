@@ -142,6 +142,12 @@ def _no_consumers() -> None:
                 continue
 
 
+def _require_userqa_cleanup(installer: ModuleType) -> None:
+    installer._directory(installer.TRUSTED_ROOT, mode=0o700)
+    for path in (installer.MAILBOX_HELPER_PATH, installer.CSP_LIVE_QA_BUNDLE_PATH):
+        _require(installer._path_is_truly_absent(path))
+
+
 def _idle(installer: ModuleType, guard: ModuleType, locks: dict[Path, int]) -> None:
     installer._require_release_lock()
     _require(tuple(locks) == (RETAINED_LOCK, BUILD_LOCK, guard.MACHINE_LOCK_PATH))
@@ -152,6 +158,7 @@ def _idle(installer: ModuleType, guard: ModuleType, locks: dict[Path, int]) -> N
     for name in (".release-operation.json", ".release-quiesce.json", ".release-systemd-state.json"):
         _require(installer._path_is_truly_absent(shared / name))
     guard._validate_root_secret_parent(installer.CSP_LIVE_QA_BUNDLE_PATH)
+    _require_userqa_cleanup(installer)
     guard.assert_no_recovery_state(installer.CSP_LIVE_QA_BUNDLE_PATH, include_manual=True)
     guard._assert_runtime_unit_collected()
     _no_consumers()
@@ -185,7 +192,10 @@ def _references(installer: ModuleType) -> tuple:
     active = installer._read_manifest()
     _require(active["source_sha"] == CURRENT and active["release_slug"] == RELEASES["current"][1])
     _require(os.readlink(installer.ACTIVE_POINTER) == f"releases/{CURRENT}")
-    installer._validate_payload(active, app_dir=installer.APP_DIR)
+    _require_userqa_cleanup(installer)
+    installer._validate_payload(
+        active, app_dir=installer.APP_DIR, allow_post_userqa_mailbox_helper_omission=True,
+    )
     manifests = []
     for source in sorted(installer._protected_shas(installer.APP_DIR)):
         payload = installer.PAYLOAD_ROOT / source
