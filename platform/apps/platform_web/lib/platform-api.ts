@@ -1565,8 +1565,8 @@ function mapTournamentSummary(item: ApiTournamentListItem): TournamentSummary {
     maxParticipants: item.max_participants ?? null,
     teamsCount: item.teams_count ?? 128,
     currentUserParticipantStatus: item.current_user_participant_status ?? null,
-    currentUserTeamId: item.current_user_team_id ?? null,
-    currentUserIsSubstitute: item.current_user_is_substitute === true,
+    currentUserTeamId: item.current_user_team_id,
+    currentUserIsSubstitute: item.current_user_is_substitute,
     stateVersion: item.state_version ?? null
   };
 }

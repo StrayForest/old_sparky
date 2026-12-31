@@ -133,12 +133,16 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
       setDetail((current) => updateCurrentUserRegistration(current, actorUserId, registration, previous));
     }
   });
-  const team = useMemo(() => actorUserId ? detail.teams.find((item) =>
-    item.id === detail.currentUserTeamId || item.members.some((member) => member.userId === actorUserId)
-  ) : undefined, [actorUserId, detail.teams, detail.currentUserTeamId]);
-  const reserve = team?.members.find((member) => member.userId === actorUserId)?.isSubstitute ?? detail.currentUserIsSubstitute;
+  const projectedTeamId = actorUserId ? detail.currentUserTeamId : null;
+  const team = useMemo(() => {
+    if (projectedTeamId === null) return undefined;
+    if (projectedTeamId !== undefined) return detail.teams.find((item) => item.id === projectedTeamId);
+    return detail.teams.find((item) => item.members.some((member) => member.userId === actorUserId));
+  }, [actorUserId, detail.teams, projectedTeamId]);
+  const reserve = detail.currentUserIsSubstitute ?? team?.members.find((member) => member.userId === actorUserId)?.isSubstitute;
   const personal = team ? t(reserve ? "cup.reserve" : "cup.starter")
-    : t(!state.registered ? "cup.noEntry" : state.teamsFormed ? "tournament.notAssignedTitle"
+    : t(state.inactiveParticipant ? "tournament.stepInactiveParticipantAction"
+      : !state.registered ? "cup.noEntry" : state.teamsFormed ? "tournament.notAssignedTitle"
       : state.checkedIn ? "cup.distributing" : "cup.noVote");
   const PersonalIcon = team ? (reserve ? Layers : CircleCheck)
     : !state.registered ? Eye : state.checkedIn && !state.teamsFormed ? Clock : CircleX;
@@ -273,7 +277,7 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
           ) : tab === "rules" ? <Rules detail={detail} /> : (
             <Board slug={detail.slug} initialBracket={detail.bracket} inviteCode={detail.inviteCode ?? undefined}
               view={tab} teams={detail.teams} actorUserId={actorUserId} rail={rail} onViewChange={navigate}
-              ownTeamId={team?.id} teamId={params.get("team") ?? undefined}
+              ownTeamId={team?.id ?? projectedTeamId} teamId={params.get("team") ?? undefined}
               matchId={params.get("match") ?? undefined} focusId={params.get("focus") ?? undefined}
               onBracketChange={(bracket) => setDetail((previous) => ({
                 ...previous, bracket, teams: bracket.teams, status: bracket.tournamentStatus

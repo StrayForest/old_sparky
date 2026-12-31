@@ -59,7 +59,9 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
     return () => controller.abort();
   }, [slug, inviteCode, bracket.tournamentId, bracket.revision, bracket.teams.length, request, complete]);
 
-  const mine = ownTeamId ?? teams?.find((team) => team.members.some((member) => member.userId === actorUserId))?.id;
+  const mine = ownTeamId === undefined
+    ? teams?.find((team) => team.members.some((member) => member.userId === actorUserId))?.id
+    : ownTeamId;
   const source = teams ?? bracket.teams;
   const term = query.trim().toLowerCase();
   const matches = source.filter((team) => team.name.toLowerCase().includes(term));
@@ -129,7 +131,7 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
                       onClick={() => setUserId(member.userId === userId ? null : member.userId)}>
                       {member.avatarUrl
                         ? <CspImage alt="" width={32} height={32} src={member.avatarUrl} /> : <UserRound size={32} />}
-                      <span>{member.handle}{member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>
+                      <span>{member.handle}{selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>
                       {member.isCaptain && <Crown size={16} aria-label={t("bracket.captain")} />}
                       {member.rank && <small><CspImage alt="" width={28} height={28}
                         src={deadlockRankIconPath(member.rank)}

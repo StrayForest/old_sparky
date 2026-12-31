@@ -54,6 +54,7 @@ export type TournamentSummary = {
   teamsCount: number;
   formedTeamsCount?: number;
   currentUserParticipantStatus?: string | null;
+  /** Null means no current team. Only legacy workspaces omit the field. */
   currentUserTeamId?: string | null;
   currentUserIsSubstitute?: boolean;
   stateVersion?: number | null;

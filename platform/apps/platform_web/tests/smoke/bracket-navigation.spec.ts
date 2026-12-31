@@ -11,6 +11,46 @@ for (const role of ["admin", "owner", "organizer", "player", "guest"]) {
   });
 }
 
+for (const membership of ["disqualified", "withdrawn", "eliminated", "reserve", "legacy"]) {
+  test(`personal tournament controls respect ${membership} membership and preserve roster history`, async ({ page }) => {
+    const url = "http://127.0.0.1:3100";
+    await page.context().addCookies([
+      { name: "deadlock_platform_session", value: "team-member-smoke", url },
+      { name: "bracket-viewer", value: "player", url },
+      { name: "bracket-membership", value: membership, url },
+    ]);
+    const inactive = membership === "disqualified" || membership === "withdrawn";
+    const reserve = membership === "reserve";
+    const personal = page.locator("main button[data-state]");
+    await page.goto("/tournaments/bracket-manager-smoke");
+    await expect(personal).toHaveAttribute("data-state", inactive ? "observer" : reserve ? "reserve" : "starter");
+    await expect(page.getByRole("button", { name: "К моему матчу" })).toHaveCount(inactive ? 0 : 1);
+    await expect(page.getByRole("button", { name: "Состав команды", exact: true })).toHaveCount(inactive ? 0 : 1);
+    if (inactive) {
+      await expect(page.locator("#stage-detail h2")).toHaveText("Только просмотр");
+      await expect(page.getByRole("button", { name: "Смотреть сетку" })).toBeVisible();
+    } else {
+      await expect(personal).toContainText(reserve ? "Вы в запасе" : "Вы в основном составе");
+    }
+
+    await page.getByRole("tab", { name: "Сетка" }).click();
+    await expect(page.getByTestId("bracket-shell")).toBeVisible();
+    // The compact legacy response has neither a team key nor roster members.
+    const hasSummaryTeam = !inactive && membership !== "legacy";
+    await expect(page.getByRole("button", { name: "Мой матч" })).toHaveCount(hasSummaryTeam ? 1 : 0);
+    if (membership === "eliminated") {
+      await expect(page.locator('[data-highlight="selected"]')).toHaveAttribute("data-status", "completed");
+    }
+    await page.getByRole("button", { name: "Состав команды Aqua Wardens" }).first().click();
+    const lineup = page.locator(".bracket-squad");
+    await expect(lineup).toContainText(reserve ? "VoidRider" : "lisalexy");
+    await expect(lineup.locator("em")).toHaveCount(inactive ? 0 : 1);
+    if (await page.locator(".all-teams").isVisible()) await page.locator(".all-teams").click();
+    await expect(page.getByRole("button", { name: "Моя команда" })).toHaveCount(inactive ? 0 : 1);
+    await expect(page.getByText("Ваша команда", { exact: true })).toHaveCount(inactive ? 0 : 1);
+  });
+}
+
 test.describe("server-rendered manager bracket", () => {
   test.use({ javaScriptEnabled: false });
 

@@ -305,6 +305,14 @@ function actorForRequest(request) {
     };
   }
   if (authenticated(request)) {
+    if (cookie.includes("bracket-membership=reserve")) {
+      return {
+        id: "u_void",
+        email: "reserve@example.test",
+        display_name: "VoidRider",
+        roles: ["authenticated_user", "player"]
+      };
+    }
     return {
       id: "u_lisalexy",
       email: "player@example.com",
@@ -362,7 +370,7 @@ const managerTeams = [...teams, ...["Night Owls", "Solaris"].map((name, index) =
   return { ...teams[index], id: String(index + 3), seed: index + 3, name, captain_id: members[0].user_id, members };
 })];
 
-function bracketPayload(slug, canManage = false, includeTeams = true, summary = false) {
+function bracketPayload(slug, canManage = false, includeTeams = true, summary = false, eliminated = false) {
   const assigned = slug === bracketManagerTournament.slug ? managerTeams : teams;
   const tournamentStatus = tournaments.find((item) => item.slug === slug)?.status
     ?? bracketManagerTournament.status;
@@ -420,6 +428,12 @@ function bracketPayload(slug, canManage = false, includeTeams = true, summary = 
         ready: false
       }
     );
+    if (eliminated) {
+      Object.assign(matches[0], {
+        status: "completed", ready: false, score_b: 2, away_score: 2, winner_team_id: "2", winner_side: "away"
+      });
+      matches[2].team_a_id = "2";
+    }
   }
   return {
     tournament_id: slug === bracketManagerTournament.slug
@@ -768,6 +782,9 @@ const server = createServer((request, response) => {
       return;
     }
     const actor = actorForRequest(request);
+    const membership = actor && tournament === bracketManagerTournament
+      ? request.headers.cookie?.match(/bracket-membership=(disqualified|withdrawn|eliminated|reserve)\b/)?.[1] : undefined;
+    const inactive = membership === "disqualified" || membership === "withdrawn";
     json(
       response,
       tournament ? 200 : 404,
@@ -777,7 +794,11 @@ const server = createServer((request, response) => {
           ...(tournament === bracketManagerTournament && url.searchParams.get("invite_code") === "BRACKET2026"
             ? { visibility: "invite_only", invite_code: "BRACKET2026" } : {}),
           ...((request.headers.cookie ?? "").includes("registered-closed-smoke=1") ? { status: "registration_closed" } : {}),
-          current_user_participant_status: participantStatusForRequest(request)
+          current_user_participant_status: inactive ? membership : participantStatusForRequest(request),
+          ...(membership ? {
+            current_user_team_id: inactive ? null : "1",
+            current_user_is_substitute: membership === "reserve"
+          } : {})
         },
         current_user: actor ? {
           id: actor.id,
@@ -814,7 +835,8 @@ const server = createServer((request, response) => {
           tournament.slug,
           canManageBracket(request, tournament.slug),
           !(request.headers.cookie ?? "").includes("teams-pending-smoke=1"),
-          workspaceView === "bracket_board"
+          workspaceView === "bracket_board",
+          membership === "eliminated"
         ),
         ready_check: largeBoard || (request.headers.cookie ?? "").includes("ready-check-timer-missing-state-smoke=1")
           ? null

@@ -1130,6 +1130,32 @@ async def _assert_calendar_downgrade_refusal(base_revision: str, head_revision: 
             raise RuntimeError("Legacy activation or release did not derive the expected period")
 
 
+async def _assert_bracket_downgrade_refusal(base_revision: str, head_revision: str) -> None:
+    # Clearing a round time must not erase a match's explicit opt-out from inheritance.
+    async with engine().begin() as db:
+        await db.execute(text(
+            """
+            INSERT INTO platform.tournament_matches
+                (id, tournament_id, round_number, sequence_number, home_label, away_label,
+                 scheduled_at, round_scheduled_at, schedule_override)
+            VALUES ('cleared-time', 'dates-a', 1, 2, 'Team C', 'Team D', NULL, NULL, true)
+            """
+        ))
+    result = _run_alembic(base_revision, operation="downgrade", expect_success=False)
+    if "Independent bracket formats or round schedules are in use" not in result.stdout:
+        raise RuntimeError("Expected the downgrade to refuse a cleared match time override")
+    await _assert_source_and_database_head(head_revision)
+    async with engine().begin() as db:
+        preserved = await db.scalar(text(
+            """
+            DELETE FROM platform.tournament_matches WHERE id = 'cleared-time'
+            RETURNING schedule_override AND scheduled_at IS NULL AND round_scheduled_at IS NULL
+            """
+        ))
+        if preserved is not True:
+            raise RuntimeError("Downgrade refusal lost the cleared match time override")
+
+
 async def _run_reversible_range_scenario() -> tuple[str, str]:
     """Exercise one real disposable upgrade/downgrade edge selected safely."""
 
@@ -1145,6 +1171,8 @@ async def _run_reversible_range_scenario() -> tuple[str, str]:
     await _assert_source_and_database_head(head_revision)
     await _assert_critical_schema_invariants()
     await _assert_legacy_commitments()
+    if head_revision == "20261231_0062":
+        await _assert_bracket_downgrade_refusal(base_revision, head_revision)
     if base_revision == "20261223_0058":
         await _assert_calendar_downgrade_refusal(base_revision, head_revision)
 

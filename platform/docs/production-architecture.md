@@ -194,9 +194,9 @@ The default response returns the committed match and round context.
 
 Migration `20261231_0062` adds a nullable semifinal format and stores the round
 default beside each effective match time. A differing time or explicit override
-preserves individual settings, including legacy schedules. Under the tournament
-lock, the round schedule PATCH locks slots in sequence order, checks affected
-neighbors and updates the round in one revision.
+preserves individual settings, including legacy schedules. Downgrade refuses distinct semifinal formats,
+round defaults and explicitly cleared match times even after the round default is removed.
+Round schedule PATCH locks the tournament then slots in sequence order, checks neighbors and commits one revision.
 
 The board requests `?return_bracket=summary` on match schedule PATCH and
 report POST. Round schedule PATCH always returns the summary. After validating

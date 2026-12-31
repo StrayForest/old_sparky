@@ -167,7 +167,7 @@ function graph(bracket: Bracket, t: ReturnType<typeof useI18n>["t"]) {
   return { matches, rounds, groups, titles, numbers, teamsById, final, active, lastFor };
 }
 
-function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId, teams, focusId, onViewChange, onBracketChange,
+function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onViewChange, onBracketChange,
   restore, savePosition }: BoardProps & {
   bracket: Bracket;
   restore: GridPosition | null;
@@ -177,9 +177,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId,
   const nonce = useCspNonce();
   const model = useMemo(() => graph(bracket, t), [bracket, t]);
   const { matches, rounds, titles, teamsById, numbers, final, groups, active, lastFor } = model;
-  const personal = useMemo(() => ownTeamId ?? teams.find((team) =>
-    team.members.some((member) => member.userId === actorUserId))?.id, [ownTeamId, teams, actorUserId]);
-  const own = lastFor.get(personal ?? "");
+  const own = lastFor.get(ownTeamId ?? "");
   const initial = matches[(numbers.get(focusId ?? "") ?? 0) - 1] ?? lastFor.get(teamId ?? "") ?? own ?? active;
   const [selectedId, setSelectedId] = useState(initial.id);
   const selected = matches[(numbers.get(selectedId) ?? 0) - 1] ?? active;
@@ -490,7 +488,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId,
   const left = Math.max(0, Math.floor((scroll.x - geometry.pad) / column));
   const right = Math.min(rounds.length - 1, Math.ceil((scroll.x + size.width - geometry.pad) / column) - 1);
   const scope = `bracket-layout-${stableNumericId(bracket.tournamentId)}`;
-  const tracked = [teamId, personal, selected.winnerTeamId].find((id) => id && [selected.teamAId, selected.teamBId].includes(id));
+  const tracked = [teamId, ownTeamId, selected.winnerTeamId].find((id) => id && [selected.teamAId, selected.teamBId].includes(id));
   const route = new Set(tracked ? [selected.id] : [selected.id, selected.homeSourceMatchId, selected.awaySourceMatchId]);
   let cursor = selected;
   while (tracked && (cursor.homeSourceMatchId || cursor.awaySourceMatchId)) {

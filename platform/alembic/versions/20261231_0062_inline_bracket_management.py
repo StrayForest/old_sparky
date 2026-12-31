@@ -40,7 +40,10 @@ def downgrade() -> None:
         DO $$
         BEGIN
           IF EXISTS (SELECT 1 FROM platform.tournaments WHERE semifinal_format <> match_format)
-             OR EXISTS (SELECT 1 FROM platform.tournament_matches WHERE round_scheduled_at IS NOT NULL)
+             OR EXISTS (
+               SELECT 1 FROM platform.tournament_matches
+               WHERE round_scheduled_at IS NOT NULL OR (schedule_override AND scheduled_at IS NULL)
+             )
           THEN
             RAISE EXCEPTION 'Independent bracket formats or round schedules are in use';
           END IF;

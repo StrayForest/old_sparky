@@ -56,6 +56,13 @@ rail from 1080 px. On narrower screens, use horizontal tabs and open the
 map from the zoom toolbar. Keep the four stage choices, selected stage
 details and tournament conditions together on Overview.
 
+Use the workspace's current team and reserve status for personal badges
+and shortcuts. An explicit null team hides them even when the player still
+appears in a historical lineup. Keep the roster visible to authorized viewers.
+Players whose team lost retain their shortcuts while the workspace names
+their team. Infer membership from the roster only for legacy responses
+that omit the team field.
+
 Use the [board](../apps/platform_web/components/bracket/bracket-board.tsx)
 in the Bracket tab for both viewing and management. Align the round labels
 and format badges with their columns. Center the selected branch and connect
