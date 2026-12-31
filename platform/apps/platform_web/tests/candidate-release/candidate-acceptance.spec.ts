@@ -21,6 +21,9 @@ import path from "node:path";
 const origin = requiredEnv("PLATFORM_CANDIDATE_ORIGIN");
 const sourceSha = requiredEnv("PLATFORM_CANDIDATE_SOURCE_SHA");
 const patchCandidate = { role: requiredEnv("PLATFORM_CANDIDATE_ROLE"), sourceSha };
+// The current harness also drives the authenticated predecessor's immutable UI.
+const usesLegacyTournamentUI = patchCandidate.role === "baseline"
+  && sourceSha === "84406881905e3cf8d44577439d4708ae8e348065";
 // The authenticated runner sets this legacy flag only for the exact baseline.
 const usesLegacyBaselineCsp = sourceSha === "313b4f702248f8d320fb0f47cb156c45ff048826"
   && process.env.PLATFORM_CANDIDATE_ROLE === "baseline"
@@ -3892,8 +3895,13 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
   await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_detail_navigation"));
-  await expect(page.getByRole("heading", { name: "О турнире" })).toBeVisible();
-  const bracketLink = page.getByRole("tab", { name: "Сетка" });
+  const overview = usesLegacyTournamentUI
+    ? page.getByText("Описание", { exact: true })
+    : page.getByRole("heading", { name: "О турнире" });
+  await expect(overview).toBeVisible();
+  const bracketLink = usesLegacyTournamentUI
+    ? page.getByRole("link", { name: "Перейти к сетке" })
+    : page.getByRole("tab", { name: "Сетка" });
   const bracketHref = await bracketLink.getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
   // Load the public route in a second page without cancelling detail-page image requests.
@@ -4668,10 +4676,15 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       inviteFlightWaiter.cancel();
     }
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
-    await playerPage.getByRole("button", { name: "Подтвердить регистрацию" }).click();
-    await playerPage.getByTestId("stage-0").click();
+    if (!usesLegacyTournamentUI) {
+      await playerPage.getByRole("button", { name: "Подтвердить регистрацию" }).click();
+      await playerPage.getByTestId("stage-0").click();
+    }
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
-    await expect(playerPage.getByRole("heading", { name: "Вы зарегистрированы" })).toBeVisible();
+    const registrationResult = usesLegacyTournamentUI
+      ? playerPage.getByText("Регистрация завершена", { exact: true })
+      : playerPage.getByRole("heading", { name: "Вы зарегистрированы" });
+    await expect(registrationResult).toBeVisible();
 
     workflowCheckpoint = "ready_check";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" }, 200, "registration_close");
@@ -4744,8 +4757,10 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     const organizerMatchCards = organizerPage.getByTestId("bracket-match");
     await expect(organizerMatchCards).toHaveCount(1);
     const organizerMatchCard = organizerMatchCards.first();
-    await organizerPage.getByTestId("bracket-schedule-mode").click();
-    await organizerMatchCard.getByRole("button", { name: "Назначить время · Матч #1" }).click();
+    if (!usesLegacyTournamentUI) {
+      await organizerPage.getByTestId("bracket-schedule-mode").click();
+      await organizerMatchCard.getByRole("button", { name: "Назначить время · Матч #1" }).click();
+    }
     await expect(organizerMatchCard.getByRole("button", { name: "ОК" })).toBeVisible();
     const moscowParts = new Intl.DateTimeFormat("en-CA", {
       day: "2-digit",
@@ -4767,8 +4782,10 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       .toEqual([expectedOrganizerDate, expectedOrganizerTime]);
     workflowCheckpoint = "bracket_match_card_lookup";
     const matchCard = organizerMatchCard;
-    await organizerPage.getByTestId("bracket-score-mode").click();
-    await matchCard.getByRole("button", { name: "Изменить счёт · Матч #1" }).click();
+    if (!usesLegacyTournamentUI) {
+      await organizerPage.getByTestId("bracket-score-mode").click();
+      await matchCard.getByRole("button", { name: "Изменить счёт · Матч #1" }).click();
+    }
     workflowCheckpoint = "bracket_home_score_fill";
     await matchCard.getByLabel("Счет хозяев").fill("1");
     workflowCheckpoint = "bracket_away_score_fill";
@@ -4789,7 +4806,8 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(scoreResponse.status()).toBe(200);
     clearCandidateWorkflowApiTrace(workflowApiTrace);
     workflowCheckpoint = "match_report_ui";
-    await expect(matchCard.locator(".score-value")).toHaveText(["1", "0"]);
+    const scoreValues = matchCard.locator(usesLegacyTournamentUI ? ".match-frame .score-value" : ".score-value");
+    await expect(scoreValues).toHaveText(["1", "0"]);
     await expect(matchCard.locator(".match-controls")).toHaveCount(0);
     await expect(organizerPage.getByTestId("bracket-score-mode")).toHaveCount(0);
     await expect(organizerPage.getByTestId("bracket-schedule-mode")).toHaveCount(0);
