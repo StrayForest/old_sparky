@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import stat
 import py_compile
+import sys
 import tarfile
 import tempfile
 import time
@@ -21,6 +22,7 @@ from unittest.mock import Mock, patch
 from tools import platform_release_active_artifact_proof as proof
 from tools import platform_release_capture_probe as capture_probe
 from tools import platform_live_qa_marker_recovery as marker
+from tools import platform_live_qa_fallback_marker_recovery as fallback
 from tools import platform_live_qa_runtime_install as liveqa_runtime
 
 
@@ -499,6 +501,215 @@ class ProviderMarkerRecoveryTests(unittest.TestCase):
                 self.assertEqual((f.dest if collision else f.source).stat().st_ino, original)
                 self.assertEqual(f.dest.exists(), collision)
                 self.assertEqual(f.source.read_bytes(), b"other" if collision else b"")
+
+
+class FallbackMarkerRecoveryTests(unittest.TestCase):
+    @contextmanager
+    def _fixture(self):
+        """Use the installed-module loader on local source and a tiny synthetic cache."""
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            private = root / "private"
+            private.mkdir(mode=0o700)
+            (root / "proc/self").mkdir(parents=True)
+            (root / "proc/self/mountinfo").write_bytes(b"")
+            tools = Path(__file__).resolve().parents[1] / "tools"
+            stack.enter_context(patch.multiple(fallback, PRIVATE=private, PROC=root / "proc",
+                                                TOOLS=tools, _source=lambda path, mode: path.read_bytes()))
+            # Keep future installed-source pins independent of checkout upgrades.
+            sources = {name: (mode, hashlib.sha256((tools / name).read_bytes()).hexdigest())
+                       for name, (mode, _) in fallback.SOURCES.items()}
+            stack.enter_context(patch.object(fallback, "SOURCES", sources))
+            stack.enter_context(patch.object(sys, "dont_write_bytecode", True))
+            installer = fallback._load("platform_live_qa_runtime_install")
+            machine = "platform_live_qa_machine_lock"
+            with patch.dict(sys.modules, {machine: fallback._load(machine)}):
+                guard = fallback._load("platform_live_qa_guard")
+            app, live = root / "app", root / "live"
+            payloads = live / "releases"
+            active = payloads / fallback.CURRENT
+            (app / "shared").mkdir(parents=True)
+            (root / "build/releases").mkdir(parents=True)
+            installer.APP_DIR = guard.APP_DIR = app
+            installer.RELEASE_LOCK_PATH = root / "release.lock"
+            installer.TRUSTED_ROOT = live
+            installer.PAYLOAD_ROOT = payloads
+            installer.ACTIVE_MANIFEST = live / "active-manifest.json"
+            installer.ACTIVE_POINTER = live / "active"
+            installer.CSP_LIVE_QA_BUNDLE_PATH = live / "csp-live-qa.json"
+            installer._require_release_lock = Mock()
+            installer._trusted_chain = Mock(side_effect=lambda path: self.assertTrue(path.is_relative_to(root)))
+            installer._validate_payload = Mock()
+            installer._protected_shas = Mock(return_value={fallback.CURRENT})
+            guard._assert_runtime_unit_collected = Mock()
+            guard._validate_root_secret_parent = Mock()
+            guard.assert_no_recovery_state = Mock()
+            guard.MACHINE_LOCK_PATH = root / "qa.lock"
+            guard.RUNNER_CACHE_ROOT = root / "cache"
+            cache = guard.RUNNER_CACHE_ROOT / f"runtime-{guard.LEGACY_FALLBACK_RUNTIME_COMMIT}"
+            source = cache / fallback.MARKER
+
+            def put(path, data=b"fixture", mode=0o444):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(mode)
+                return hashlib.sha256(data).hexdigest()
+
+            releases = {}
+            for name, (sha, slug, _) in fallback.RELEASES.items():
+                release = app / "releases" / slug
+                raw = json.dumps(dict(source_git_commit=sha, release_slug=slug)).encode()
+                releases[name] = (sha, slug, put(release / "RELEASE.json", raw))
+                (app / name).symlink_to(release)
+            put(active / "runtime-provider.json")
+            put(active / "runtime/runtime-manifest.json")
+            installer.ACTIVE_POINTER.symlink_to(f"releases/{active.name}")
+            active_sha = put(installer.ACTIVE_MANIFEST, json.dumps(dict(
+                version=1, payload=str(active), payload_tree_sha256="0" * 64, files={},
+                source_sha=active.name, release_slug=releases["current"][1],
+            )).encode())
+            for path in (installer.RELEASE_LOCK_PATH, root / "retained.lock", guard.MACHINE_LOCK_PATH):
+                put(path, b"", 0o600)
+            for path in (root / "build", root / "build/releases"):
+                path.chmod(0o755)
+            browser_data = [dict(name=name, revision=revision, browserVersion=version)
+                            for name, revision, version in (
+                                ("chromium", "1228", "149.0.7827.55"),
+                                ("chromium-headless-shell", "1228", "149.0.7827.55"),
+                                ("webkit", "2311", "26.5"), ("ffmpeg", "1011", None))]
+            guard.LEGACY_FALLBACK_PLAYWRIGHT_BROWSERS_SHA256 = put(
+                cache / "web/node_modules/playwright-core/browsers.json", json.dumps(dict(browsers=browser_data)).encode())
+            guard.LEGACY_FALLBACK_PACKAGE_LOCK_SHA256 = put(cache / "web/package-lock.json")
+            sandbox = cache / guard.CHROMIUM_SANDBOX_RELATIVE
+            guard.LEGACY_FALLBACK_CHROMIUM_SANDBOX_SHA256 = guard.CHROMIUM_SANDBOX_SHA256 = put(sandbox, mode=0o555)
+            guard.LEGACY_FALLBACK_CHROMIUM_SANDBOX_SIZE = guard.CHROMIUM_SANDBOX_SIZE = sandbox.stat().st_size
+            put(source.parent / "shell")
+            (source.parent / "alias").symlink_to("shell")
+            tree_sha = guard._tree_digest(cache)
+            manifest = dict(version=1, source_commit=guard.LEGACY_FALLBACK_RUNTIME_COMMIT,
+                            node_archive_sha256=guard.LEGACY_FALLBACK_NODE_ARCHIVE_SHA256, tree_sha256=tree_sha,
+                            package_lock_sha256=guard.LEGACY_FALLBACK_PACKAGE_LOCK_SHA256,
+                            playwright_browsers_sha256=guard.LEGACY_FALLBACK_PLAYWRIGHT_BROWSERS_SHA256)
+            manifest_sha = put(cache / ".manifest.json", (json.dumps(manifest, separators=(",", ":")) + "\n").encode())
+            put(source, b"", 0o644)
+            source.write_bytes(b"")
+            cache.parent.chmod(0o755)
+            dirty = guard._tree_digest(cache, ignored_relatives=frozenset({Path(".manifest.json")}))
+            stack.enter_context(patch.multiple(
+                fallback, CACHE=cache, CACHE_INODE=cache.stat().st_ino, PARENT_INODE=source.parent.stat().st_ino,
+                CACHE_ENTRIES=len(list(cache.rglob("*"))),
+                DEVICE=cache.stat().st_dev, MARKER_INODE=source.stat().st_ino, MARKER_NS=source.stat().st_mtime_ns,
+                MANIFEST_SHA=manifest_sha, WITH_MARKER_SHA=dirty, TREE_SHA=tree_sha, ACTIVE_SHA=active_sha,
+                RELEASES=releases, BUILD_LOCK=root / "build/releases", RETAINED_LOCK=root / "retained.lock",
+            ))
+            # Emulate only privileged metadata. Never create a set-id sandbox.
+            lstat, fstat = Path.lstat, os.fstat
+            immutable = {path.stat().st_ino for path in [active, cache, *cache.rglob("*")] if path.is_dir()}
+            sandbox_inode = sandbox.stat().st_ino
+
+            def metadata(info):
+                view = _stat_view(info, uid=0, gid=0)
+                if view.st_ino in immutable:
+                    view.st_mode = stat.S_IFDIR | 0o555
+                if view.st_ino == sandbox_inode:
+                    view.st_mode = stat.S_IFREG | 0o4755
+                return view
+
+            stack.enter_context(patch.object(Path, "lstat", lambda path: metadata(lstat(path))))
+            stack.enter_context(patch.object(os, "fstat", lambda fd: metadata(fstat(fd))))
+
+            def run(plan=None):
+                with ExitStack() as locked:
+                    locks = fallback._locks(locked, installer, guard)
+                    return fallback._recover(installer, guard, locks, plan)
+
+            yield SimpleNamespace(run=run, root=root, app=app, source=source, dest=private / fallback.QUARANTINE,
+                                  guard=guard, installer=installer, cache=cache)
+
+    def test_exact_fallback_plan_reopens_locks_and_verifies_normal_retention(self):
+        with self._fixture() as f:
+            original = f.source.stat()
+            eligible = f.run()
+            self.assertRegex(eligible, r"^eligible plan_sha256=[a-f0-9]{64}$")
+            self.assertEqual(f.source.stat().st_ctime_ns, original.st_ctime_ns)
+            self.assertFalse(f.dest.exists())
+            digest = eligible.split("=")[1]
+            self.assertEqual(f.run(digest), "quarantined")
+            self.assertEqual(f.dest.stat().st_ino, original.st_ino)
+            self.assertFalse(f.source.exists())
+            self.assertEqual(f.guard._validate_legacy_fallback_runtime_cache()["tree_sha256"], fallback.TREE_SHA)
+            with self.assertRaises((ValueError, f.installer.InstallerError)):
+                f.run(digest)
+
+    def test_busy_or_unexpected_delta_refuses_without_moving(self):
+        def consumer(f):
+            proc = f.root / "proc/42"
+            (proc / "fd").mkdir(parents=True)
+            (proc / "fd/4").symlink_to(f.source.parent / "shell")
+            (proc / "maps").touch()
+
+        def substitute_content(f):
+            shell = f.source.parent / "shell"
+            shell.chmod(0o644)
+            shell.write_bytes(b"changed")
+            shell.chmod(0o444)
+
+        for change in (
+            consumer, substitute_content,
+            lambda f: f.source.chmod(0o444),
+            lambda f: f.source.write_bytes(b"x"),
+            lambda f: (f.source.parent / "shell").chmod(0o644),
+            lambda f: (f.source.parent / "other").touch(mode=0o444),
+            lambda f: f.dest.touch(),
+            lambda f: (f.app / "shared/.release-operation.json").touch(),
+            lambda f: f.installer.ACTIVE_MANIFEST.chmod(0o644),
+            lambda f: (f.app / "previous").unlink(),
+            lambda f: setattr(f.guard._assert_runtime_unit_collected, "side_effect", ValueError),
+            lambda f: (f.root / "proc/self/mountinfo").write_text(f"1 0 0:1 / {f.cache} rw\n"),
+            lambda f: (f.root / "retained.lock").unlink(),
+            lambda f: setattr(f.installer._require_release_lock, "side_effect", ValueError),
+        ):
+            with self.subTest(change=change), self._fixture() as f:
+                digest = f.run().split("=")[1]
+                change(f)
+                with self.assertRaises((ValueError, f.installer.InstallerError, f.guard.GuardError, FileNotFoundError)):
+                    f.run(digest)
+                self.assertEqual(f.source.stat().st_ino, fallback.MARKER_INODE)
+
+    def test_plan_mismatch_contention_and_rename_collision(self):
+        with self._fixture() as f:
+            digest = f.run().split("=")[1]
+            with self.assertRaises(ValueError):
+                f.run("0" * 64)
+            with ExitStack() as held:
+                fallback._locks(held, f.installer, f.guard)
+                with self.assertRaises(BlockingIOError):
+                    f.run(digest)
+            rename = fallback._rename
+
+            def collide(*args):
+                f.dest.write_bytes(b"preserve")
+                rename(*args)
+
+            with patch.object(fallback, "_rename", side_effect=collide), self.assertRaises(FileExistsError):
+                f.run(digest)
+            self.assertEqual(f.dest.read_bytes(), b"preserve")
+            self.assertEqual(f.source.stat().st_ino, fallback.MARKER_INODE)
+
+    def test_failed_validation_reverses_only_an_uncontested_move(self):
+        for collision in (False, True):
+            with self.subTest(collision=collision), self._fixture() as f:
+                digest = f.run().split("=")[1]
+
+                def fail():
+                    if collision:
+                        f.source.write_bytes(b"preserve")
+                    raise ValueError
+
+                with patch.object(f.guard, "_validate_legacy_fallback_runtime_cache", side_effect=fail):
+                    self.assertEqual(f.run(digest), "recovery_required" if collision else "rolled_back")
+                self.assertEqual((f.dest if collision else f.source).stat().st_ino, fallback.MARKER_INODE)
+                self.assertEqual(f.source.read_bytes(), b"preserve" if collision else b"")
 
 
 class PlatformReleaseActiveArtifactProofTests(unittest.TestCase):

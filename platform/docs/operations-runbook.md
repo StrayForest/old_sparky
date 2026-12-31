@@ -117,6 +117,7 @@ Treat the action as current-state acknowledgement, not historical cause attribut
 
 For emergency release-only staging, follow the [storage-retention skill](../../.agents/skills/platform-storage-retention/SKILL.md), passing the validated origin and every installed pin with `--protected-release`, then the complete reviewed candidate set with repeated `--expected-candidate` at apply. The skill has the exact preview/apply command and receipt steps. JIT-check candidate inodes, pointers, locks and pending transactions; never delete a protected identity. Apply the full sweep afterward only if its fresh preview retains the origin.
 
+For retention refusal `53003663693/1`, use the [exact fallback marker procedure](fallback-runtime-cache-compaction-runbook.md#recover-the-fallback-marker) only while its bindings hold. Preserve other drift for owner review.
 Preview live-QA runtime cache retention (also machine-locked and idle-gated):
 
 ```bash
