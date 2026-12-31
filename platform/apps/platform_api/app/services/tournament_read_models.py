@@ -333,6 +333,16 @@ async def _current_version(db_session: AsyncSession, tournament_id: str) -> int 
     return tournament_state_version(current) if current is not None else None
 
 
+async def ensure_current_tournament_version(
+    db_session: AsyncSession, tournament_id: str, revision: int,
+) -> None:
+    current = await _current_version(db_session, tournament_id)
+    if current is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
+    if current != revision:
+        raise TournamentViewChanged
+
+
 async def _read_or_build(
     *,
     tournament_id: str,
@@ -355,11 +365,7 @@ async def _read_or_build(
     if read_session is not None:
         # A writer can commit between the authorized preflight and the last
         # graph query. Never share a crossed revision or refill a deleted key.
-        current = await _current_version(read_session, tournament_id)
-        if current is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tournament not found.")
-        if current != revision:
-            raise TournamentViewChanged
+        await ensure_current_tournament_version(read_session, tournament_id, revision)
     payload = _serialize_payload(value)
     build_ms = (perf_counter() - build_started_at) * 1000
     record_redis_read_model_event(

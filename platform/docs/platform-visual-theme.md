@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform web
-- Last reviewed: 2026-12-29
+- Last reviewed: 2026-12-31
 
 ## Ownership
 
@@ -41,12 +41,12 @@ compatibility layer while structural CSS still consumes it.
 
 ## Tournament catalog
 
-Keep the filter strip, loading and empty states, and catalog card bodies on
-the page canvas. Keep the individual controls, cover art, and keyboard focus
-visible. Wrap the filters to match the available content width, and keep the
-ranks on one line per card. Expose lifecycle status in the catalog filter.
-Public tournament card covers show the art without a status badge. Keep the
-registration and start countdowns in the card body.
+Keep the filter strip, loading and empty states on the page canvas. Wrap the
+filters to the available width. Use the same [ticket](../apps/platform_web/components/tournaments/create-tournament-ticket.tsx)
+as the creation preview for all tournaments, including test fixtures. Each
+catalog ticket is one keyboard-focusable link with passive countdowns,
+the title and date over the artwork, one line of rank icons and a counter
+strip for teams and registrations. Expose lifecycle status in the filter.
 
 ## Tournament bracket
 
@@ -54,7 +54,12 @@ Keep the tournament title, date, organizer and participant status above
 Overview, Teams, Bracket and Rules. Show the tabs and mini-map in the left
 rail from 1080 px. On narrower screens, use horizontal tabs and open the
 map from the zoom toolbar. Keep the four stage choices, selected stage
-details and tournament conditions together on Overview.
+details and tournament conditions together on Overview. Align each time
+with its stage title. Keep the two intermediate match formats text-only.
+Show up to five overlapping circular registration avatars beside the count
+and an ellipsis when more players have registered. Open the registration
+and withdrawal dialogs over the tournament. Escape and Back dismiss either
+dialog and return focus to the action.
 
 Use the workspace's current team and reserve status for personal badges
 and shortcuts. An explicit null team hides them even when the player still
@@ -86,8 +91,10 @@ The separate match view is read-only. “К сетке” restores the previous 
 expanded state. “В сетке” centers the opened match in the same display
 mode. Keep the score between the two team crests. Link each crest
 directly to its roster, show the reserve separately and offer a
-return to the originating match. Show an authorized player card beside the
-lineup. Filtering the directory closes the player card and shows only a
+return to the originating match. Reuse the [profile card](../apps/platform_web/components/profile/editor/player-card.tsx)
+beside the lineup or above it on narrow screens. Reserve space while reading
+the selected profile and honor reduced motion when revealing it.
+Filtering the directory closes the player card and shows only a
 matching roster. An empty result clears both. On phones, switch between
 the searchable team list and the selected roster to leave room for
 the card. See the
@@ -141,8 +148,8 @@ Align its top edge with the name input.
 A single clock drives both countdown buttons. Pause and resume apply to
 both. Crop the prepared profile image inside a circular frame and keep
 the decorative seal outside the clip. Align the two edge cutouts with
-the top edge of the counter strip. Catalog cards keep their
-own layout and interaction.
+the top edge of the counter strip. Only the creation preview has pause
+and resume controls.
 
 ## Home page geometry
 

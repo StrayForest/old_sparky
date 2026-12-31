@@ -78,7 +78,7 @@ export function BracketBoard(props: BoardProps) {
     </section>;
   }
   if (view === "teams") {
-    return <BracketTeams key={teamId} bracket={bracket} initialTeamId={teamId} actorUserId={actorUserId} ownTeamId={props.ownTeamId}
+    return <BracketTeams key={JSON.stringify([slug, inviteCode, actorUserId, teamId, bracket.revision])} bracket={bracket} initialTeamId={teamId} actorUserId={actorUserId} ownTeamId={props.ownTeamId}
       teams={teams} slug={slug} inviteCode={inviteCode}
       origin={matchId} back={() => onViewChange("bracket", { matchId })}
       find={(id) => onViewChange("bracket", { teamId: id })} />;

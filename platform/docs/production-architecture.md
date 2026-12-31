@@ -176,80 +176,67 @@ keyset predicates and `LIMIT + 1` to derive `has_more` without an exact
 total count.
 
 Tournament, participant, workflow, profile and media mutations refresh
-catalog cards in separate best-effort transactions after commit. For a
-single card, SQLAlchemy caches the compiled `INSERT ... SELECT ... ON CONFLICT`
-statement and binds the tournament ID on each execution. PostgreSQL reads
-current source rows and timestamps. An older source `updated_at` cannot
-replace a newer card. A missing tournament contributes no rows and the
-foreign key cascades deletion. Organizer-wide refreshes use the same fields
-and timestamp guard. The Alembic backfill and bounded repair service can
-restore the projection after an interrupted refresh.
+catalog cards in separate best-effort transactions after commit. For a single card, SQLAlchemy caches the compiled `INSERT ... SELECT ... ON CONFLICT`
+statement and binds the tournament ID on each execution. PostgreSQL reads current source rows and timestamps. An older source `updated_at` cannot
+replace a newer card. A missing tournament contributes no rows and the foreign key cascades deletion. Organizer-wide refreshes use the same fields
+and timestamp guard. The Alembic backfill and bounded repair service can restore the projection after an interrupted refresh.
 
-Match writers check manager access before taking the tournament row lock,
-refresh the ORM state and recheck access. The last three indexed bracket slots
+Match writers check manager access before taking the tournament row lock, refresh the ORM state and recheck access. The last three indexed bracket slots
 distinguish a [sole final, two semifinals or an earlier round](product-reference.md#tournament-contract).
 When a later round exists, reopening a result requires an unplayed destination linked by source match ID.
-Winner propagation, commitments, audit and revision commit together.
-The default response returns the committed match and round context.
+Winner propagation, commitments, audit and revision commit together. The default response returns the committed match and round context.
 
-Migration `20261231_0062` adds a nullable semifinal format and stores the round
-default beside each effective match time. A differing time or explicit override
+Migration `20261231_0062` adds a nullable semifinal format and stores the round default beside each effective match time. A differing time or explicit override
 preserves individual settings, including legacy schedules. Downgrade refuses distinct semifinal formats,
 round defaults and explicitly cleared match times even after the round default is removed.
 Round schedule PATCH locks the tournament then slots in sequence order, checks neighbors and commits one revision.
 
-The board requests `?return_bracket=summary` on match schedule PATCH and
-report POST. Round schedule PATCH always returns the summary. After validating
-the edit, the API negotiates encoding, flushes changes and runs two ordered selects
-for matches and teams under the same lock. It encodes the graph before commit,
-then returns it with `Cache-Control: private, no-store` and no ETag. Terminal
-capabilities reflect completion. Shared caches never store manager responses.
+The board requests `?return_bracket=summary` on match schedule PATCH and report POST. Round schedule PATCH always returns the summary. After validating
+the edit, the API negotiates encoding, flushes changes and runs two ordered selects for matches and teams under the same lock. It encodes the graph before commit,
+then returns it with `Cache-Control: private, no-store` and no ETag. Terminal capabilities reflect completion. Shared caches never store manager responses.
 
 The board replaces the graph and clears its GET validator only at the next revision for the same tournament.
 A legacy response, invalid graph or conflict triggers one summary GET. The board ignores stale reads and never resubmits an edit.
 
-Only `detail` and `bracket` workspace queries include Ready Check data.
-Authenticated workspace and conditional reads join the active viewer's unique
-roster slot. The team key and substitute flag belong to the viewer's response
-and ETag. The shared bracket contains neither viewer field.
+Only `detail` and `bracket` workspace queries include Ready Check data. Authenticated workspace and conditional reads join the active viewer's unique
+roster slot. The team key and substitute flag belong to the viewer's response and ETag. The shared bracket contains neither viewer field.
 
-After a match mutation the API refreshes the catalog card. The next
-authorized viewer read builds only the requested bracket summary, full
-bracket or detail projection for that revision. Cold summary requests select
-ordered match and team columns without loading match or team ORM entities,
-members, report notes or profiles. On private bracket reads an organizer or
-platform admin has independent access, so the handler skips the extra
-participant lookup for those viewers. Each API event loop shares in-flight
-reads only for the same tournament, representation, revision and response
-type. Waiters release their database connection and validate their own copy
-of the JSON.
-Managers bypass this path. A cold build rechecks the PostgreSQL version
-before sharing or caching bytes, and Redis rejects older writes. A concurrent
-score change discards the build for all viewers. Each viewer rechecks session,
-visibility, membership and invite validity in a new transaction before
-evaluating validators or sharing another build. Invite-bearing requests
-bypass the public workspace snapshot and incur the bearer rate limit once
-per request. A second interruption uses one uncached,
-read-only PostgreSQL repeatable-read snapshot for authorization and response
-without locking the tournament row or publishing snapshot data.
+The site requests `workspace_view=detail&teams_view=summary`. After registration closes, it reads ordered team columns without matches or roster members.
+The default detail view retains full rosters for existing clients. The two representations use distinct validators. Both `detail` and `bracket_board`
+include a registration preview after workspace authorization, even when `participants_limit=0`. It selects the first five active participants by
+creation time and participant ID. A viewer among those five receives one additional entry for immediate replacement after a successful withdrawal.
+Only user IDs and ready avatar URLs leave the projection. Media resolution uses one batch and prefers the 128 px variant. The shared public snapshot
+contains at most five entries. Conditional reads follow the workspace version, so an avatar-only change may require an unconditional read.
 
-Roster and status changes refresh their selected projections eagerly after
-commit. Publication and lock build teams, workspace detail, bracket summary
-and full bracket together. Ordered team and match columns feed the shared
-serializers. The member query reads slots in team and slot order, pairing
-roster rank and role with live user and profile names. Avatar URLs use the
-same batched media descriptors and fallback rules as an uncached read.
-Summary-only refreshes skip members and profiles. Shared projections carry
-no manager privileges. Profile access and catalog refreshes remain separate.
+The team directory requests `GET /api/v1/tournaments/{slug}/bracket?teams_view=full&team_id={team_key}`.
+The existing bracket authorization and invite checks run before the team-specific ETag comparison. A selected roster uses only the tournament's team key and
+matching slot rows. Rank and role come from the roster, names and media from live profiles. This response omits matches and the global seed is null.
+An unknown key returns an empty team list. The selected roster and compact detail bypass full-graph cache entries and recheck the tournament version
+before returning their projections. Profile cards remain separate authenticated reads and never use invite codes. The registration dialog loads the signed-in
+player's identity and gameplay concurrently and prewarms the CSRF token. Tournament creation starts the same single-flight token read alongside the
+final invite check after local validation. A known conflict blocks submission. The authenticated create request still enforces code uniqueness when the
+availability check is unavailable. The [browser measurements](../performance/README.md#tournament-request-and-rendering-diagnostic)
+separate visible feedback from mutation completion and navigation.
 
-The refresh discards a build if the PostgreSQL version changes or the
-tournament disappears during collection. It releases the connection before
-encoding the projections and awaiting Redis. A nontransactional pipeline
-batches multiple writes, each with its own revision check. A newer cached
-revision wins independently for each key. A failed write leaves successful
-writes intact. After a partial failure or outage the next authorized reader
-rebuilds missing or stale data from PostgreSQL. Cache failure cannot undo
-the committed mutation.
+After a match mutation the API refreshes the catalog card. The next authorized viewer read builds only the requested bracket summary, full
+bracket or detail projection for that revision. Cold summary requests select ordered match and team columns without loading match or team ORM entities,
+members, report notes or profiles. On private bracket reads an organizer or platform admin has independent access, so the handler skips the extra
+participant lookup for those viewers. Each API event loop shares in-flight reads only for the same tournament, representation, revision and response
+type. Waiters release their database connection and validate their own copy of the JSON. Managers bypass this path. A cold build rechecks the PostgreSQL version
+before sharing or caching bytes, and Redis rejects older writes. A concurrent score change discards the build for all viewers. Each viewer rechecks session,
+visibility, membership and invite validity in a new transaction before evaluating validators or sharing another build. Invite-bearing requests
+bypass the public workspace snapshot and incur the bearer rate limit once per request. A second interruption uses one uncached,
+read-only PostgreSQL repeatable-read snapshot for authorization and response without locking the tournament row or publishing snapshot data.
+
+Roster and status changes refresh their selected projections eagerly after commit. Publication and lock build teams, workspace detail, bracket summary
+and full bracket together. Ordered team and match columns feed the shared serializers. The member query reads slots in team and slot order, pairing
+roster rank and role with live user and profile names. Avatar URLs use the same batched media descriptors and fallback rules as an uncached read.
+Summary-only refreshes skip members and profiles. Shared projections carry no manager privileges. Profile access and catalog refreshes remain separate.
+
+The refresh discards a build if the PostgreSQL version changes or the tournament disappears during collection. It releases the connection before
+encoding the projections and awaiting Redis. A nontransactional pipeline batches multiple writes, each with its own revision check. A newer cached
+revision wins independently for each key. A failed write leaves successful writes intact. After a partial failure or outage the next authorized reader
+rebuilds missing or stale data from PostgreSQL. Cache failure cannot undo the committed mutation.
 
 Request logs sum `redis_read_model_set_ms` across write events. The first
 key's event carries the elapsed batch time once, including failed attempts.

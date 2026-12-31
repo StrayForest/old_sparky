@@ -1142,6 +1142,11 @@ class PlayerTournamentCommitmentResponse(BaseModel):
     activated_at: datetime
 
 
+class TournamentRegistrationPreview(BaseModel):
+    user_id: str
+    avatar_url: str | None
+
+
 class TournamentWorkspaceResponse(BaseModel):
     tournament: TournamentResponse
     # Captured by the same HTTP response that carries the schedule. The web
@@ -1150,6 +1155,7 @@ class TournamentWorkspaceResponse(BaseModel):
     current_user: UserResponse | None = None
     current_user_active_commitment: PlayerTournamentCommitmentResponse | None = None
     participants: list[TournamentParticipantResponse] = Field(default_factory=list)
+    registration_preview: list[TournamentRegistrationPreview] = Field(default_factory=list, max_length=6)
     participants_total: int = 0
     participants_limit: int = 0
     participants_offset: int = 0

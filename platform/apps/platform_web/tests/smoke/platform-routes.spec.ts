@@ -575,34 +575,30 @@ test("document CSP uses one fresh nonce and leaves static responses unscoped", a
 async function expectTournamentCardMetadata(card: Locator) {
   const layout = await card.evaluate((element) => {
     const box = (selector: string) => element.querySelector(selector)!.getBoundingClientRect();
-    const ranks = box(".ranks-section");
-    const organizer = box(".organizer");
-    const teams = box(".team-limit");
-    const registrations = box(".participants-top");
-    const progress = box(".progress");
+    const ranks = box(".tk-badges");
+    const organizer = box(".tk-owner");
+    const teams = box(".tk-teams");
+    const registrations = box(".tk-regText");
+    const progress = box("progress");
+    const timers = box(".tk-timers");
     return {
-      labelOffset: box(".org-label").top - box(".team-limit-label").top,
-      valueOffset: box(".org-name").top - box(".team-limit-value").top,
-      organizerAfterRanks: organizer.top >= ranks.bottom,
-      organizerLeft: box(".org-emblem").left - ranks.left,
-      teamGap: teams.left - organizer.right,
-      teamRight: teams.right - ranks.right,
-      registrationGap: registrations.top - Math.max(organizer.bottom, teams.bottom),
-      registrationLeft: registrations.left - ranks.left,
+      ownerGap: timers.left - organizer.right,
+      ranksGap: ranks.top - Math.max(organizer.bottom, timers.bottom),
+      stubGap: Math.min(teams.top, registrations.top) - ranks.bottom,
+      teamGap: registrations.left - teams.right,
       registrationRight: registrations.right - ranks.right,
       progressGap: progress.top - registrations.bottom,
-      progressLeft: progress.left - ranks.left,
-      progressRight: progress.right - ranks.right
+      progressLeft: progress.left - registrations.left,
+      progressRight: progress.right - registrations.right,
+      overflow: [...element.querySelectorAll(".tk-timer, .tk-regText, .tk-badges, .tk-when")]
+        .some((node) => node.scrollWidth > node.clientWidth + 1)
     };
   });
-  expect(layout.organizerAfterRanks).toBe(true);
-  expect(layout.teamGap).toBeGreaterThan(0);
-  expect(layout.registrationGap).toBeGreaterThan(0);
-  expect(layout.progressGap).toBeGreaterThan(0);
-  for (const offset of [
-    layout.labelOffset, layout.valueOffset, layout.organizerLeft, layout.teamRight,
-    layout.registrationLeft, layout.registrationRight, layout.progressLeft, layout.progressRight
-  ]) {
+  expect(layout.overflow).toBe(false);
+  for (const gap of [layout.ownerGap, layout.ranksGap, layout.teamGap, layout.stubGap, layout.progressGap]) {
+    expect(gap).toBeGreaterThan(0);
+  }
+  for (const offset of [layout.registrationRight, layout.progressLeft, layout.progressRight]) {
     expect(Math.abs(offset)).toBeLessThanOrEqual(1);
   }
 }
@@ -1138,7 +1134,7 @@ async function openOpponentCard(page: Page) {
   await page.getByRole("tab", { name: "Команды" }).click();
   await page.locator(".bracket-team-list").getByRole("button", { name: /Neon Revenants/ }).click();
   await page.locator(".bracket-squad").getByRole("button", { name: /ShadowHawk/ }).click();
-  await expect(page.locator(".squad-identity a")).toHaveText("ShadowHawk");
+  await expect(page.locator(".roster-player .profile-card-name a")).toHaveText("ShadowHawk");
 }
 
 test("robots metadata stays singular across hydrated public, private, and missing navigation", async ({ page }) => {
@@ -1156,7 +1152,7 @@ test("robots metadata stays singular across hydrated public, private, and missin
   await expectRobotsTag(page, null);
 
   await openOpponentCard(page);
-  await page.locator(".squad-identity a").click();
+  await page.locator(".roster-player .profile-card-name a").click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5\/profiles\/u_shadow$/u);
   await expect(page.getByRole("heading", { name: "ShadowHawk" })).toBeVisible();
   await expectRobotsTag(page, /noindex,? ?nofollow/u);
@@ -1171,7 +1167,7 @@ test("robots metadata stays singular across hydrated public, private, and missin
     value: "1",
     url: "http://127.0.0.1:3100"
   }]);
-  await page.locator(".squad-identity a").click();
+  await page.locator(".roster-player .profile-card-name a").click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5\/profiles\/u_shadow$/u);
   await expect(page.getByRole("banner")).toHaveCount(1);
   await expectRobotsTag(page, /^noindex$/u);
@@ -2039,8 +2035,8 @@ test("tournament card points to a detail route that renders", async ({ page }) =
   const detailsLink = page.getByRole("link", { name: "Открыть турнир: Night Veil Open #5" });
   await expect(detailsLink).toBeVisible();
   await expect(detailsLink).toHaveAttribute("href", "/tournaments/night-veil-open-5");
-  await expect(detailsLink.locator(".card-banner")).toHaveText("");
-  await expect(detailsLink.locator(".card-timers")).toBeVisible();
+  await expect(detailsLink.locator(".tk-cover .card-banner-media")).toBeVisible();
+  await expect(detailsLink.locator(".tk-timers")).toBeVisible();
   await detailsLink.focus();
   await expect(detailsLink).toHaveCSS("outline-style", "solid");
   await detailsLink.press("Enter");
@@ -2082,8 +2078,8 @@ test("catalog filters every tournament status without adding text to covers", as
     await statusFilter.selectOption(status);
     const card = page.getByRole("link", { name: `Открыть турнир: Test ${status}` });
     await expect(card).toBeVisible();
-    await expect(card.locator(".card-banner")).toHaveText("");
-    await expect(card.locator(".card-timers")).toBeVisible();
+    await expect(card.locator(".tk-cover .card-banner-media")).toBeVisible();
+    await expect(card.locator(".tk-timers")).toBeVisible();
   }
   await page.getByRole("button", { name: "Сбросить" }).click();
   await expect(statusFilter).toHaveValue("all");
@@ -2336,8 +2332,8 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
   await expect(card).toHaveCSS("border-top-width", "0px");
   await expect(card).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(card).toHaveCSS("border-radius", "0px");
-  await expect(card.locator(".card-body")).toHaveCSS("background-image", "none");
-  await expect(card.locator(".ranks-row")).toHaveCSS("flex-wrap", "nowrap");
+  await expect(card.locator(".tk-card")).toBeVisible();
+  await expect(card.locator(".tk-badges")).toHaveCSS("flex-wrap", "nowrap");
   const cardBox = await card.boundingBox();
   expect(cardBox).not.toBeNull();
   expect(cardBox!.height).toBeLessThanOrEqual(330);
@@ -2355,16 +2351,8 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
 
   await expectTournamentCardMetadata(card);
 
-  const gaps = await card.evaluate((element) => {
-    const top = element.querySelector(".card-top")!.getBoundingClientRect();
-    const ranks = element.querySelector(".ranks-section")!.getBoundingClientRect();
-    const metadata = element.querySelector(".tournament-card-meta")!.getBoundingClientRect();
-    return {
-      topToRanks: ranks.top - top.bottom,
-      ranksToMetadata: metadata.top - ranks.bottom
-    };
-  });
-  expect(Math.abs(gaps.topToRanks - gaps.ranksToMetadata)).toBeLessThanOrEqual(2);
+  await expect(card.locator(".tk-timer")).toHaveCount(2);
+  await expect(card.locator("button")).toHaveCount(0);
 
   if (testInfo.project.name === "desktop") {
     await page.screenshot({
@@ -2374,7 +2362,7 @@ test("tournament cards keep compact and evenly aligned metadata", async ({ page 
   }
 });
 
-test("mobile tournament cards show registrations below organizer and team limit", async ({ page }, testInfo) => {
+test("mobile tournament tickets keep registration totals beside the team limit", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "mobile-layout", "Mobile metadata geometry is owned by the phone viewport.");
   await page.setViewportSize({ width: 320, height: 900 });
   await page.route("**/api/v1/tournaments**", async (route) => {
@@ -2388,6 +2376,7 @@ test("mobile tournament cards show registrations below organizer and team limit"
     if (Array.isArray(tournaments) && tournaments.length > 0) {
       tournaments[0] = {
         ...tournaments[0],
+        name: "[TEST] LongTournamentName",
         participant_count: 99999,
         max_participants: 99999,
         teams_count: 8192
@@ -2401,9 +2390,14 @@ test("mobile tournament cards show registrations below organizer and team limit"
   const card = page.getByTestId("tournament-card").first();
   await expect(card).toBeVisible();
   await expect(card.getByTestId("team-limit-value")).toContainText("8192");
-  await expect(card.locator(".participants-value")).toHaveText("99999 / 99999");
+  await expect(card.locator(".tk-regText b")).toHaveText("99999 / 99999");
   await expectTournamentCardMetadata(card);
   await expectNoHorizontalOverflow(page);
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(card.getByRole("heading")).toHaveText("[TEST] LongTournamentName");
+  await expectTournamentCardMetadata(card);
+  await expectNoHorizontalOverflow(page);
+  await card.screenshot({ scale: "css", path: testInfo.outputPath("mobile-ticket.png") });
 });
 
 test("home uses a balanced hero, numbered workflow, and featured patch hierarchy", async ({ page }, testInfo) => {
@@ -3176,6 +3170,7 @@ test("create tournament form uses organizer defaults and tournament limits", asy
 
 test("create tournament directs server conflicts to the relevant field", async ({ page }) => {
   await authenticateTestUser(page);
+  const csrf = await trackCsrfTokenRequests(page);
   const duplicate = "Турнир с таким публичным названием уже существует.";
   let attempts = 0;
   let checks = 0;
@@ -3203,10 +3198,13 @@ test("create tournament directs server conflicts to the relevant field", async (
   await code.fill("TESTACCESS");
   await submit.click();
   await expect(submit).toBeDisabled();
+  await expect.poll(() => csrf.length).toBe(1);
+  expect(attempts).toBe(0);
   release();
   await expect(main).toBeFocused();
   await expect(page.locator(".create-workspace").getByRole("alert")).toHaveText(duplicate);
   expect(checks).toBe(1);
+  expect(csrf).toHaveLength(1);
   await access.click();
   await expect(code).toHaveValue("TESTACCESS");
   await expect(code).toHaveAttribute("aria-invalid", "false");
@@ -3419,6 +3417,7 @@ test("create tournament rejects an invite code shorter than the API contract bef
 
 test("create tournament form validation blocks invalid payload before API", async ({ page }) => {
   let requestCount = 0;
+  const csrf = await trackCsrfTokenRequests(page);
 
   await authenticateTestUser(page);
 
@@ -3433,6 +3432,7 @@ test("create tournament form validation blocks invalid payload before API", asyn
 
   await expect(page.getByText("Проверьте название, код приглашения, расписание и допустимые ранги.")).toBeVisible();
   expect(requestCount).toBe(0);
+  expect(csrf).toHaveLength(0);
 });
 
 test("auth forms call platform auth endpoints and preserve web sessions", async ({ page }) => {
@@ -4948,7 +4948,65 @@ test("auth buttons remain disabled while one delayed mutation is in flight", asy
   expect(csrfTokenRequests).toEqual([]);
 });
 
-test("registration and check-in actions work before teams are formed", async ({ page }) => {
+for (const empty of [true, false]) {
+  test(empty ? "empty registration preview grows on join" : "withdrawal promotes the sixth active registration", async ({ page }, testInfo) => {
+    const url = "http://127.0.0.1:3100";
+    await page.context().addCookies([
+      { name: "deadlock_platform_session", value: "preview-session", url },
+      { name: "teams-pending-smoke", value: "1", url },
+      ...(empty ? ["registration-smoke", "empty-registrations-smoke"].map((name) => ({ name, value: "1", url })) : [])
+    ]);
+    const writes: string[] = [];
+    await page.route("**/api/v1/tournaments/night-veil-open-5/join", async (route) => {
+      const method = route.request().method();
+      writes.push(method);
+      if (method === "DELETE") return route.fulfill({ status: 204 });
+      await route.fulfill({ json: {
+        id: "reg_current", user_id: "u_lisalexy", status: "registered", check_in_status: "pending",
+        registered_at: "2026-05-14T12:00:00Z", checked_in_at: null
+      } });
+    });
+    await page.goto("/tournaments/night-veil-open-5");
+    await page.getByTestId("stage-0").click();
+    const avatars = page.getByTestId("registered-avatars");
+    const dialog = page.getByRole("dialog");
+    if (empty) {
+      await expect(avatars).toHaveCount(0);
+    } else {
+      const images = avatars.locator("img");
+      await expect(images).toHaveCount(5);
+      await expect(images.first()).toHaveAttribute("src", /Abrams/);
+      await expect(images.last()).toHaveAttribute("src", /Seven/);
+      await expect(avatars.locator("span")).toHaveText("…");
+      const overlap = await images.evaluateAll(([a, b]) => a.getBoundingClientRect().right - b.getBoundingClientRect().left);
+      expect(overlap).toBeGreaterThan(0);
+      expect(overlap).toBeLessThan(12);
+      await expectNoHorizontalOverflow(page);
+      await page.screenshot({ scale: "css", path: testInfo.outputPath("avatar-preview.png") });
+      const leave = page.locator("#stage-detail").getByRole("button", { name: "Отменить регистрацию" });
+      await leave.click();
+      await expect(dialog.locator(".profile-card-name")).toContainText("lisalexy");
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+      await expect(leave).toBeFocused();
+      expect(writes).toEqual([]);
+      await leave.click();
+      await dialog.getByRole("button", { name: "Отменить регистрацию" }).click();
+      await expect(images.first()).toHaveAttribute("src", /Kelvin/);
+      await expect(images.last()).toHaveAttribute("src", /Warden/);
+      await expect(images).toHaveCount(5);
+      await expect(page.locator(".participants-value")).toHaveText("31 / 64");
+    }
+    await page.getByRole("button", { name: "Зарегистрироваться" }).click();
+    await dialog.getByRole("button", { name: "Подтвердить регистрацию" }).click();
+    await expect(page.locator(".participants-value")).toHaveText(empty ? "1 / 64" : "32 / 64");
+    await expect(avatars.locator("img, svg")).toHaveCount(empty ? 1 : 5);
+    await expect(avatars.locator("span")).toHaveCount(empty ? 0 : 1);
+    expect(writes).toEqual(empty ? ["POST"] : ["DELETE", "POST"]);
+  });
+}
+
+test("registration and check-in actions work before teams are formed", async ({ page }, testInfo) => {
   let registered = false;
   let checkedIn = false;
   let leaveCount = 0;
@@ -5021,16 +5079,34 @@ test("registration and check-in actions work before teams are formed", async ({ 
   await expect(page.getByRole("button", { name: "Зарегистрироваться" })).toBeEnabled();
   const stages = page.getByRole("group", { name: "Этапы турнира" });
   await expect(stages.getByRole("button")).toHaveCount(4);
+  for (const stage of await stages.getByRole("button").all()) {
+    expect(await stage.evaluate((button) => {
+      const title = button.querySelector(":scope > span")!.getBoundingClientRect();
+      const date = button.querySelector("small")!.getBoundingClientRect();
+      return Math.abs(title.left - date.left) < 1 && date.top >= title.bottom;
+    })).toBe(true);
+  }
+  for (const name of ["До полуфинала", "Полуфинал"]) {
+    await expect(page.locator("dt").filter({ hasText: name }).locator("svg")).toHaveCount(0);
+  }
   await expect(page.getByTestId("stage-0").locator("svg")).toHaveAttribute("data-result", "idle");
   await page.getByTestId("stage-2").click();
   await expect(page.locator("#stage-detail")).toContainText("автоматически распределяются");
   await expect(page.locator("#stage-detail button")).toHaveCount(0);
   await page.getByTestId("stage-0").click();
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
-  await expect(page.getByRole("heading", { name: "Регистрация на турнир" })).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "Регистрация на турнир" });
+  await expect(dialog.getByRole("heading")).toBeVisible();
+  await expect(dialog.locator(".profile-card-name")).toContainText("lisalexy");
+  await expect(dialog.locator(".profile-card-heroes span")).toHaveCount(3);
+  await expect(dialog).not.toContainText("@example.com");
+  expect(await dialog.evaluate((node) => node.matches(":modal") && node.contains(document.activeElement))).toBe(true);
+  await expectNoHorizontalOverflow(page);
+  await page.screenshot({ scale: "css", path: testInfo.outputPath("registration-dialog.png") });
   expect(registered).toBe(false);
   await page.getByRole("button", { name: "Назад", exact: true }).click();
   await expect(page.getByRole("button", { name: "Подтвердить регистрацию" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Зарегистрироваться" })).toBeFocused();
   expect(registered).toBe(false);
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
   await page.getByRole("button", { name: "Подтвердить регистрацию" }).click();
@@ -5312,9 +5388,9 @@ test("tournament detail switches opponent roster panel and returns to team list"
   await openOpponentCard(page);
   await expect(players).toHaveCount(7);
   await expect(players.last()).toContainText("Comet");
-  await expect(page.locator(".squad-stats")).toContainText("Oracle V");
+  await expect(page.locator(".roster-player .profile-card-stats")).toContainText("Oracle V");
   await expect(page.getByText(/hidden-(account|contact)@example.test/)).toHaveCount(0);
-  const shadowProfileLink = page.locator(".squad-identity a");
+  const shadowProfileLink = page.locator(".roster-player .profile-card-name a");
   await expect(shadowProfileLink).toHaveAttribute("href", "/tournaments/night-veil-open-5/profiles/u_shadow");
   expect(privateProfilePrefetchRequests).toBe(0);
   expect(privateProfileNavigationRequests).toBe(0);
@@ -5392,7 +5468,7 @@ test("own roster link shows frozen gameplay while ordinary profiles stay live", 
   await page.goto("/tournaments/night-veil-open-5");
   await page.getByRole("button", { name: "Состав команды" }).click();
   await page.locator(".bracket-squad").getByRole("button", { name: /lisalexy/ }).click();
-  await page.locator(".squad-identity a").click();
+  await page.locator(".roster-player .profile-card-name a").click();
   await expect(page.getByTestId("gameplay-frozen")).toBeVisible();
   await expect(page.locator(".public-profile-rank")).toContainText("Phantom VI");
   await expect(page.locator(".public-profile-contacts")).toContainText("lisalexy#4821");

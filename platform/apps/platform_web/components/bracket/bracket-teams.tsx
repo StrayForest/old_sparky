@@ -1,15 +1,13 @@
 import { Bolt, ChevronLeft, ChevronRight, Crown, GitFork, Search, Eye, Feather, Flame, Gem, Shield, Star, Sun, Triangle, UserRound, Users } from "lucide-react";
-import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
-import { ProfileContact } from "@/components/profile/public-profile-view";
-import { PreparedMedia } from "@/components/media/prepared-media";
-import { DeadlockHeroImage } from "@/components/media/deadlock-hero-image";
+import { ProfileCard } from "@/components/profile/editor/player-card";
+import { usePlayerCard } from "@/components/profile/editor/use-player-card";
 import { deadlockRankIconPath, deadlockRankPlaceholderPath } from "@/lib/deadlock";
-import { getTournamentBracket, getTournamentPlayerProfile } from "@/lib/platform-api";
-import type { Bracket, PlayerProfile, Team } from "@/lib/types";
+import { getTournamentBracket } from "@/lib/platform-api";
+import type { Bracket, Team } from "@/lib/types";
 
 const symbols = [Bolt, Sun, Flame, Triangle, Eye, Feather, Gem, Crown, Shield, Star];
 
@@ -37,41 +35,45 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
   const { t } = useI18n();
   const [teamId, setTeamId] = useState(initialTeamId);
   const [limit, setLimit] = useState(60);
-  const [userId, setUserId] = useState<string | null>(null);
+  const card = usePlayerCard(actorUserId, slug);
+  const userId = card.selected?.userId;
+  const profile = card.selected?.profile;
   const [query, setQuery] = useState("");
   const [request, setRequest] = useState(0);
-  const [loaded, setTeams] = useState<Team[] | null>();
-  const complete = supplied.some((team) => team.members.length);
-  const teams = complete ? supplied : loaded;
+  const [loaded, setLoaded] = useState<{ id: string; team: Team | null }>();
   const roster = useRef<HTMLElement>(null);
   const list = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (complete || !bracket.teams.length) return;
-    const controller = new AbortController();
-    void getTournamentBracket(slug, {}, { teamsView: "full", inviteCode, signal: controller.signal })
-      .then((result) => {
-        if (controller.signal.aborted) return;
-        setTeams(result && result.tournamentId === bracket.tournamentId && result.revision >= bracket.revision
-          ? result.teams : null);
-      })
-      .catch(() => { if (!controller.signal.aborted) setTeams(null); });
-    return () => controller.abort();
-  }, [slug, inviteCode, bracket.tournamentId, bracket.revision, bracket.teams.length, request, complete]);
-
   const mine = ownTeamId === undefined
-    ? teams?.find((team) => team.members.some((member) => member.userId === actorUserId))?.id
+    ? supplied.find((team) => team.members.some((member) => member.userId === actorUserId))?.id
+      ?? (loaded?.team?.members.some((member) => member.userId === actorUserId) ? loaded.id : undefined)
     : ownTeamId;
-  const source = teams ?? bracket.teams;
+  const source = supplied.length ? supplied : bracket.teams;
   const term = query.trim().toLowerCase();
   const matches = source.filter((team) => team.name.toLowerCase().includes(term));
   const selected = matches.find((team) => team.id === (teamId ?? (term ? undefined : mine))) ?? matches[0];
-  const members = selected?.members ?? [];
+  const missingId = selected?.members.length ? undefined : selected?.id;
+  const team = missingId ? loaded?.id === missingId ? loaded.team : undefined : selected;
+  const members = team?.members ?? [];
+
+  useEffect(() => {
+    if (!missingId) return;
+    const controller = new AbortController();
+    void getTournamentBracket(slug, {}, { teamsView: "full", teamId: missingId, inviteCode, signal: controller.signal })
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        const team = result && result.tournamentId === bracket.tournamentId && result.revision >= bracket.revision
+          ? result.teams.find((item) => item.id === missingId) : undefined;
+        setLoaded({ id: missingId, team: team ?? null });
+      })
+      .catch(() => { if (!controller.signal.aborted) setLoaded({ id: missingId, team: null }); });
+    return () => controller.abort();
+  }, [slug, inviteCode, bracket.tournamentId, bracket.revision, request, missingId]);
+
   const number = origin && [...bracket.matches].sort((a, b) => a.roundNumber - b.roundNumber || a.matchOrder - b.matchOrder)
     .findIndex((match) => match.id === origin) + 1;
   const choose = (id?: string) => {
     setTeamId(id);
-    setUserId(null);
+    card.close();
     requestAnimationFrame(() => roster.current?.focus());
   };
   return <section className="bracket-directory" data-detail={Boolean(teamId)}>
@@ -88,7 +90,7 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
           value={query} onChange={(event) => {
             setQuery(event.target.value);
             setTeamId(undefined);
-            setUserId(null);
+            card.close();
             setLimit(60);
             list.current?.scrollTo(0, 0);
           }} /></label>
@@ -114,9 +116,9 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
             <GitFork size={16} /><span>{t("bracket.find")}</span>
           </button>
         </header>}
-        {!selected ? null : teams === undefined ? <p role="status">{t("common.loading")}</p>
-          : teams === null ? <div role="alert">{t("bracket.rosterFailed")}
-            <button type="button" onClick={() => { setTeams(undefined); setRequest(request + 1); }}>
+        {!selected ? null : team === undefined ? <div className="roster-pending" aria-busy="true" />
+          : team === null ? <div role="alert">{t("bracket.rosterFailed")}
+            <button type="button" onClick={() => { setLoaded(undefined); setRequest(request + 1); }}>
               {t("common.retry")}
             </button></div>
           : !members.length ? <p>{t("bracket.noRoster")}</p> : (
@@ -128,7 +130,10 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
                     {reserve && <h4>{t("common.reserve")}</h4>}
                     {rows.map((member) => <button type="button" key={member.userId}
                       aria-expanded={member.userId === userId}
-                      onClick={() => setUserId(member.userId === userId ? null : member.userId)}>
+                      aria-busy={member.userId === userId && profile === undefined}
+                      onPointerEnter={() => { if (!userId && actorUserId) card.prepare(member.userId); }}
+                      onFocus={() => { if (!userId && actorUserId) card.prepare(member.userId); }}
+                      onClick={() => member.userId === userId ? card.close() : card.open(member.userId)}>
                       {member.avatarUrl
                         ? <CspImage alt="" width={32} height={32} src={member.avatarUrl} /> : <UserRound size={32} />}
                       <span>{member.handle}{selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>
@@ -142,7 +147,16 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
                   </div>;
                 })}
               </div>
-              {userId && <PlayerCard key={userId} slug={slug} userId={userId} />}
+              {userId && (
+                <div className="roster-player" aria-live="polite" aria-busy={profile === undefined}>
+                  {profile ? (
+                    <article key={profile.id} tabIndex={-1} ref={focusPlayer}
+                      data-testid={profile.gameplayFrozen ? "gameplay-frozen" : undefined}>
+                      <ProfileCard profile={profile} href={`/tournaments/${encodeURIComponent(slug)}/profiles/${encodeURIComponent(userId)}`} />
+                    </article>
+                  ) : profile === null ? <p role="status">{t("bracket.playerUnavailable")}</p> : null}
+                </div>
+              )}
             </div>
           )}
       </section>
@@ -150,42 +164,7 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
   </section>;
 }
 
-function PlayerCard({ slug, userId }: { slug: string; userId: string }) {
-  const { t } = useI18n();
-  const [profile, setProfile] = useState<PlayerProfile | null>();
-  const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    panel.current?.focus();
-    const controller = new AbortController();
-    // Only the scoped profile endpoint authorizes these fields. Never forward a bearer invite.
-    void getTournamentPlayerProfile(slug, userId, {}, controller.signal)
-      .then((value) => { if (!controller.signal.aborted) setProfile(value?.id === userId ? value : null); })
-      .catch(() => { if (!controller.signal.aborted) setProfile(null); });
-    return () => controller.abort();
-  }, [slug, userId]);
-  return <div ref={panel} tabIndex={-1} aria-live="polite">
-    {profile ? <article className="squad-profile" data-testid={profile.gameplayFrozen ? "gameplay-frozen" : undefined}>
-      <div className="squad-identity">
-        <PreparedMedia alt="" className="squad-cover" descriptor={profile.bannerMedia} fallbackUrl={profile.bannerUrl}
-          sizes="400px" />
-        {profile.avatarUrl || profile.avatarMedia ? <PreparedMedia alt="" className="squad-avatar"
-          descriptor={profile.avatarMedia} fallbackUrl={profile.avatarUrl} width={56} height={56} sizes="56px" />
-          : <UserRound size={36} />}
-        <div><strong><Link href={`/tournaments/${encodeURIComponent(slug)}/profiles/${encodeURIComponent(userId)}`}
-          prefetch={false}>{profile.displayName}</Link></strong><small>{profile.contacts.find((item) => item.label === t("profile.region"))?.value}</small></div>
-      </div>
-      <div className="squad-stats">
-        {profile.rank && <CspImage src={deadlockRankIconPath(profile.rank)} alt="" width={38} height={38} />}
-        <div><small>{t("bracket.rank")}</small>{profile.rank || "–"} {profile.subrank}</div>
-        <div><small>{t("bracket.playtime")}</small>{profile.hoursRange || "–"}</div>
-      </div>
-      <div className="squad-roles">{profile.roles.map((role) => <span key={role}>{role}</span>)}</div>
-      <div className="squad-heroes">{profile.heroes.slice(0, 3).map((hero) =>
-        <div key={hero}><DeadlockHeroImage alt="" heroName={hero} fill sizes="112px" /><span>{hero}</span></div>)}</div>
-      <div className="squad-contacts">{profile.contacts.filter((item) =>
-        (item.label === "Discord" && profile.showDiscord) || (item.label === "Telegram" && profile.showTelegram))
-        .map((item) => <ProfileContact key={item.label} contact={item} />)}</div>
-    </article>
-      : <p>{t(profile === null ? "bracket.playerUnavailable" : "common.loading")}</p>}
-  </div>;
+function focusPlayer(element: HTMLElement | null) {
+  element?.focus({ preventScroll: true });
+  element?.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
 }

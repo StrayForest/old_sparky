@@ -217,7 +217,7 @@ body:has(.bracket-wrap[data-expanded=true]) {overflow:hidden}
   .board-name small {white-space:normal}
 }
 
-.match-back,.directory-heading,.bracket-count,.bracket-team-layout header,.squad-stats,.squad-identity {
+.match-back,.directory-heading,.bracket-count,.bracket-team-layout header {
   display:flex;align-items:center;justify-content:space-between;gap:12px;
 }
 .match-back {margin-bottom:14px}
@@ -250,12 +250,12 @@ body:has(.bracket-wrap[data-expanded=true]) {overflow:hidden}
   width:100%;height:53px;padding:0 12px;gap:11px;font-size:14px;text-align:left;
   font-weight:600;background:linear-gradient(100deg,#11192b,#0d1323);border-bottom:1px solid #aebeff17;
 }
-.bracket-team-list button[aria-pressed=true],.bracket-squad button[aria-expanded=true] {
+.bracket-team-list button[aria-pressed=true],.bracket-squad>div:first-child button[aria-expanded=true] {
   background:linear-gradient(90deg,#39265d,#211b3c);box-shadow:inset 3px 0 #b18aff;
 }
 .bracket-team-list button:hover,.bracket-squad>div:first-child button:hover {background:#202942}
-.bracket-team-list button>svg,.bracket-squad button>svg:last-child {color:#8595b4;margin-left:auto}
-.bracket-team-list button span:nth-child(2),.bracket-squad button span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bracket-team-list button>svg,.bracket-squad>div:first-child button>svg:last-child {color:#8595b4;margin-left:auto}
+.bracket-team-list button span:nth-child(2),.bracket-squad>div:first-child button span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bracket-team-list small {display:block;color:#ccafff;font-size:11px;font-weight:400}
 .bracket-team-list .bracket-crest {--sz:33px}
 .bracket-team-layout header {justify-content:flex-start;padding:12px 16px;min-height:82px;
@@ -268,43 +268,33 @@ body:has(.bracket-wrap[data-expanded=true]) {overflow:hidden}
 .bracket-squad[data-selected=true] {grid-template-columns:minmax(0,.9fr) minmax(0,1fr)}
 .bracket-squad>div:first-child button {height:62px;padding:0 10px;gap:8px}
 .bracket-squad h4 {margin-top:12px;padding:10px 20px;background:#152237;color:#cfebff;font-size:14px}
-.bracket-squad button>img,.squad-identity .squad-avatar,.squad-avatar img {object-fit:cover;border-radius:50%;flex:none}
+.bracket-squad>div:first-child button>img {object-fit:cover;border-radius:50%;flex:none}
 .bracket-squad .lucide-crown {position:absolute;left:5px;top:3px;color:#ffe079}
-.bracket-squad button small {display:flex;align-items:center;gap:6px;margin-left:auto;white-space:nowrap;font-size:12px;font-weight:450}
-.bracket-squad button small+svg:last-child {margin-left:3px}
+.bracket-squad>div:first-child button small {display:flex;align-items:center;gap:6px;margin-left:auto;white-space:nowrap;font-size:12px;font-weight:450}
+.bracket-squad>div:first-child button small+svg:last-child {margin-left:3px}
 .bracket-squad em {margin-left:5px;background:#ad8aff26;font-size:10px;font-style:normal;padding:2px}
-.squad-profile {container-type:inline-size;background:linear-gradient(130deg,#141b2afc,#0c1020fc);border:1px solid #ffffff24;font-size:14px}
-.squad-profile>div:not(:first-child) {margin:10px 12px 0}
-.squad-identity {position:relative;justify-content:flex-start;padding:14px;min-height:94px;isolation:isolate;border-bottom:1px solid #ffffff15;background:linear-gradient(130deg,#292349,#151c2d)}
-.squad-cover {position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1;opacity:.5}
-.squad-avatar {width:56px;height:56px;box-shadow:0 0 0 2px #cdb3ffcc}
-.squad-identity strong {overflow-wrap:anywhere;font-size:21px}
-.squad-profile small {display:block;font-size:12px;color:#aab6cb}
-.squad-stats {gap:6px;font-weight:650}
-.squad-stats div:last-child {text-align:right;margin-left:auto}
-.squad-roles,.squad-heroes,.squad-contacts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
-.squad-roles span {display:grid;place-items:center;min-height:26px;text-align:center;color:#d9bfff;background:#a062fe16;border:1px solid #b88cfa33;font-size:12px;overflow-wrap:anywhere}
-.squad-heroes {grid-template-columns:repeat(3,minmax(0,1fr))}
-.squad-heroes>div {position:relative;aspect-ratio:1;border:1px solid #97aad247}
-.squad-heroes img {object-fit:cover}
-.squad-heroes span {position:absolute;bottom:0;left:0;right:0;text-align:center;font-size:12px;padding:10px 0 5px;background:linear-gradient(transparent,#070917)}
-.squad-contacts {padding:7px 0;border-top:1px solid #ffffff19}
-.squad-contacts .public-profile-contact {min-width:0;min-height:30px;padding:0;gap:6px;border:0;background:none;grid-template-columns:18px minmax(0,1fr) 24px}
-.squad-contacts .public-profile-contact small {display:none}
-.squad-contacts .public-profile-contact span {font-size:12px;overflow:hidden;text-overflow:ellipsis}
-.squad-contacts .public-profile-contact svg {width:16px}
-.squad-contacts .public-profile-contact-icon,.squad-contacts .public-profile-copy-button {width:20px;height:28px}
+.roster-player {min-width:0;scroll-margin-top:calc(var(--header-h) + 12px)}
+.roster-player article {outline:none;scroll-margin-top:calc(var(--header-h) + 12px)}
+.roster-player .profile-card-name a {color:inherit;text-decoration:none}
+.roster-player .profile-card-name a:hover {text-decoration:underline}
+.roster-player[aria-busy=true],.roster-pending {min-height:320px;background:var(--ui-surface-soft)}
+@media(prefers-reduced-motion:no-preference) {
+  .roster-player article {animation:player-in .18s ease-out}
+  @keyframes player-in {from {opacity:.55;transform:translateY(3px)}}
+}
 @container(max-width:740px){
   .bracket-team-layout {gap:8px}
+}
+@container(min-width:681px) and (max-width:740px){
   .bracket-squad[data-selected=true] {grid-template-columns:minmax(0,.8fr) minmax(0,1fr);gap:6px}
   .bracket-squad[data-selected=true]>div:first-child button {
     display:grid;grid-template-columns:30px minmax(0,1fr) 16px;grid-template-rows:1fr 1fr;
     height:94px;gap:3px;padding:9px 5px;font-size:12px;
   }
-  .bracket-squad[data-selected=true] button small {grid-row:2;grid-column:1/3;margin:0;font-size:11px;gap:3px}
-  .bracket-squad[data-selected=true] button>svg:last-child {grid-column:3;grid-row:1/3}
-  .bracket-squad[data-selected=true] button small img {width:20px;height:20px}
-  .bracket-squad[data-selected=true] button em {display:none}
+  .bracket-squad[data-selected=true]>div:first-child button small {grid-row:2;grid-column:1/3;margin:0;font-size:11px;gap:3px}
+  .bracket-squad[data-selected=true]>div:first-child button>svg:last-child {grid-column:3;grid-row:1/3}
+  .bracket-squad[data-selected=true]>div:first-child button small img {width:20px;height:20px}
+  .bracket-squad[data-selected=true]>div:first-child button em {display:none}
 }
 @container(max-width:620px){
   .bracket-team-layout {grid-template-columns:minmax(0,1fr)}
@@ -320,12 +310,7 @@ body:has(.bracket-wrap[data-expanded=true]) {overflow:hidden}
   .match-points strong {font-size:25px;white-space:nowrap}
   .match-points small,.match-points span {font-size:11px}
 }
-@container(max-width:310px){
-  .squad-profile>div:not(:first-child) {margin:7px 6px 0}
-  .squad-identity {padding:8px;min-height:78px;gap:6px}
-  .squad-identity strong {font-size:15px}
-  .squad-avatar,.squad-avatar img {width:40px;height:40px}
-  .squad-profile small,.squad-stats,.squad-heroes span,.squad-roles span {font-size:10px}
-  .squad-stats img {width:22px;height:22px}
-  .squad-contacts {grid-template-columns:minmax(0,1fr)}
+@container(max-width:680px){
+  .bracket-squad[data-selected=true] {grid-template-columns:minmax(0,1fr)}
+  .roster-player {grid-row:1}
 }

@@ -21,6 +21,7 @@ import {
   PlatformApiError,
   platformApiMessage,
   platformApiRequest,
+  prewarmPlatformCsrfToken,
   suggestTournamentInviteCode,
   uploadTournamentBanner,
   waitForOwnedMedia
@@ -219,6 +220,7 @@ export function CreateTournamentForm({
         return;
       }
 
+      void prewarmPlatformCsrfToken();
       const inviteAvailable = await verifyInviteCode(normalizedValues.inviteCode);
       if (!inviteAvailable) {
         showInvalidSection("access");

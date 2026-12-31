@@ -108,6 +108,7 @@ type ApiTournamentWorkspace = {
     activated_at: string;
   } | null;
   participants?: ApiRegistration[] | null;
+  registration_preview?: { user_id: string; avatar_url: string | null }[];
   participants_available?: boolean | null;
   bracket?: ApiBracket | null;
   ready_check?: PlatformTournamentDeadlockReadyCheckState | null;
@@ -992,6 +993,7 @@ export async function getTournamentWorkspace(
     participants_offset: "0",
     workspace_view: options.workspaceView ?? "bracket"
   });
+  if (options.workspaceView === "detail") params.set("teams_view", "summary");
   if (options.includeCurrentUser !== undefined) {
     params.set("include_current_user", String(options.includeCurrentUser));
   }
@@ -1049,6 +1051,11 @@ export async function getTournamentWorkspace(
           workspace.bracket ? mapBracket(workspace.bracket) : null,
           {
             serverTime: workspace.server_time,
+            registrationPreview: workspace.participants_available
+              ? workspace.registration_preview?.map(({ user_id, avatar_url }) => ({
+                userId: user_id, avatarUrl: avatar_url
+              }))
+              : undefined,
             readyCheckState: workspace.ready_check ?? null,
             publishedTeamsCount: assignmentState?.published_run?.teams.length,
             deadlockAssignment: assignmentState?.published_run ?? assignmentState?.latest_run ?? null,
@@ -1097,16 +1104,25 @@ export async function getPlatformStatsOverview(): Promise<PlatformStatsOverview>
 }
 
 export async function getCurrentPlayerProfile(
-  requestHeaders: HeadersInit = {}
+  requestHeaders: HeadersInit = {},
+  signal?: AbortSignal
 ): Promise<PlayerProfile | null> {
   const headers = new Headers(requestHeaders);
   headers.set("accept", "application/json");
 
-  const response = await platformFetch(`${apiBaseUrl}/profiles/me`, {
+  const options = {
     headers,
     credentials: "include",
-    cache: "no-store"
-  });
+    cache: "no-store",
+    signal
+  } as const;
+  const [response, deadlockProfile] = await Promise.all([
+    platformFetch(`${apiBaseUrl}/profiles/me`, options),
+    platformFetch(`${apiBaseUrl}/profiles/me/deadlock`, options)
+      .then(async (result) => result.ok ? await result.json() as ApiDeadlockProfile : null)
+      .catch(() => null)
+  ]);
+  signal?.throwIfAborted();
   if (response.status === 401 || response.status === 403) {
     return null;
   }
@@ -1118,21 +1134,8 @@ export async function getCurrentPlayerProfile(
   }
 
   const profile = await response.json() as ApiPlayerProfile;
-  let deadlockProfile: ApiDeadlockProfile | null = null;
-  try {
-    const deadlockResponse = await platformFetch(`${apiBaseUrl}/profiles/me/deadlock`, {
-      headers,
-      credentials: "include",
-      cache: "no-store"
-    });
-    if (deadlockResponse.ok) {
-      deadlockProfile = await deadlockResponse.json() as ApiDeadlockProfile;
-    }
-  } catch {
-    deadlockProfile = null;
-  }
-
-  return mapPlayerProfile(profile, deadlockProfile);
+  const owner = profile.user_id ?? profile.id;
+  return mapPlayerProfile(profile, deadlockProfile?.user_id && deadlockProfile.user_id !== owner ? null : deadlockProfile);
 }
 
 export async function getPublicPlayerProfile(handle: string): Promise<PlayerProfile | null> {
@@ -1482,6 +1485,7 @@ export async function getTournamentBracket(
   requestHeaders: HeadersInit = {},
   options: {
     teamsView?: "summary" | "full";
+    teamId?: string;
     inviteCode?: string;
     signal?: AbortSignal;
     ifNoneMatch?: string | null;
@@ -1498,6 +1502,7 @@ export async function getTournamentBracket(
     const params = new URLSearchParams({
       teams_view: options.teamsView ?? "summary"
     });
+    if (options.teamId) params.set("team_id", options.teamId);
     const inviteCode = normalizeTournamentInviteCode(options.inviteCode);
     if (inviteCode) {
       params.set("invite_code", inviteCode);
@@ -1577,6 +1582,7 @@ function mapTournamentDetail(
   bracket: Bracket | null = null,
   workflow: {
     serverTime: string;
+    registrationPreview?: TournamentDetail["registrationPreview"];
     readyCheckState?: PlatformTournamentDeadlockReadyCheckState | null;
     publishedTeamsCount?: number;
     deadlockAssignment?: PlatformTournamentDeadlockAutoAssignmentState["published_run"] | null;
@@ -1600,6 +1606,7 @@ function mapTournamentDetail(
     participantMode: item.format_slug,
     schedule: mapSchedule(item),
     registrations,
+    registrationPreview: workflow.registrationPreview,
     teams,
     bracket: { ...mappedBracket, teams },
     readyCheckState: workflow.readyCheckState ?? null,

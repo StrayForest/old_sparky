@@ -419,9 +419,44 @@ test("authorized player card stays scoped and contains no account email", async 
   await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
   await page.locator(".bracket-squad").getByRole("button", { name: /ShadowHawk/ }).click();
   await expect(page.getByTestId("gameplay-frozen")).toBeVisible();
-  await expect(page.locator(".squad-profile")).not.toContainText("@example.test");
+  await expect(page.locator(".roster-player .profile-card")).toBeInViewport({ ratio: 0.8 });
+  await expect(page.locator(".roster-player .profile-card")).not.toContainText("@example.test");
   await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-player.png") });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.route("**/night-veil-open-5/profiles/u_comet", (route) => route.fulfill({ json: {
+    profile: { user_id: "u_comet", display_name: "Comet", show_discord: false, discord_account: "concealed" },
+    deadlock_profile: { user_id: "u_comet", rank: "Oracle", subrank: 4, roles: ["Support"], pool: ["Ivy"] }
+  } }));
+  await page.locator(".bracket-squad").getByRole("button", { name: /Comet/ }).click();
+  const reserve = page.locator(".roster-player .profile-card");
+  await expect(reserve.locator(".profile-card-name a")).toHaveText("Comet");
+  await expect(reserve).toBeInViewport({ ratio: 0.8 });
+  await expect(reserve).not.toContainText("concealed");
+});
+
+test("quick roster changes discard a delayed scoped profile without a loading flash", async ({ page }) => {
+  await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  await page.route("**/tournaments/night-veil-open-5/profiles/u_shadow", async (route) => {
+    calls++;
+    const response = await route.fetch();
+    await delayed;
+    await route.fulfill({ response });
+  });
+  await page.goto("/tournaments/night-veil-open-5/bracket");
+  await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
+  const roster = page.locator(".bracket-squad");
+  await roster.getByRole("button", { name: /ShadowHawk/ }).click();
+  await expect(roster.locator(".roster-player")).toHaveAttribute("aria-busy", "true");
+  await expect(roster).not.toContainText("Загрузка");
+  await roster.getByRole("button", { name: /EchoBlade/ }).click();
+  await expect(roster.locator(".profile-card-name a")).toHaveText("EchoBlade");
+  release();
+  await expect(roster.locator(".profile-card-stats")).toContainText("Emissary III");
+  await expect(roster.locator(".profile-card")).not.toContainText("shadowhawk");
+  expect(calls).toBe(1);
 });
 
 test("team filtering clears the player card and cannot retain a filtered-out roster", async ({ page }) => {
@@ -430,22 +465,22 @@ test("team filtering clears the player card and cannot retain a filtered-out ros
   await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
   const roster = page.locator(".bracket-squad");
   await roster.getByRole("button", { name: /ShadowHawk/ }).click();
-  await expect(page.locator(".squad-identity a")).toHaveText("ShadowHawk");
+  await expect(page.locator(".roster-player .profile-card-name a")).toHaveText("ShadowHawk");
   const allTeams = page.locator(".all-teams");
   if (await allTeams.isVisible()) await allTeams.click();
   const search = page.getByLabel("Название команды");
   await search.fill("Aqua");
-  await expect(page.locator(".squad-profile")).toHaveCount(0);
+  await expect(page.locator(".roster-player .profile-card")).toHaveCount(0);
   await expect(page.locator(".bracket-team-layout h3")).toHaveText("Aqua Wardens");
   await expect(roster).toContainText("lisalexy");
   await expect(roster).not.toContainText("ShadowHawk");
   await search.fill("NO-MATCH");
   await expect(page.getByText("Ничего не найдено")).toBeVisible();
-  await expect(page.locator(".bracket-team-layout h3, .bracket-squad, .squad-profile")).toHaveCount(0);
+  await expect(page.locator(".bracket-team-layout h3, .bracket-squad, .roster-player .profile-card")).toHaveCount(0);
   await search.fill("Neon");
   await page.locator(".bracket-team-list button").click();
   await expect(roster).toContainText("ShadowHawk");
-  await expect(page.locator(".squad-profile")).toHaveCount(0);
+  await expect(page.locator(".roster-player .profile-card")).toHaveCount(0);
 });
 
 test("match back restores an expanded panned grid and find targets the opened match", async ({ page }) => {

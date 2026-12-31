@@ -97,7 +97,7 @@ const largeTournament = {
   max_participants: 448
 };
 
-function largeBracket(view, count = largeTournament.teams_count) {
+function largeBracket(view, count = largeTournament.teams_count, summary = false) {
   const detail = view === "detail";
   const teams = Array.from({ length: count }, (_, index) => {
     const seed = index + 1;
@@ -110,7 +110,7 @@ function largeBracket(view, count = largeTournament.teams_count) {
       captain_id: `player-${seed}-0`,
       color: null,
       emblem: null,
-      members: detail ? Array.from({ length: 7 }, (_, slot) => ({
+      members: detail && !summary ? Array.from({ length: 7 }, (_, slot) => ({
         user_id: `player-${seed}-${slot}`,
         handle: `player-${seed}-${slot}`,
         is_captain: slot === 0,
@@ -785,12 +785,15 @@ const server = createServer((request, response) => {
     const membership = actor && tournament === bracketManagerTournament
       ? request.headers.cookie?.match(/bracket-membership=(disqualified|withdrawn|eliminated|reserve)\b/)?.[1] : undefined;
     const inactive = membership === "disqualified" || membership === "withdrawn";
+    const empty = request.headers.cookie?.includes("empty-registrations-smoke=1");
+    const previewOwner = actor && !inactive && participantStatusForRequest(request) ? actor.id : null;
     json(
       response,
       tournament ? 200 : 404,
       tournament ? {
         tournament: {
           ...tournament,
+          ...(empty ? { participant_count: 0 } : {}),
           ...(tournament === bracketManagerTournament && url.searchParams.get("invite_code") === "BRACKET2026"
             ? { visibility: "invite_only", invite_code: "BRACKET2026" } : {}),
           ...((request.headers.cookie ?? "").includes("registered-closed-smoke=1") ? { status: "registration_closed" } : {}),
@@ -829,9 +832,14 @@ const server = createServer((request, response) => {
         participants_offset: Number(url.searchParams.get("participants_offset") ?? 0),
         participants_has_more: false,
         participants_available: true,
+        registration_preview: empty ? [] : ["Abrams", "Kelvin", "Ivy", "Haze", "Seven", "Warden"].slice(0, previewOwner ? 6 : 5).map((hero, index) => ({
+          user_id: index === 0 && previewOwner ? previewOwner : `registrant-${index}`,
+          avatar_url: `/assets/heroes/${hero}.png`
+        })),
         server_time: serverTimeForRequest(request),
         bracket: tournament === largeTournament ? largeBracket(workspaceView,
-          (request.headers.cookie ?? "").includes("full-size-bracket=1") ? 8192 : 64) : bracketPayload(
+          (request.headers.cookie ?? "").includes("full-size-bracket=1") ? 8192 : 64,
+          url.searchParams.get("teams_view") === "summary") : bracketPayload(
           tournament.slug,
           canManageBracket(request, tournament.slug),
           !(request.headers.cookie ?? "").includes("teams-pending-smoke=1"),
@@ -870,13 +878,16 @@ const server = createServer((request, response) => {
       response.end();
       return;
     }
+    const teamId = url.searchParams.get("team_id");
+    const payload = slug === largeTournament.slug
+      ? largeBracket("detail", (request.headers.cookie ?? "").includes("full-size-bracket=1") ? 8192 : 64)
+      : bracketPayload(slug, canManageBracket(request, slug));
     json(
       response,
       200,
-      bracketPayload(
-        slug,
-        canManageBracket(request, slug)
-      ),
+      teamId && url.searchParams.get("teams_view") === "full"
+        ? { ...payload, matches: [], teams: payload.teams.filter((team) => team.id === teamId) }
+        : payload,
       {
         etag,
         "cache-control": "private, no-cache",

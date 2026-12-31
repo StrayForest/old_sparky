@@ -12,7 +12,7 @@
 .heading, .content { width: 100%; max-width: 1680px; margin-inline: auto; padding-inline: var(--pad); }
 .banner { background: linear-gradient(110deg, #090f1d, #14142c 78%, #1e1636); border-bottom: 1px solid var(--ui-border); }
 .heading, .entry, .meta, .meta span, .personal, .personal b, .enrolled, .status,
-.stageDetail small, .countdown, .ranks > div, .aboutTitle, .confirm > div {
+.stageDetail small, .countdown, .ranks > div, .aboutTitle, .confirm header, .confirm footer, .confirm > section > div:first-of-type {
   display: flex;
   align-items: center;
 }
@@ -26,11 +26,13 @@
 .meta span + span { position: relative; padding-inline-start: 20px; }
 .meta span + span::before { content: ""; position: absolute; inset: 12% auto 12% 0; border-left: 1px solid var(--ui-border-strong); }
 .meta svg, .facts svg { color: #b89dff; flex: none; }
-.heading img, .player img { border-radius: 50%; object-fit: cover; }
+.heading img { border-radius: 50%; object-fit: cover; }
 .entry { gap: clamp(18px, 2.4vw, 36px); }
 .enrolled { gap: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.enrolled div:has(img) { display: flex; padding-inline-start: 7px; }
-.enrolled img { margin-inline-start: -7px; box-shadow: 0 0 0 2px #151329; }
+.portraits { display: flex; padding-inline-start: 7px; align-items: center; }
+.portraits > * { margin-inline-start: -7px; width: 37px; height: 37px; background: #292b46; box-shadow: 0 0 0 2px #151329; border-radius: 50%; }
+.portraits svg { padding: 6px; color: var(--muted); }
+.portraits span { text-align: center; font-size: 19px; line-height: 1.4; font-weight: 800; }
 .enrolled small, .personal small { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
 .enrolled b { font-size: 18px; letter-spacing: -.025em; }
 .enrolled em { font-size: 15px; font-weight: 500; font-style: normal; color: var(--muted); }
@@ -107,7 +109,8 @@
 .stages svg { padding: 4px; background: color-mix(in srgb, currentColor 11%, transparent); width: 26px; height: 26px; color: #8290ab; stroke-width: 2.55; }
 .stages svg[data-result=done] { color: #34ef9c; }
 .stages svg[data-result=miss], .stageDetail p[role=alert] { color: var(--ui-danger); }
-.stages small { grid-column: 1/-1; color: #a8b4cf; font-size: 13px; font-weight: 470; line-height: 1.45; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.stages button > span { overflow-wrap: anywhere; }
+.stages small { grid-column: 2; overflow-wrap: anywhere; color: #a8b4cf; font-size: 13px; font-weight: 470; line-height: 1.45; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
 .stages small span + span { display: none; }
 .stages button[aria-pressed=true] small { color: #d3c4f6; }
 .stageDetail {
@@ -125,20 +128,36 @@
 .stageDetail h2 { margin-top: 5px; font-size: 21px; text-wrap: balance; }
 .stageDetail p, .confirm p, .rules p, .about p { font-size: 15px; color: #c3cde0; line-height: 1.6; margin: 7px 0 0; overflow-wrap: anywhere; }
 .actions { display: grid; gap: 7px; }
-.actions button, .confirm button { font-size: 14px; line-height: 1.28; font-weight: 650; color: #c6adff; background: transparent; padding: 4px; border: 0; }
+.actions button, .confirm :is(header, footer) button { font-size: 14px; line-height: 1.28; font-weight: 650; color: #c6adff; background: transparent; padding: 4px; border: 0; }
 .actions .primary, .confirm .primary { color: white; min-height: 44px; padding: 10px 14px; background: linear-gradient(100deg, var(--ui-primary-deep), var(--ui-primary)); font-size: 15px; }
-.actions button:hover, .confirm button:hover { filter: brightness(1.15); }
-.actions button:disabled { color: #969db2; background: #262d45; border: 1px solid #3c465e; filter: none; }
+.actions button:hover, .confirm :is(header, footer) button:hover { filter: brightness(1.15); }
+.actions button:disabled, .confirm footer button:disabled { color: #969db2; background: #262d45; border: 1px solid #3c465e; filter: none; }
 .countdown { gap: 8px; color: var(--muted); font-size: 14px; }
 .countdown strong { margin-inline-start: auto; color: #c2aaff; font-size: 19px; font-variant-numeric: tabular-nums; }
-.confirm { padding: 20px; background: var(--ui-surface-soft); display: grid; gap: 14px; overflow-wrap: anywhere; }
-.confirm > div, .aboutTitle, .ranks > div { justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-.confirm .player { justify-content: start; gap: 12px; }
-.confirm > div:last-child { justify-content: end; gap: 18px; }
+.confirm {
+  width: min(460px, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 0;
+  background: var(--bg-card-soft);
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border-strong);
+  overscroll-behavior: contain;
+}
+.confirm::backdrop { background: #030614c9; }
+.confirm > section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: clamp(12px, 3vw, 20px); overflow-wrap: anywhere; }
+.confirm header, .confirm > section > div:first-of-type, .aboutTitle, .ranks > div { justify-content: space-between; gap: 8px; }
+.confirm > section > div:first-of-type, .aboutTitle, .ranks > div { flex-wrap: wrap; }
+.confirm > section > div:first-of-type { font-size: 14px; color: var(--muted); }
+.confirm footer { justify-content: end; gap: 12px; }
+.confirm footer .primary { font-size: 14px; }
+.confirm p { font-size: 14px; margin: 0; }
+.player[aria-busy=true] { min-height: 370px; background: var(--ui-surface); }
 .about { margin-top: 30px; display: grid; grid-template-columns: 1.12fr 1fr; gap: 34px 28px; }
 .about p { white-space: pre-line; margin-top: 20px; }
 .facts { display: grid; grid-template-columns: repeat(4, 1fr); align-items: center; gap: 12px; margin: 0; }
-.facts > div { position: relative; padding-left: 32px; }
+.facts > div:has(svg) { position: relative; padding-left: 32px; }
 .facts svg { position: absolute; left: 0; top: calc(50% - 10px); }
 .facts dt, .ranks span { color: var(--muted); font-size: 13px; line-height: 1.45; }
 .facts dd { margin: 4px 0 0; font-size: 16px; font-weight: 700; }
@@ -149,7 +168,7 @@
 .rules > div > span { font-size: 20px; color: #b395ff; font-weight: 700; }
 @media (max-width: 1250px) {
   .workspace { --pad: 28px; }
-  .enrolled img { width: 30px; height: 30px; }
+  .portraits > * { width: 30px; height: 30px; }
   .enrolled b { font-size: 16px; }
 }
 @media (max-width: 1079px) {
@@ -162,7 +181,8 @@
   .tabs [aria-selected=true] { background: linear-gradient(transparent, #885afa2b); }
   .tabs [aria-selected=true]::before { width: auto; height: 2px; inset: auto 10% 0; }
   .entry { flex-direction: column; align-items: start; gap: 10px; }
-  .enrolled > div:last-child, .personal span { display: flex; align-items: baseline; gap: 8px; }
+  .personal span { display: flex; align-items: baseline; gap: 8px; }
+  .portraits span { line-height: 1; }
   .personal { padding: 0; border: 0; gap: 8px; max-width: 100%; }
   .personal b { font-size: 14px; }
   .personal > svg { width: 32px; height: 32px; padding: 7px; }
@@ -177,7 +197,7 @@
   .meta img { width: 23px; height: 23px; }
   .enrolled { gap: 10px; }
   .enrolled b, .enrolled em { font-size: 13px; }
-  .enrolled img { width: 26px; height: 26px; margin-inline-start: -8px; }
+  .portraits > * { width: 26px; height: 26px; margin-inline-start: -8px; }
   .personal { background: #8884d70e; border-block: 1px solid #9a96f124; width: 100%; padding-inline: 5px; }
   .personal span { width: 100%; justify-content: space-between; flex-wrap: wrap; }
   .personal[data-state=observer] small { display: none; }
@@ -189,7 +209,7 @@
 @media (max-width: 380px) {
   .tabs { grid-template-columns: 1fr 1.1fr .85fr 1fr; gap: 1px; }
   .tabs a { font-size: 12px; }
-  .enrolled img:nth-child(n+4) { display: none; }
+  .enrolled { flex-wrap: wrap; }
 }
 @container workspace (max-width: 990px) {
   .about { display: block; }
@@ -201,7 +221,7 @@
 }
 @container workspace (max-width: 760px) {
   .stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stages button { min-height: 72px; }
+  .stages button { min-height: 72px; align-content: start; }
   .stageDetail { grid-template-columns: minmax(0, 1fr) 230px; padding: 14px; }
 }
 @container workspace (max-width: 555px) {
@@ -213,7 +233,7 @@
   .stageDetail p { font-size: 13px; }
   .stageDetail small { font-size: 10px; }
   .facts { grid-template-columns: 1fr 1fr; gap: 10px; }
-  .facts > div { padding: 0; }
+  .facts > div:has(svg) { padding: 0; }
   .facts svg { display: none; }
   .facts dd { font-size: 14px; }
   .ranks h3 { font-size: 16px; }

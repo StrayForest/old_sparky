@@ -3,8 +3,9 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { BookText, CalendarDays, ChevronRight, CircleCheck, CircleX, Clock, Eye, Info, Layers, LayoutGrid, ShieldCheck, Swords, Trophy, Users, Workflow } from "lucide-react";
+import { BookText, CalendarDays, ChevronRight, CircleCheck, CircleX, Clock, Eye, Info, Layers, LayoutGrid, ShieldCheck, Trophy, UserRound, Users, Workflow } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { useAuth } from "@/components/auth/auth-provider";
 import { CopyButton } from "@/components/editor/copy-button";
 import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
@@ -49,8 +50,8 @@ function Overview({ detail }: { detail: TournamentDetail }) {
   const available = ranks.filter((rank) => !detail.allowedRanks.length || detail.allowedRanks.includes(rank.code)).reverse();
   const facts = [
     { icon: ShieldCheck, label: "cup.teams", value: format.format(detail.formedTeamsCount ?? detail.teamsCount) },
-    { icon: Swords, label: "cup.early", value: detail.matchFormat.toUpperCase() },
-    { icon: Workflow, label: "bracket.semi", value: detail.semifinalFormat.toUpperCase() },
+    { icon: null, label: "cup.early", value: detail.matchFormat.toUpperCase() },
+    { icon: null, label: "bracket.semi", value: detail.semifinalFormat.toUpperCase() },
     { icon: Trophy, label: "cup.final", value: detail.finalFormat.toUpperCase() }
   ];
   return (
@@ -68,7 +69,7 @@ function Overview({ detail }: { detail: TournamentDetail }) {
       <dl className={styles.facts}>
         {facts.map(({ icon: Icon, label, value }) => (
           <div key={label}>
-            <dt><Icon size={20} aria-hidden="true" />{t(label)}</dt>
+            <dt>{Icon && <Icon size={20} aria-hidden="true" />}{t(label)}</dt>
             <dd data-testid={label === "cup.teams" ? "team-limit-value" : undefined}>{value}</dd>
           </div>
         ))}
@@ -113,6 +114,7 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
 }) {
   const { t } = useI18n();
   const router = useRouter();
+  const { user } = useAuth();
   const params = useSearchParams();
   const [detail, setDetail] = useState(tournament);
   const [loadedAt] = useState(() => performance.now());
@@ -129,7 +131,8 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
     tournament: detail,
     actorUserId,
     onRegistrationChange: (registration, previous) => {
-      setDetail((current) => updateCurrentUserRegistration(current, actorUserId, registration, previous));
+      setDetail((current) => updateCurrentUserRegistration(current, actorUserId, registration, previous,
+        user?.id === actorUserId ? user?.avatar_url ?? null : null));
     }
   });
   const projectedTeamId = actorUserId ? detail.currentUserTeamId : null;
@@ -155,7 +158,7 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
   const status = detail.status === "cancelled" ? "cup.cancelled" : detail.status === "completed" ? "cup.complete"
     : ["cup.open", "cup.confirmation", "cup.distributing", "cup.matches"][current];
   const limit = participantLimit(detail);
-  const portraits = detail.teams.slice(0, 5).flatMap((item) => item.members).filter((player) => player.avatarUrl).slice(0, 5);
+  const portraits = detail.registrationPreview?.slice(0, 5) ?? [];
   const count = detail.formedTeamsCount;
   const summaries = [
     t("cup.conditions"),
@@ -209,7 +212,12 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
           <div className={styles.entry}>
             <div className={styles.enrolled}>
               {portraits.length ? (
-                <div>{portraits.map((player) => <CspImage key={player.userId} alt="" width={37} height={37} src={player.avatarUrl!} />)}</div>
+                <div className={styles.portraits} aria-hidden="true" data-testid="registered-avatars">
+                  {portraits.map((player) => player.avatarUrl
+                    ? <CspImage key={player.userId} alt="" width={37} height={37} src={player.avatarUrl} />
+                    : <UserRound key={player.userId} size={37} />)}
+                  {limit.current > 5 && <span>…</span>}
+                </div>
               ) : null}
               <div><small>{t("cup.enrolled")}</small>
                 <b className="participants-value">{format.format(limit.current)}{limit.kind === "limited" ? <em> / {format.format(limit.max)}</em> : null}</b>
@@ -292,7 +300,8 @@ function updateCurrentUserRegistration(
   tournament: TournamentDetail,
   actorUserId: string | null,
   registration: Registration | null,
-  previous: Registration | null
+  previous: Registration | null,
+  avatarUrl: string | null
 ): TournamentDetail {
   if (!actorUserId) {
     return tournament;
@@ -317,9 +326,14 @@ function updateCurrentUserRegistration(
     tournament.participantCount + (isRegistered && !wasRegistered ? 1 : 0) - (!isRegistered && wasRegistered ? 1 : 0)
   );
 
+  // The sixth preview row fills a vacancy immediately, without requesting a participant page.
+  const preview = tournament.registrationPreview ?? [];
+  const registrationPreview = !isRegistered ? preview.filter((player) => player.userId !== actorUserId)
+    : wasRegistered || tournament.participantCount >= 6 ? preview : [...preview, { userId: actorUserId, avatarUrl }];
   return {
     ...tournament,
     registrations,
+    registrationPreview,
     participantCount,
     currentUserParticipantStatus: registration?.status ?? null
   };

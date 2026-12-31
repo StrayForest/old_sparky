@@ -187,6 +187,7 @@ export type TournamentDetail = TournamentSummary & {
   participantMode: string;
   schedule: TournamentSchedule | null;
   registrations: Registration[];
+  registrationPreview?: { userId: string; avatarUrl: string | null }[];
   teams: Team[];
   bracket: Bracket;
   readyCheckState: PlatformTournamentDeadlockReadyCheckState | null;

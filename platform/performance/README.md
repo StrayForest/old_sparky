@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-29
+- Last reviewed: 2026-12-31
 
 [`docs/CURRENT.md`](../docs/CURRENT.md) owns the live production disposition
 and open performance gates. This reference owns profile contracts and detailed
@@ -13,6 +13,79 @@ contracts (schema 2). `tools/platform_load.py` validates, fingerprints and
 dispatches them; `tools/platform_external_load.py` remains the external HTTP
 implementation detail. `tools/platform_load_acceptance.py` owns the shared
 SLO, capacity, spike and stress decisions.
+
+## Tournament request and rendering diagnostic
+
+The [detail and selected-roster projections](../docs/production-architecture.md#request-and-data-flow)
+bound the data needed before opening a player. With the
+[large board fixture](../apps/platform_web/tests/support/mock-platform-api.mjs)
+at 64 teams, seven slots per team and 63 matches, the following are UTF-8
+byte counts of compact JSON before compression. They include the bracket
+object only. The fixture uses null avatars. The full graph combines the
+fixture's roster teams and board matches. The selected graph contains the
+first team with a null seed and no matches.
+
+| Read | Full (bytes) | Site projection (bytes) |
+| --- | ---: | ---: |
+| Detail without matches | 73,590 | 12,532 |
+| Open one roster from the bracket | 101,453 | 1,370 |
+
+These are synthetic response sizes. The workspace also carries up to five
+registration avatars and at most one replacement. Database work still
+includes finding the earliest active registrations, resolving ready media
+and rechecking the tournament version for the selected roster.
+
+A second local diagnostic compared `d7f15ae35d59` with the site changes in
+production-mode Next.js builds. The desktop Chromium smoke fixtures ran on
+loopback with one worker, a 1440 × 1000 viewport and an added 80 ms before
+each browser API fetch. Server-side reads and route navigation had no
+injected delay. A capture listener started on the DOM click. A frame loop
+checked the relevant UI and sampled the next animation frame. Setup and
+Playwright actionability waits are outside each interval. Each cell represents
+one observation in milliseconds, useful for tracing requests. It does not
+estimate a production percentile or prove a speedup.
+
+| Click to visible state | Baseline | Updated | Browser requests on this path |
+| --- | ---: | ---: | --- |
+| Register account to verification prompt | 188 | 159 | One register POST |
+| Gameplay edit to changed preview / saved | 13 / 1,010 | 114 / 1,017 | One CSRF read and one gameplay PUT after the 750 ms debounce |
+| Create without upload to disabled submit / tournament controls | 34 / 1,027 | 45 / 821 | Code and CSRF reads, one create POST, one route navigation |
+| Create with failed upload to retry option | 490 | 482 | Same creation plus one failed upload, retry reuses the tournament |
+| Confirm registration to withdrawal option | 274 | 137 | One join POST after CSRF acquisition |
+| Vote yes to cancellation option | 137 | 130 | One vote POST |
+| Create a manual test fixture to join code | 550 | 397 | CSRF read and one create POST |
+| Open / close test Ready Check | 387 / 378 | 377 / 244 | One POST each, plus CSRF on reopening the page |
+| Generate test rosters to locked bracket | 414 | 235 | One generation POST |
+| Open a live match panel | 252 | 130 | Local board state |
+| First / returning 64-team bracket frame | 503 / 274 | 456 / 278 | One route response per visit |
+| Open a team in the two-team board | 279 | 257 | One GET, 3,128 to 1,469 response bytes |
+| Open a scoped player card | 195 | 199 | One authorized 675-byte GET |
+
+On successful creation the final invite check and CSRF read previously
+occupied 20–117 and 120–242 ms after submit. Both now started at 5 ms and
+finished by 129 ms. The POST response headers arrived at 233 ms instead of
+343 ms and navigation headers at 282 ms instead of 402 ms. The remaining
+539 ms included response streaming, JavaScript and rendering. The form
+also checked the invite on blur before submission. A local validation
+error produced no CSRF or create request.
+
+The registration dialog now reads the player's own profile and gameplay in
+parallel with CSRF acquisition. Those two profile requests occur on each
+opening, outside the confirm-click interval. The test Ready Check and
+generation rows measure the successful retry after the fixture's scripted
+503 and 409. The match row measures viewing an already live match.
+The mock does not measure scheduling, status writes or PostgreSQL latency.
+Gameplay preview and return navigation varied between builds. The gameplay
+save still waits for the intentional debounce.
+
+A separate player-card diagnostic held the scoped response for 300 ms.
+Cold activation without hover or focus showed the expanded row and waiting
+panel at 21 / 23 ms (baseline / updated) and completed at 433 / 412 ms.
+The updated panel skipped the loading text. An immediate close and reopen
+made one fresh GET per opening in both builds. With keyboard focus 500 ms
+before activation, click to card took 414 / 115 ms. With a 500 ms pointer
+hover it took 413 / 33 ms. The updated client started the single GET during
+each intent window. A pointer leaving before activation can still cost a read.
 
 ## Tournament catalog browser diagnostic (2026-12-29)
 

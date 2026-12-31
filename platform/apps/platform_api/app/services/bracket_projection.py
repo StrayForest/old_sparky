@@ -111,12 +111,19 @@ async def load_bracket_roster_rows(
     db_session: AsyncSession,
     *,
     tournament_id: str,
+    team_key: str | None = None,
 ) -> tuple[list[BracketRosterTeam], list[BracketRosterMember]]:
     params = {"summary_tournament_id": tournament_id}
-    teams = [BracketRosterTeam(*row) for row in await db_session.execute(_ROSTER_TEAMS, params)]
+    statement = _ROSTER_TEAMS
+    if team_key is not None:
+        statement = statement.where(TournamentTeam.team_key == team_key)
+    teams = [BracketRosterTeam(*row) for row in await db_session.execute(statement, params)]
     if not teams:
         return [], []
-    members = await db_session.execute(_MEMBERS, params)
+    members = await db_session.execute(
+        _MEMBERS if team_key is None else _MEMBERS.where(TournamentTeamMember.team_id == teams[0].id),
+        params,
+    )
     return teams, [BracketRosterMember(*row) for row in members]
 
 
@@ -129,12 +136,19 @@ async def load_bracket_matches(
     return [BracketSummaryMatch(*row) for row in matches]
 
 
+async def load_bracket_team_rows(
+    db_session: AsyncSession,
+    *,
+    tournament_id: str,
+) -> list[BracketSummaryTeam]:
+    teams = await db_session.execute(_TEAMS, {"summary_tournament_id": tournament_id})
+    return [BracketSummaryTeam(*row) for row in teams]
+
+
 async def load_bracket_summary_rows(
     db_session: AsyncSession,
     *,
     tournament_id: str,
 ) -> tuple[list[BracketSummaryMatch], list[BracketSummaryTeam]]:
-    params = {"summary_tournament_id": tournament_id}
     matches = await load_bracket_matches(db_session, tournament_id=tournament_id)
-    teams = await db_session.execute(_TEAMS, params)
-    return matches, [BracketSummaryTeam(*row) for row in teams]
+    return matches, await load_bracket_team_rows(db_session, tournament_id=tournament_id)

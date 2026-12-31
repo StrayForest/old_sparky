@@ -14,7 +14,9 @@
 - `/platform-ops`: Cloudflare Access/MFA-protected and application-protected
   admin UI; application RBAC remains authoritative.
 
-The tournament catalog loads nine cards at a time. The first cards are
+The tournament catalog loads nine cards at a time. Public, personal and
+visible test tournaments use the [creation ticket](platform-visual-theme.md#tournament-catalog)
+with actual registration totals. The first cards are
 readable before the browser enables search, filters, sorting and reset.
 Changing the sort or filters starts a fresh list. Registration and start
 countdowns catch up when the player scrolls back to a card or returns to
@@ -193,9 +195,11 @@ exceptions live in the [security audit](application-security-audit.md).
   at most 10 lines, counting blank lines. Submission trims outer whitespace.
 - Manual registration limits are integers from 1 to 99,999. Unlimited
   registrations use 999,999,999. Team counts round up to powers of two
-  from 2 through 8,192, shown as “Без лимита” at the upper bound. The form
-  submits once, then uploads a custom cover. Retrying an unsuccessful
-  upload uses the created tournament and the same file.
+  from 2 through 8,192, shown as “Без лимита” at the upper bound in the
+  creation preview. After local validation the form prepares the CSRF
+  token while checking the invite code. It submits once, then uploads a
+  custom cover. Retrying an unsuccessful upload uses the created tournament
+  and the same file.
 - A tournament occupies whole calendar days in `Europe/Moscow`, from the
   local date of the timezone-aware `starts_at` through `ends_on` inclusive.
   Supply the end as `YYYY-MM-DD`. It requires a start and cannot precede
@@ -217,6 +221,15 @@ exceptions live in the [security audit](application-security-audit.md).
   the private summary, workspace, participant roster, matches and bracket
   GETs. It creates no account, access record, claim, membership or participant
   row; joining remains an authenticated write with its own workflow checks.
+- Registration and withdrawal each open a confirmation dialog with the
+  signed-in player's current card. Only confirmation submits the action.
+  Where participant reads are allowed, the tournament header shows the first
+  five active registrations ordered by creation time and ID. The detail
+  and bracket board workspaces supply their IDs and avatar URLs
+  in `registration_preview` even with a zero participant page size. A sixth
+  row lets the current player withdraw from those five without another read.
+  A successful withdrawal removes that avatar and promotes the next player.
+  The preview grants no access to player cards.
 - The bearer capability is a closed API allowlist. It never authorizes profile
   reads, invite management, Ready Check/captain/assignment workflow reads, or
   any POST, PATCH or DELETE. The separate legacy `POST
@@ -298,6 +311,11 @@ exceptions live in the [security audit](application-security-audit.md).
   avatars, banner and permitted contacts (Discord, Telegram and Steam) stay
   current in both cases. The card excludes email and dream slots. Invite
   codes alone never authorize a card.
+- The Teams tab opens the selected roster from the workspace or requests
+  `GET /api/v1/tournaments/{slug}/bracket?teams_view=full&team_id={team_id}`
+  under the same bracket read permissions. The selected response omits
+  matches. The player panel uses the profile editor's card with the
+  authorized tournament data and visible Discord and Telegram handles.
 - Admin and superadmin users can resume manual tournament test fixtures through
   `/api/v1/admin/tournament-tests`. A fixture starts with open registration;
   public fixtures are visibly prefixed `[TEST]`. The admin-only response

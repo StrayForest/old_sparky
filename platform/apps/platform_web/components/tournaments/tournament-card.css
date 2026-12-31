@@ -1,69 +1,24 @@
-/* TournamentCard owns its layout here. Generic theme selectors must not control
- * the component grid; theme-modern.css remains responsible for presentation. */
-.tournament-card-meta {
+.catalog-ticket {
+  display: block;
+  min-width: 0;
+  text-decoration: none;
+  color: inherit;
+}
+
+.catalog-ticket:focus-visible {
+  outline: 2px solid var(--ui-primary-bright);
+  outline-offset: 3px;
+}
+
+.catalog-ticket .tk-name { margin: 0; font-weight: 700; }
+.catalog-ticket .tk-date:only-child { grid-column: 1 / -1; justify-self: center; }
+.catalog-ticket .tk-timer {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  align-content: space-between;
-  gap: 10px 14px;
-  min-width: 0;
+  grid-template-columns: 16px minmax(0, 1fr);
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
-
-.tournament-card-meta > .organizer,
-.tournament-card-meta > .organizer > div,
-.tournament-card-meta > .team-limit,
-.tournament-card-meta > .participants {
-  min-width: 0;
-  min-height: 0;
-}
-
-.tournament-card-meta > .team-limit {
-  text-align: right;
-}
-
-.tournament-card-meta .team-limit-value {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.tournament-card-meta > .participants {
-  grid-column: 1 / -1;
-}
-
-@media (min-width: 821px) {
-  @supports (grid-template-rows: subgrid) {
-    .tournaments-grid > .tournament-card {
-      display: grid;
-      grid-row: span 4;
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: subgrid;
-      row-gap: 0;
-    }
-
-    .tournaments-grid > .tournament-card .card-banner {
-      width: 100%;
-    }
-
-    .tournaments-grid > .tournament-card .card-body {
-      grid-row: span 3;
-      grid-template-rows: subgrid;
-    }
-  }
-}
-
-@media (max-width: 820px) {
-  /* Keep all rank badges on one line on narrow cards without making them tiny. */
-  .tournament-card .ranks-row {
-    flex-wrap: nowrap;
-    justify-content: space-between;
-    gap: 4px;
-  }
-
-  .tournament-card .rank-icon,
-  .tournament-card .tournament-rank-icon {
-    min-width: 0;
-    width: 22px;
-    height: 22px;
-    flex: 0 1 22px;
-  }
-}
+.catalog-ticket .tk-registration progress { accent-color: var(--ui-primary); }
+.catalog-ticket .tk-registration progress::-webkit-progress-value { background: var(--ui-primary); }
+.catalog-ticket .tk-registration progress::-moz-progress-bar { background: var(--ui-primary); }

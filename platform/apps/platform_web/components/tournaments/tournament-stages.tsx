@@ -4,9 +4,11 @@ import { Check, Clock, X, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
-import { PreparedMedia } from "@/components/media/prepared-media";
+import { ProfileCard } from "@/components/profile/editor/player-card";
+import { usePlayerCard } from "@/components/profile/editor/use-player-card";
+import { prewarmPlatformCsrfToken } from "@/lib/platform-api";
 import { translate as t } from "@/lib/i18n";
-import type { TournamentDetail, Team } from "@/lib/types";
+import type { PlayerProfile, TournamentDetail, Team } from "@/lib/types";
 import type { useTournamentRegistration } from "./tournament-registration-actions";
 import styles from "./tournament-workspace.module.css";
 
@@ -62,43 +64,46 @@ function Countdown({ end, opens }: { end: number; opens: boolean }) {
 }
 
 function RegistrationConfirmation({
-  detail, leaving, cancel, confirm
+  detail, leaving, profile, cancel, confirm
 }: {
   detail: TournamentDetail;
   leaving: boolean;
+  profile?: PlayerProfile | null;
   cancel: () => void;
   confirm: () => void;
 }) {
-  const { user } = useAuth();
-  const panel = useRef<HTMLElement>(null);
+  const panel = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    panel.current?.focus({ preventScroll: true });
-    panel.current?.scrollIntoView({ block: "nearest" });
+    const dialog = panel.current!;
+    dialog.showModal();
+    return () => dialog.close();
   }, []);
+  function dismiss() {
+    panel.current?.close();
+    cancel();
+  }
   return (
-    <section ref={panel} tabIndex={-1} aria-labelledby="registration-title" className={styles.confirm}
-      onKeyDown={(event) => { if (event.key === "Escape") cancel(); }}>
-      <div>
-        <h2 id="registration-title">{t(leaving ? "cup.leaveTitle" : "cup.joinTitle")}</h2>
-        <button type="button" aria-label={t("common.close")} onClick={cancel}><X size={20} /></button>
-      </div>
-      <div><b>{detail.title}</b><span>{stageDate(detail.startsAtIso)}</span></div>
-      {user ? (
-        <div className={styles.player}>
-          {user.avatar_url || user.avatar_media ? (
-            <PreparedMedia alt="" descriptor={user.avatar_media} fallbackUrl={user.avatar_url} sizes="40px" width={40} height={40} />
-          ) : null}
-          <b>{user.display_name}</b>
+    <dialog ref={panel} aria-labelledby="registration-title" className={styles.confirm}
+      onCancel={(event) => { event.preventDefault(); dismiss(); }}
+      onClick={(event) => { if (event.target === event.currentTarget) dismiss(); }}>
+      <section>
+        <header>
+          <h2 id="registration-title">{t(leaving ? "cup.leaveTitle" : "cup.joinTitle")}</h2>
+          <button type="button" aria-label={t("common.close")} onClick={dismiss}><X size={20} /></button>
+        </header>
+        <div><b>{detail.title}</b><span>{stageDate(detail.startsAtIso)}</span></div>
+        <div className={styles.player} aria-busy={profile === undefined}>
+          {profile ? <ProfileCard profile={profile} /> : profile === null ? <p role="status">{t("bracket.playerUnavailable")}</p> : null}
         </div>
-      ) : null}
-      <p>{leaving ? t("cup.leaveInfo") : t("cup.confirmInfo") + " " + stageDate(detail.schedule?.checkInStartsAt, false, detail.schedule?.checkInEndsAt)}</p>
-      <div>
-        <button type="button" onClick={cancel}>{t("common.back")}</button>
-        <button type="button" onClick={confirm} className={styles.primary}>
-          {t(leaving ? "tournament.stepCancelRegistrationAction" : "cup.joinConfirm")}
-        </button>
-      </div>
-    </section>
+        <p>{leaving ? t("cup.leaveInfo") : t("cup.confirmInfo") + " " + stageDate(detail.schedule?.checkInStartsAt, false, detail.schedule?.checkInEndsAt)}</p>
+        <footer>
+          <button type="button" onClick={dismiss}>{t("common.back")}</button>
+          <button type="button" onClick={() => { panel.current?.close(); confirm(); }} className={styles.primary} disabled={profile === undefined}>
+            {t(leaving ? "tournament.stepCancelRegistrationAction" : "cup.joinConfirm")}
+          </button>
+        </footer>
+      </section>
+    </dialog>
   );
 }
 
@@ -116,9 +121,10 @@ type StageProps = {
 
 export function TournamentStages({ detail, current, state, team, personal, onTeam, onBoard, loadedAt, StatusIcon }: StageProps) {
   const { t } = useI18n();
-  const { status } = useAuth();
+  const { status, user } = useAuth();
   const [selected, setSelected] = useState<number | null>(null);
-  const [confirming, setConfirming] = useState(false);
+  const card = usePlayerCard(user?.id ?? null);
+  const confirming = Boolean(user && card.selected?.userId === user.id);
   const trigger = useRef<HTMLButtonElement>(null);
   const step = selected ?? current;
   const schedule = detail.schedule;
@@ -152,7 +158,13 @@ export function TournamentStages({ detail, current, state, team, personal, onTea
       copy = t(status === "unavailable" ? "auth.sessionUnavailableTitle" : readOnly ? "tournament.stepInactiveParticipantAction" : state.inviteAccessRequired ? "tournament.visibilityInvite" : "tournament.stepSignInAction");
     } else if (!state.registrationIsStatus && (canAct || state.saving || detail.status === "registration_open")) {
       actions = (
-        <button type="button" ref={trigger} className={styles.primary} onClick={() => setConfirming(true)}
+        <button type="button" ref={trigger} className={styles.primary}
+          onClick={() => {
+            if (!user) return;
+            void prewarmPlatformCsrfToken();
+            card.open(user.id);
+          }}
+          aria-haspopup="dialog"
           aria-expanded={confirming} disabled={Boolean(state.saving) || !canAct}
           aria-busy={state.saving === "registration" || state.saving === "leave"}>
           {state.registrationLabel}
@@ -196,9 +208,9 @@ export function TournamentStages({ detail, current, state, team, personal, onTea
           <button key={label} type="button" aria-controls="stage-detail" aria-pressed={step === index}
             aria-current={current === index && !state.terminal ? "step" : undefined}
             aria-label={label + " · " + times[index]} data-testid={"stage-" + index}
-            onClick={() => { setSelected(index); setConfirming(false); }}>
+            onClick={() => setSelected(index)}>
             <Check aria-hidden="true" size={24} data-result={marks[index] ? "done" : index === 1 && missed ? "miss" : "idle"} />
-            {label}
+            <span>{label}</span>
             <small><span>{times[index]}</span><span>{short[index]}</span></small>
           </button>
         ))}
@@ -221,9 +233,9 @@ export function TournamentStages({ detail, current, state, team, personal, onTea
         ) : null}
       </div>
       {confirming && step === 0 && canAct && !state.saving ? (
-        <RegistrationConfirmation detail={detail} leaving={state.registered}
-          cancel={() => { setConfirming(false); trigger.current?.focus(); }}
-          confirm={() => { setSelected(0); setConfirming(false); void state.register(); }} />
+        <RegistrationConfirmation detail={detail} leaving={state.registered} profile={card.selected?.profile}
+          cancel={() => { card.close(); trigger.current?.focus({ preventScroll: true }); }}
+          confirm={() => { setSelected(0); card.close(); void state.register(); }} />
       ) : null}
     </section>
   );

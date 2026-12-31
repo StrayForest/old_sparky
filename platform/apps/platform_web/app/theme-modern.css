@@ -57,9 +57,6 @@
   --page-max: 1680px;
   --hero-min-height: 126px;
   --hero-title-size: 42px;
-  --card-h: 300px;
-  --card-banner-h: 100px;
-  --card-body-pad: 12px 14px;
   --preview-card-w: 520px;
   --panel-pad: 18px 20px;
 }
@@ -107,12 +104,6 @@
   pointer-events: none;
 }
 
-.tournament-card.theme-teal {
-  --logo-color: #d99031;
-  --org-color: #aa46f2;
-}
-
-progress.progress,
 progress.progress-track,
 progress.stats-rank-meter {
   width: 100%;
@@ -125,58 +116,10 @@ progress.stats-rank-meter {
   box-sizing: border-box;
 }
 
-progress.progress::-webkit-progress-bar,
 progress.progress-track::-webkit-progress-bar,
 progress.stats-rank-meter::-webkit-progress-bar {
   background: rgba(148, 163, 184, .16);
   border-radius: inherit;
-}
-
-progress.progress::-webkit-progress-value {
-  background: linear-gradient(90deg, #f2b632, #ffbd46);
-  border-radius: inherit;
-  box-shadow: 0 0 10px rgba(242, 182, 50, .3);
-}
-
-progress.progress::-moz-progress-bar {
-  background: linear-gradient(90deg, #f2b632, #ffbd46);
-  border: 0;
-  border-radius: inherit;
-  box-shadow: 0 0 10px rgba(242, 182, 50, .3);
-}
-
-progress.progress.green::-webkit-progress-value {
-  background: var(--green);
-}
-
-progress.progress.green::-moz-progress-bar {
-  background: var(--green);
-}
-
-progress.progress.red::-webkit-progress-value {
-  background: var(--red);
-}
-
-progress.progress.red::-moz-progress-bar {
-  background: var(--red);
-}
-
-progress.progress.yellow::-webkit-progress-value {
-  background: #d7b442;
-}
-
-progress.progress.yellow::-moz-progress-bar {
-  background: #d7b442;
-}
-
-progress.progress.muted::-webkit-progress-value {
-  background: rgba(180, 180, 180, .28);
-  box-shadow: none;
-}
-
-progress.progress.muted::-moz-progress-bar {
-  background: rgba(180, 180, 180, .28);
-  box-shadow: none;
 }
 
 progress.progress-track::-webkit-progress-value {
@@ -896,243 +839,10 @@ body {
   margin-top: 24px;
 }
 
-.tournament-card {
-  height: auto;
-  min-height: var(--card-h);
-  background: #070c17;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-md);
-  box-shadow: var(--ui-shadow-soft);
-}
-
-.tournaments-grid > .tournament-card {
-  width: 100%;
-  min-width: 0;
-  min-height: 0;
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-}
-
-.tournaments-grid > .tournament-card .card-banner {
-  border: 0;
-}
-
-.tournaments-grid > .tournament-card .card-body {
-  gap: 13px;
-  padding: 14px 0 0;
-  background: transparent;
-}
-
-.tournaments-grid .card-title {
-  font-size: 17px;
-}
-
-.tournaments-grid .card-timers {
-  min-width: 178px;
-  flex-basis: 178px;
-}
-
-.tournaments-grid .ranks-row {
-  flex-wrap: nowrap;
-}
-
-.tournaments-grid .ranks-row:not(.full-set) {
-  justify-content: flex-start;
-  gap: clamp(6px, 1.25cqi, 16px);
-}
-
-.tournaments-grid .rank-icon {
-  min-width: 0;
-  flex-shrink: 1;
-}
-
-.tournaments-grid .org-emblem-avatar {
-  flex-shrink: 0;
-}
-
-.tournaments-grid .org-emblem-avatar img {
-  width: 100%;
-  height: 100%;
-  background: #161e32;
-}
-
-.card-banner {
-  aspect-ratio: 5 / 1;
-  border-bottom-color: rgba(167, 139, 250, .16);
-}
-
-.card-body {
-  height: auto;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto auto;
-  align-content: space-between;
-  gap: 10px;
-  background:
-    radial-gradient(circle at top right, rgba(139, 92, 246, .09), transparent 36%),
-    linear-gradient(180deg, rgba(12, 18, 31, .99), rgba(7, 11, 21, .99));
-}
-
-.card-top {
-  gap: 12px;
-}
-
-.card-title {
-  margin-bottom: 5px;
-  color: var(--ui-text);
-  font-size: 16px;
-  line-height: 1.2;
-  font-weight: 780;
-  letter-spacing: -.012em;
-}
-
-.card-date,
-.ranks-label,
-.org-label,
-.team-limit-label,
-.participants-top {
-  color: var(--ui-text-muted);
-}
-
-.card-date {
-  display: grid;
-  gap: 2px;
-  font-size: 11px;
-  white-space: normal;
-  font-variant-numeric: tabular-nums;
-}
-
-.card-date > span {
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr);
-  gap: 6px;
-  line-height: 15px;
-}
-
-.card-timers {
-  min-width: 160px;
-  flex: 0 0 160px;
-  gap: 4px;
-  margin-left: 0;
-  padding-top: 0;
-  color: var(--ui-text-soft);
-  font-size: 11px;
-}
-
-.timer {
-  grid-template-columns: 14px minmax(0, 1fr);
-  font-size: inherit;
-  font-variant-numeric: tabular-nums;
-  gap: 6px;
-  min-height: 17px;
-}
-
-.timer svg {
-  width: 14px;
-  height: 14px;
-}
-
-.timer.registration-open,
-.timer.registration-closed {
-  color: #69c7ff;
-}
-
-.timer.start {
-  color: var(--ui-success);
-}
-
-.ranks-section {
-  margin-top: 0;
-}
-
-.ranks-label {
-  margin-bottom: 5px;
-  font-size: 10px;
-  line-height: 13px;
-}
-
-.ranks-row {
-  justify-content: space-between;
-  gap: 5px;
-}
-
-.rank-icon,
-.tournament-rank-icon {
-  width: 24px;
-  height: 24px;
-}
-
-.card-meta-row {
-  margin-top: 0;
-  grid-template-columns: minmax(0, 1fr) minmax(78px, auto) minmax(132px, .9fr);
-  gap: 14px;
-  padding-top: 0;
-  align-items: start;
-}
-
-.organizer,
-.team-limit,
-.participants {
-  min-height: 39px;
-}
-
-.organizer {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-}
-
-.org-emblem {
-  width: 32px;
-  height: 32px;
-}
-
-.org-label,
-.team-limit-label,
-.participants-top {
-  min-height: 13px;
-  margin-bottom: 2px;
-  font-size: 9px;
-  line-height: 13px;
-}
-
-.org-name,
-.team-limit-value,
 .participants-value {
   color: var(--ui-text-soft);
   font-size: 12px;
   line-height: 17px;
-}
-
-.org-name {
-  overflow-wrap: anywhere;
-}
-
-.team-limit {
-  min-width: 78px;
-}
-
-.team-limit-value svg {
-  width: 16px;
-  height: 16px;
-  color: var(--ui-primary-bright);
-}
-
-.participants {
-  min-width: 132px;
-}
-
-.participants-top {
-  gap: 8px;
-}
-
-.progress {
-  height: 5px;
-  margin-top: 5px;
-  overflow: hidden;
-  background: rgba(148, 163, 184, .12);
-  border-color: rgba(148, 163, 184, .12);
 }
 
 .tournament-invite-code {
@@ -2435,10 +2145,6 @@ body {
 }
 
 @media (max-width: 520px) {
-  :root {
-    --card-body-pad: 18px 16px;
-  }
-
   .brand {
     width: auto;
   }
@@ -2559,64 +2265,9 @@ body {
     padding: 20px;
   }
 
-  .tournament-card {
-    height: auto;
-    min-height: 0;
-  }
-
-  .card-body {
-    height: auto;
-    grid-template-rows: none;
-    gap: 14px;
-  }
-
-  .card-top {
-    display: grid;
-  }
-
-  .card-timers {
-    width: 100%;
-    min-width: 0;
-    flex-basis: auto;
-  }
-
   .tournaments-grid {
     margin-top: 20px;
     row-gap: 28px;
-  }
-
-  .tournaments-grid .card-timers {
-    min-width: 0;
-    flex-basis: auto;
-  }
-
-  .ranks-row {
-    justify-content: flex-start;
-    flex-wrap: wrap;
-  }
-
-  .card-meta-row {
-    grid-template-columns: 1fr;
-  }
-
-  .card-meta-row .team-limit {
-    order: 1;
-  }
-
-  .card-meta-row .participants {
-    order: 2;
-  }
-
-  .card-meta-row .organizer {
-    order: 3;
-  }
-
-  .team-limit {
-    text-align: left;
-  }
-
-  .team-limit-value {
-    justify-content: flex-start;
   }
 
 }
@@ -2675,45 +2326,8 @@ body {
     padding: 0;
   }
 
-  .card-meta-row {
-    grid-template-columns: minmax(94px, .65fr) minmax(164px, 1.35fr);
-    gap: 10px 8px;
-    align-items: start;
-  }
-
-  .card-meta-row .team-limit {
-    grid-column: 1;
-    grid-row: 1;
-    min-width: 0;
-    order: initial;
-  }
-
-  .card-meta-row .participants {
-    grid-column: 2;
-    grid-row: 1;
-    min-width: 0;
-    order: initial;
-  }
-
-  .card-meta-row .organizer {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    order: initial;
-  }
-
-  .team-limit-label,
-  .team-limit-value,
-  .participants-top,
   .participants-value {
     white-space: nowrap;
-  }
-
-  .participants-top {
-    gap: 4px;
-  }
-
-  .participants-value,
-  .team-limit-value {
     font-variant-numeric: tabular-nums;
   }
 

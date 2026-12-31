@@ -91,6 +91,7 @@ from apps.platform_api.app.api.schemas import (
     TournamentResponse,
     TournamentScopedProfileResponse,
     TournamentStatusUpdateRequest,
+    TournamentRegistrationPreview,
     TournamentWorkspaceResponse,
 )
 from apps.platform_api.app.services.current_user import serialize_current_user
@@ -134,7 +135,9 @@ from apps.platform_api.app.services.bracket_projection import (
     BracketSummaryMatch,
     BracketSummaryTeam,
     final_round_number,
+    load_bracket_roster_rows,
     load_bracket_summary_rows,
+    load_bracket_team_rows,
 )
 from apps.platform_api.app.services.bracket_transport import (
     SummaryEncoding,
@@ -218,6 +221,7 @@ from apps.platform_api.app.services.tournament_catalog_read_models import (
 )
 from apps.platform_api.app.services.tournament_read_models import (
     TournamentViewChanged,
+    ensure_current_tournament_version,
     read_model_read_or_build,
     refresh_tournament_read_models,
 )
@@ -2726,6 +2730,40 @@ def validated_workspace_invite_code(
     return invite_code_record.code if invite_code_record is not None else None
 
 
+async def registration_preview(
+    db_session: AsyncSession, tournament_id: str, *, participant_user_id: str | None,
+) -> list[TournamentRegistrationPreview]:
+    # Keep one replacement for an immediate local withdrawal. Limit the
+    # ordered registrations before resolving any profile or media fields.
+    earliest = (
+        select(TournamentParticipant.user_id, TournamentParticipant.created_at, TournamentParticipant.id)
+        .where(
+            TournamentParticipant.tournament_id == tournament_id,
+            TournamentParticipant.status.not_in(INACTIVE_PARTICIPANT_STATUSES),
+        )
+        .order_by(TournamentParticipant.created_at, TournamentParticipant.id)
+        .limit(6 if participant_user_id else 5)
+        .subquery()
+    )
+    rows = (await db_session.execute(
+        select(earliest.c.user_id, PlayerProfile.avatar_asset_id)
+        .outerjoin(PlayerProfile, PlayerProfile.user_id == earliest.c.user_id)
+        .order_by(earliest.c.created_at, earliest.c.id)
+    )).all()
+    if not any(user_id == participant_user_id for user_id, _ in rows[:5]):
+        rows = rows[:5]
+    descriptors = await load_media_descriptors(db_session, tuple(asset_id for _, asset_id in rows))
+    return [
+        TournamentRegistrationPreview(
+            user_id=user_id,
+            avatar_url=compatibility_media_url(
+                descriptors.get(asset_id) if asset_id else None, preferred_variant="avatar-128",
+            ),
+        )
+        for user_id, asset_id in rows
+    ]
+
+
 async def tournament_participant_page(
     db_session: AsyncSession,
     *,
@@ -3040,6 +3078,7 @@ async def build_tournament_bracket_response(
     has_participant_record: bool | None = None,
     has_valid_invite_code: bool = False,
     include_team_members: bool = True,
+    team_key: str | None = None,
     use_read_model_cache: bool = True,
 ) -> TournamentBracketResponse:
     if has_participant_record is None:
@@ -3066,7 +3105,21 @@ async def build_tournament_bracket_response(
         )
     )
     async def build_uncached() -> TournamentBracketResponse:
-        if include_team_members:
+        if team_key is not None:
+            match_rows = []
+            team_rows, team_member_rows = await load_bracket_roster_rows(
+                db_session, tournament_id=tournament.id, team_key=team_key,
+            )
+            member_profiles = await resolve_bracket_member_profiles(
+                db_session,
+                [
+                    (row.user_id, row.handle, row.profile_display_name, row.user_display_name, row.avatar_asset_id)
+                    for row in team_member_rows
+                ],
+            )
+            if use_read_model_cache:
+                await ensure_current_tournament_version(db_session, tournament.id, tournament_state_version(tournament))
+        elif include_team_members:
             match_rows = await tournament_matches_in_order(db_session, tournament_id=tournament.id)
             team_rows, team_member_rows = await load_tournament_team_state(
                 db_session, tournament_id=tournament.id, include_members=True,
@@ -3082,8 +3135,11 @@ async def build_tournament_bracket_response(
             member_profiles=member_profiles,
         )
         total_rounds = final_round_number(match_rows)
+        if team_key is not None and teams:
+            # A single team cannot establish its seed in the full draw.
+            teams[0].seed = None
         bracket_status = "pending"
-        if match_rows:
+        if match_rows or (team_key is not None and tournament.bracket_revision):
             bracket_status = "ready"
         elif teams:
             bracket_status = "teams_ready"
@@ -3110,7 +3166,7 @@ async def build_tournament_bracket_response(
 
     # Structural bracket data is shared for ordinary viewers. Manager
     # capabilities remain request-specific and therefore bypass this cache.
-    if not can_manage and use_read_model_cache:
+    if team_key is None and not can_manage and use_read_model_cache:
         read_model = "bracket_full" if include_team_members else "bracket_summary"
         return await read_model_read_or_build(
             read_session=db_session,
@@ -3128,6 +3184,7 @@ async def build_tournament_workspace_detail_bracket_response(
     *,
     tournament: Tournament,
     can_manage: bool,
+    summary: bool = False,
     use_read_model_cache: bool = True,
 ) -> TournamentBracketResponse:
     if tournament.status == "registration_open":
@@ -3146,20 +3203,19 @@ async def build_tournament_workspace_detail_bracket_response(
         )
 
     async def build_uncached() -> TournamentBracketResponse:
-        team_rows, team_member_rows = await load_tournament_team_state(
-            db_session,
-            tournament_id=tournament.id,
-            include_members=True,
-        )
-        member_profiles = await deadlock_assignment_member_profiles(
-            db_session,
-            team_member_rows,
-        )
-        teams = serialize_deadlock_bracket_teams(
-            team_rows,
-            team_member_rows,
-            member_profiles=member_profiles,
-        )
+        if summary:
+            team_rows = await load_bracket_team_rows(db_session, tournament_id=tournament.id)
+            teams = serialize_deadlock_bracket_teams(team_rows, (), include_members=False)
+            if use_read_model_cache:
+                await ensure_current_tournament_version(db_session, tournament.id, tournament_state_version(tournament))
+        else:
+            team_rows, team_member_rows = await load_tournament_team_state(
+                db_session, tournament_id=tournament.id, include_members=True,
+            )
+            teams = serialize_deadlock_bracket_teams(
+                team_rows, team_member_rows,
+                member_profiles=await deadlock_assignment_member_profiles(db_session, team_member_rows),
+            )
         bracket_status = "pending"
         if int(tournament.bracket_revision or 0) > 0:
             bracket_status = "ready"
@@ -3180,7 +3236,7 @@ async def build_tournament_workspace_detail_bracket_response(
             matches=[],
         )
 
-    if not can_manage and use_read_model_cache:
+    if not summary and not can_manage and use_read_model_cache:
         return await read_model_read_or_build(
             read_session=db_session,
             tournament_id=tournament.id,
@@ -5201,6 +5257,7 @@ async def get_tournament_bracket(
     auth_session=Depends(get_optional_authenticated_session),
     db_session: AsyncSession = Depends(get_db_session),
     teams_view: Literal["full", "summary"] = Query(default="full"),
+    team_id: Annotated[str | None, Query(min_length=1, max_length=20)] = None,
     invite_code: str | None = Query(
         default=None,
         min_length=10,
@@ -5222,6 +5279,7 @@ async def get_tournament_bracket(
         auth_session=auth_session,
         db_session=db_session,
         teams_view=teams_view,
+        team_id=team_id,
         invite_code=invite_code,
     )
 
@@ -5234,6 +5292,7 @@ async def _render_tournament_bracket(
     auth_session,
     db_session: AsyncSession,
     teams_view: Literal["full", "summary"],
+    team_id: str | None,
     invite_code: str | None,
     use_read_model_cache: bool,
 ) -> TournamentBracketResponse | Response:
@@ -5272,6 +5331,9 @@ async def _render_tournament_bracket(
         has_valid_invite_code=has_valid_invite_code,
     )
 
+    if team_id is not None and teams_view != "full":
+        raise HTTPException(status_code=422, detail="A team selection requires teams_view=full.")
+
     # The validator represents the bracket's authorization-independent
     # structural payload. Authorization is checked above on every request;
     # identity/role values must not become an access-control input to ETag.
@@ -5283,6 +5345,8 @@ async def _render_tournament_bracket(
         teams_view,
     )
     encoding = "identity"
+    if team_id is not None:
+        etag = _representation_etag(etag, "team", team_id)
     if teams_view == "summary":
         encoding = summary_encoding(request)
         # Identity and gzip have the same structural validator but distinct
@@ -5298,6 +5362,7 @@ async def _render_tournament_bracket(
         has_participant_record=has_participant_record,
         has_valid_invite_code=has_valid_invite_code,
         include_team_members=teams_view == "full",
+        team_key=team_id,
         use_read_model_cache=use_read_model_cache,
     )
     if encoding != "identity":
@@ -7805,6 +7870,7 @@ async def get_tournament_workspace(
     ),
     participants_offset: int = Query(default=0, ge=0),
     workspace_view: Literal["detail", "bracket", "bracket_summary", "bracket_board"] = Query(default="bracket"),
+    teams_view: Literal["full", "summary"] = "full",
     include_current_user: bool = Query(default=True),
     invite_code: str | None = Query(
         default=None,
@@ -7823,6 +7889,7 @@ async def get_tournament_workspace(
         participants_limit=participants_limit,
         participants_offset=participants_offset,
         workspace_view=workspace_view,
+        teams_view=teams_view,
         include_current_user=include_current_user,
         invite_code=invite_code,
         auth_session=auth_session,
@@ -7838,6 +7905,7 @@ async def _render_tournament_workspace(
     participants_limit: int,
     participants_offset: int,
     workspace_view: Literal["detail", "bracket", "bracket_summary", "bracket_board"],
+    teams_view: Literal["full", "summary"] = "full",
     include_current_user: bool,
     invite_code: str | None,
     auth_session,
@@ -7847,6 +7915,8 @@ async def _render_tournament_workspace(
     # The schedule and this timestamp travel in one authoritative response.
     # The browser derives elapsed time from this anchor with performance.now()
     # and never needs an extra request just to cross a known boundary.
+    compact_detail = workspace_view == "detail" and teams_view == "summary"
+    validator_view = "detail_summary" if compact_detail else workspace_view
     public_snapshot_candidate = bool(
         workspace_view == "detail"
         and participants_limit == 0
@@ -7922,7 +7992,7 @@ async def _render_tournament_workspace(
                         preflight_tournament,
                         participant_count=preflight.participant_count,
                     ),
-                    workspace_view=workspace_view,
+                    workspace_view=validator_view,
                     participants_limit=participants_limit,
                     participants_offset=participants_offset,
                     include_current_user=include_current_user,
@@ -7984,7 +8054,7 @@ async def _render_tournament_workspace(
                         with measure_workspace_stage("workspace_etag"):
                             etag = _workspace_response_etag(
                                 workspace_response,
-                                workspace_view=workspace_view,
+                                workspace_view=validator_view,
                                 participants_limit=participants_limit,
                                 participants_offset=participants_offset,
                                 include_current_user=include_current_user,
@@ -8175,7 +8245,7 @@ async def _render_tournament_workspace(
         with measure_workspace_stage("workspace_etag"):
             etag = _workspace_response_etag(
                 workspace_response,
-                workspace_view=workspace_view,
+                workspace_view=validator_view,
                 participants_limit=participants_limit,
                 participants_offset=participants_offset,
                 include_current_user=include_current_user,
@@ -8190,6 +8260,16 @@ async def _render_tournament_workspace(
         await release_db_connection(db_session)
         return serialized_response
 
+    preview = []
+    if workspace_view in {"detail", "bracket_board"} and participant_count:
+        with measure_workspace_stage("workspace_tournament_base"):
+            preview = await registration_preview(
+                db_session,
+                tournament.id,
+                participant_user_id=(
+                    auth_session.user.id if auth_session is not None and participant_record is not None else None
+                ),
+            )
     if participants_limit > 0:
         with measure_workspace_stage("workspace_tournament_base"):
             participants, participants_total, participants_has_more = await tournament_participant_page(
@@ -8228,6 +8308,7 @@ async def _render_tournament_workspace(
                 db_session,
                 tournament=tournament,
                 can_manage=current_user_can_manage_bracket,
+                summary=compact_detail,
                 use_read_model_cache=use_read_model_cache,
             )
         else:
@@ -8293,6 +8374,7 @@ async def _render_tournament_workspace(
             current_user=current_user,
             current_user_active_commitment=active_commitment,
             participants=participants,
+            registration_preview=preview,
             participants_total=participants_total,
             participants_limit=participants_limit,
             participants_offset=participants_offset,
@@ -8329,7 +8411,7 @@ async def _render_tournament_workspace(
     with measure_workspace_stage("workspace_etag"):
         etag = _workspace_response_etag(
             workspace_response,
-            workspace_view=workspace_view,
+            workspace_view=validator_view,
             participants_limit=participants_limit,
             participants_offset=participants_offset,
             include_current_user=include_current_user,

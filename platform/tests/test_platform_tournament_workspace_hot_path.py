@@ -27,6 +27,108 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         tournament_routes._public_workspace_snapshot_cache.clear()
 
+    async def _check_registration_preview(self) -> None:
+        rows = [(f"user-{index}", f"avatar-{index}") for index in range(6)]
+        db = AsyncMock()
+        db.execute.return_value = SimpleNamespace(all=lambda: rows)
+        avatar = SimpleNamespace(status="ready", variants=[
+            SimpleNamespace(name="avatar-128", url="/small"),
+            SimpleNamespace(name="avatar-512", url="/large"),
+        ])
+        for participant, count in ((None, 5), ("user-5", 5), ("user-2", 6)):
+            with self.subTest(participant=participant), patch.object(
+                tournament_routes, "load_media_descriptors", return_value={"avatar-0": avatar},
+            ) as load:
+                preview = await tournament_routes.registration_preview(
+                    db, "cup", participant_user_id=participant,
+                )
+                self.assertEqual([p.user_id for p in preview], [row[0] for row in rows[:count]])
+                self.assertEqual(preview[0].model_dump(), {"user_id": "user-0", "avatar_url": "/small"})
+                self.assertIsNone(preview[1].avatar_url)
+                load.assert_awaited_once_with(db, tuple(row[1] for row in rows[:count]))
+                sql = str(db.execute.await_args.args[0].compile(
+                    dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True},
+                ))
+                self.assertIn("tournament_id = 'cup'", sql)
+                self.assertIn("status NOT IN ('withdrawn', 'disqualified')", sql)
+                self.assertIn("ORDER BY platform.tournament_participants.created_at, platform.tournament_participants.id", sql)
+                self.assertIn(f"LIMIT {6 if participant else 5}", sql)
+                self.assertLess(sql.index("LIMIT"), sql.index("LEFT OUTER JOIN"))
+                self.assertNotIn("contact", sql)
+
+    async def _check_selected_team(self) -> None:
+        tournament = SimpleNamespace(
+            id="cup", status="in_progress", visibility="invite_only", organizer_user_id="owner",
+            updated_at=datetime.now(timezone.utc), bracket_revision=2,
+        )
+        db = AsyncMock()
+        db.scalar.return_value = tournament
+        db.execute.side_effect = [
+            [("5", "Five", "captain", 123, 42, "team-row")],
+            [("team-row", "captain", "captain", "Oracle", 2, "player", None, "User", None)],
+            [],
+        ]
+
+        async def read(team, validator=None):
+            headers = [] if not validator else [(b"if-none-match", validator.encode())]
+            response = Response()
+            payload = await tournament_routes.get_tournament_bracket(
+                slug="cup", request=Request({"type": "http", "headers": headers}),
+                response=response, auth_session=None, db_session=db,
+                teams_view="full", team_id=team, invite_code="ABCDEFGHIJ",
+            )
+            return payload, response.headers.get("etag")
+
+        with (
+            patch.object(tournament_routes, "valid_invite_code_for_tournament", return_value=True) as invite,
+            patch.object(tournament_routes, "ensure_current_tournament_version") as version,
+            patch.object(tournament_routes, "read_model_read_or_build") as shared,
+        ):
+            payload, etag = await read("5")
+            self.assertEqual((payload.revision, payload.matches, payload.can_manage), (2, [], False))
+            self.assertEqual([t.id for t in payload.teams], ["5"])
+            self.assertIsNone(payload.teams[0].seed)
+            member = payload.teams[0].members[0]
+            self.assertEqual((member.handle, member.rank, member.is_captain), ("player", "Oracle", True))
+            version.assert_awaited_once_with(db, "cup", tournament_routes.tournament_state_version(tournament))
+            for view in ("summary", "full"):
+                self.assertNotEqual(etag, tournament_routes._representation_etag(
+                    "bracket", "cup", tournament.updated_at, 2, view,
+                ))
+            unchanged, _ = await read("5", etag)
+            self.assertEqual(unchanged.status_code, 304)
+            missing, other_etag = await read("6", etag)
+            self.assertNotEqual(etag, other_etag)
+            self.assertEqual(missing.teams, [])
+            invite.return_value = False
+            with self.assertRaises(HTTPException) as denied:
+                await read("5", etag)
+            self.assertEqual(denied.exception.status_code, 401)
+            shared.assert_not_awaited()
+        self.assertEqual(db.execute.await_count, 3)
+        for call, column, value in zip(db.execute.await_args_list, ("team_key", "team_id", "team_key"), ("5", "team-row", "6")):
+            statement, params = call.args
+            self.assertEqual(params, {"summary_tournament_id": "cup"})
+            sql = str(statement)
+            self.assertIn(f".{column} =", sql)
+            self.assertIn(value, statement.compile().params.values())
+            self.assertNotIn("tournament_matches", sql)
+            self.assertNotIn("contact", sql)
+
+    async def _check_compact_detail(self) -> None:
+        db = AsyncMock()
+        db.execute.return_value = [("5", "Five", "captain", 123, 42)]
+        cup = SimpleNamespace(id="cup", status="in_progress", bracket_revision=2)
+        detail = await tournament_routes.build_tournament_workspace_detail_bracket_response(
+            db, tournament=cup, can_manage=False, summary=True, use_read_model_cache=False,
+        )
+        self.assertEqual([(t.id, t.members) for t in detail.teams], [("5", [])])
+        self.assertEqual(detail.matches, [])
+        db.execute.assert_awaited_once()
+        sql = str(db.execute.await_args.args[0])
+        for table in ("player_profiles", "tournament_team_members", "tournament_matches"):
+            self.assertNotIn(table, sql)
+
     def _check_summary_encoding(self) -> None:
         for values, expected in (
             ([], "identity"),
@@ -186,6 +288,10 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             self._check_summary_compression()
         with self.subTest("manager graph and private conditional access"):
             await self._check_manager_summary_projection()
+        with self.subTest("scoped team projection checks current invite before 304"):
+            await self._check_selected_team()
+        with self.subTest("compact detail reads only team columns"):
+            await self._check_compact_detail()
 
     async def test_single_tournament_count_statement_uses_correlated_counts(self) -> None:
         statement = tournament_routes.tournament_with_counts_stmt()
@@ -1244,6 +1350,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.matches, [])
 
     async def test_explicit_missing_avatar_does_not_repeat_profile_lookup(self) -> None:
+        with self.subTest("registration preview batches ordered avatars and one local replacement"):
+            await self._check_registration_preview()
         db_session = AsyncMock()
         tournament = SimpleNamespace(
             organizer_user_id="organizer-1",

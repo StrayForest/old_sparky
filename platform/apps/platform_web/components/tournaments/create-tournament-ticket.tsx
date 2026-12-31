@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { CirclePlay, Clock, Users } from "lucide-react";
 import { CspImage } from "@/components/media/csp-image";
 import { PreparedMedia } from "@/components/media/prepared-media";
@@ -29,17 +29,39 @@ export const CreateTournamentTicket = memo(function CreateTournamentTicket({
   title, owner, avatarUrl, avatarMedia, coverUrl, rankCodes,
   serverNowMs, startsAt, registrationEnds, endsOn, teams, participants
 }: TicketProps) {
-  const { startsAtLabel, startTimeLabel } = tournamentDateLabels(startsAt, endsOn);
+  return <TournamentTicket preview title={title} owner={owner} avatarUrl={avatarUrl} avatarMedia={avatarMedia}
+    coverUrl={coverUrl} rankCodes={rankCodes} teams={teams} participants={participants}
+    {...tournamentDateLabels(startsAt, endsOn)}
+    timers={<TicketTimers serverNowMs={serverNowMs} registrationEnds={registrationEnds} startsAt={startsAt} />} />;
+});
+
+type TournamentTicketProps = Omit<TicketProps, "startsAt" | "registrationEnds" | "endsOn" | "serverNowMs"> & {
+  preview?: boolean;
+  coverMedia?: PlatformMediaDescriptor | null;
+  startsAtLabel: string;
+  startTimeLabel: string;
+  registered?: number;
+  formed?: boolean;
+  timers: ReactNode;
+};
+
+export function TournamentTicket({
+  title, owner, avatarUrl, avatarMedia, coverUrl, coverMedia, rankCodes,
+  startsAtLabel, startTimeLabel, teams, participants, timers, registered = 0, formed = false, preview = false
+}: TournamentTicketProps) {
+  const Heading = preview ? "h3" : "h2";
+  const unlimitedTeams = preview && teams === 8192;
   return (
     <div className="tk-preview">
-      <article className="tk-card" data-testid="tournament-card" aria-label={t("organizer.previewCard")}>
+      <article className="tk-card" data-testid={preview ? "tournament-card" : undefined} aria-label={preview ? t("organizer.previewCard") : undefined}>
         <div className="tk-cover cover-box">
-          <CspImage className="cover-preview-image" alt="" fill loading="eager" src={tournamentCoverAssetUrl(coverUrl)} />
-          <h3 className="tk-name">{title || t("create.title")}</h3>
-          <div className={endsOn > startsAt.slice(0, 10) ? "tk-when range" : "tk-when"}>
+          {preview ? <CspImage className="cover-preview-image" alt="" fill loading="eager" src={tournamentCoverAssetUrl(coverUrl)} />
+            : <PreparedMedia alt="" className="card-banner-media" descriptor={coverMedia}
+                fallbackUrl={tournamentCoverAssetUrl(coverUrl)} sizes="(max-width: 700px) 100vw, 520px" />}
+          <Heading className="tk-name">{title || t("create.title")}</Heading>
+          <div className={startsAtLabel.includes(" – ") ? "tk-when range" : "tk-when"}>
             <span className="tk-date">{startsAtLabel}</span>
-            <i aria-hidden="true" />
-            <span className="tk-start">{startTimeLabel}</span>
+            {startTimeLabel && <><i aria-hidden="true" /><span className="tk-start">{startTimeLabel}</span></>}
           </div>
         </div>
         <div className="tk-inner">
@@ -57,14 +79,14 @@ export const CreateTournamentTicket = memo(function CreateTournamentTicket({
               </span>
               <div><span className="tk-lbl">{t("common.organizer")}</span><b className="tk-handle" title={owner}>{owner}</b></div>
             </div>
-            <TicketTimers serverNowMs={serverNowMs} registrationEnds={registrationEnds} startsAt={startsAt} />
+            {timers}
           </div>
           <div>
             <div className="tk-rt"><Flourish />{t("organizer.allowedRanks")}<Flourish /></div>
             <div className={rankCodes.length === ranks.length ? "tk-badges" : "tk-badges subset"}>
               {!rankCodes.length && <span className="tk-empty">{t("create.emptyRanks")}</span>}
               {ranks.filter((rank) => rankCodes.includes(rank.code)).map(({ code, label }) => (
-                <CspImage key={code} alt={label} title={label} className="tk-gem" width={36} height={32}
+                <CspImage key={code} alt={label} title={label} className="tk-gem" loading={preview ? "eager" : "lazy"} width={36} height={32}
                   src={deadlockRankIconPath(code)} onError={(event) => {
                     if (event.currentTarget.getAttribute("src") !== deadlockRankPlaceholderPath) {
                       event.currentTarget.src = deadlockRankPlaceholderPath;
@@ -78,23 +100,23 @@ export const CreateTournamentTicket = memo(function CreateTournamentTicket({
         <div className="tk-inner tk-stub">
           <div className="tk-totals">
             <div className="tk-teams">
-              <span className="tk-lbl">{t("tournament.teamLimit")}</span>
-              <b data-testid="team-limit-value" className={teams === 8192 ? "no-cap" : undefined}>
-                <Users aria-hidden="true" size={16} />{teams === 8192 ? t("create.noLimit") : teams}
+              <span className="tk-lbl">{t(formed ? "tournament.teamsFormed" : "tournament.teamLimit")}</span>
+              <b data-testid="team-limit-value" className={unlimitedTeams ? "no-cap" : undefined}>
+                <Users aria-hidden="true" size={16} />{unlimitedTeams ? t("create.noLimit") : teams}
               </b>
             </div>
-            <div className="tk-registration">
+            <div className="tk-registration" data-testid={!preview && participants == null ? "participant-limit-unlimited" : undefined}>
               <div className="tk-regText"><span className="tk-lbl">{t("create.registered")}</span>
-                <b>0 <em>/</em> {participants?.toLocaleString("ru-RU") ?? "∞"}</b>
+                <b>{registered} <em>/</em> {preview ? participants?.toLocaleString("ru-RU") ?? "∞" : participants ?? "∞"}</b>
               </div>
-              <progress aria-label={t("create.capacity")} value={0} max={participants ?? 999_999_999} />
+              <progress aria-label={t("create.capacity")} value={participants ? registered : 0} max={participants ?? 999_999_999} />
             </div>
           </div>
         </div>
       </article>
     </div>
   );
-});
+}
 
 function Flourish() {
   return (
