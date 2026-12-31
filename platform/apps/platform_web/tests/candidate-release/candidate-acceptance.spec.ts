@@ -158,9 +158,16 @@ type CandidateLifecycleFailures = {
   policy_failure_count: number;
   close_failure_count: number;
 };
-type CandidateInviteFlightWaitResult =
-  | { kind: "response"; response: Response }
-  | { kind: "request_failed" | "timeout" | "cancelled" };
+type CandidateInviteFlightFailure =
+  | "headers_timeout"
+  | "request_failed_before_headers"
+  | "request_failed_after_headers"
+  | "http_non_200"
+  | "finish_non_null"
+  | "finish_rejected"
+  | "finish_timeout"
+  | "cancelled";
+type CandidateInviteFlightOutcome = "completed" | CandidateInviteFlightFailure;
 
 /* eslint @typescript-eslint/no-require-imports: "off" -- shared with the CommonJS reporter contract. */
 const candidateLifecycle = require("./candidate-qa-reporter.cjs") as {
@@ -179,8 +186,7 @@ const candidateInviteFlight = require("./candidate-qa-reporter.cjs") as {
   waitForCandidateInviteFlight: (
     page: Page,
     expected: { origin: string; pathname: string; inviteCode: string },
-  ) => { promise: Promise<CandidateInviteFlightWaitResult>; cancel: () => void };
-  candidateInviteFlightResponseCompleted: (response: Response) => Promise<boolean>;
+  ) => { promise: Promise<CandidateInviteFlightOutcome>; cancel: () => CandidateInviteFlightOutcome };
 };
 const candidateAdminDenial = require("./candidate-qa-reporter.cjs") as {
   isApprovedSameOriginBundledGameAssetRedirect: (input: {
@@ -691,6 +697,7 @@ type CandidateWorkflowApiTrace = {
   stage: CandidateWorkflowApiStage;
   expectedStatus: number | "unavailable";
   actualStatus: number | "unavailable";
+  inviteFlightFailure?: CandidateInviteFlightFailure;
 };
 
 type CandidateProfileDiagnosticValue = number | "unavailable";
@@ -741,6 +748,7 @@ type CandidateWorkflowCheckpointDiagnostic = {
   expected_status: number | "unavailable";
   actual_status: number | "unavailable";
   error_class: CandidateWorkflowErrorClass;
+  invite_flight?: CandidateInviteFlightFailure;
 };
 
 type CandidateAdminDenialResponseEntry = {
@@ -2373,6 +2381,7 @@ function emitCandidateWorkflowCheckpointDiagnostic(
       expected_status: trace.expectedStatus,
       actual_status: trace.actualStatus,
       error_class: candidateWorkflowErrorClass(error),
+      invite_flight: trace.inviteFlightFailure,
     };
     console.info("[candidate-workflow-checkpoint-diagnostic] ", JSON.stringify(payload));
   } catch {
@@ -4645,11 +4654,16 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     }
     workflowCheckpoint = "registration_ui";
     await withCandidatePageDeparture(playerPage, "navigation", () => playerPage.goto("/tournaments"), "registration_ui");
-    // The invite field exists in server HTML. Let the client start and finish
-    // list-page RSC requests before the code triggers router.push.
+    // The server renders the invite input editable. Its sibling search filter
+    // is enabled only after mount. Drain focus-related work before router.push.
     await expect(playerPage.locator('next-route-announcer[name="next-route-announcer"] #__next-route-announcer__[role="alert"]')).toHaveCount(1);
     await expect.poll(() => playerPage.evaluate(() => document.visibilityState)).toBe("visible");
-    await expect(playerPage.getByLabel("Код приглашения")).toBeEditable();
+    await expect(playerPage.getByTestId("tournament-search-filter")).toBeEnabled();
+    const inviteInput = playerPage.getByLabel("Код приглашения");
+    await expect(inviteInput).toBeVisible();
+    await expect(inviteInput).toBeEditable();
+    await inviteInput.focus();
+    await expect(inviteInput).toBeFocused();
     await settleCandidatePendingRscFetchesBeforeNavigation(playerPage, true, "tournament_list_navigation");
     const normalizedInviteCode = invite.code.trim().toUpperCase();
     const inviteTargetPath = `/tournaments/${encodeURIComponent(slug)}`;
@@ -4660,20 +4674,18 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     });
     try {
       await withCandidatePageDeparture(playerPage, "navigation", async () => {
-        await playerPage.getByLabel("Код приглашения").fill(invite.code);
+        await inviteInput.fill(invite.code);
         await expect(playerPage).toHaveURL(`${origin}${inviteTargetPath}?invite_code=${encodeURIComponent(normalizedInviteCode)}`);
       }, "registration_ui");
-      const inviteFlightResult = await inviteFlightWaiter.promise;
-      if (inviteFlightResult.kind !== "response") {
-        throw new Error("Candidate invite route transition did not complete successfully.");
-      }
       expect(
-        await candidateInviteFlight.candidateInviteFlightResponseCompleted(inviteFlightResult.response),
+        await inviteFlightWaiter.promise,
         "Candidate invite route response must return HTTP 200 and finish.",
-      ).toBe(true);
+      ).toBe("completed");
       await expect(playerPage.getByRole("button", { name: "Зарегистрироваться" })).toBeVisible();
     } finally {
-      inviteFlightWaiter.cancel();
+      // Preserve a settled failure even if the exact URL assertion failed first.
+      const outcome = inviteFlightWaiter.cancel();
+      if (outcome !== "completed") workflowApiTrace.inviteFlightFailure = outcome;
     }
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
     if (!usesLegacyTournamentUI) {

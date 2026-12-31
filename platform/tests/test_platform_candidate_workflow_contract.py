@@ -2058,21 +2058,26 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         )[0]
         self.assertLess(
             invite_navigation.index("waitForCandidateInviteFlight"),
-            invite_navigation.index('.getByLabel("Код приглашения").fill(invite.code)'),
+            invite_navigation.index("await inviteInput.fill(invite.code)"),
         )
         self.assertIn("pathname: inviteTargetPath", invite_navigation)
         self.assertIn("inviteCode: normalizedInviteCode", invite_navigation)
-        self.assertIn("candidateInviteFlightResponseCompleted", invite_navigation)
-        self.assertIn("finally {\n      inviteFlightWaiter.cancel();", invite_navigation)
+        self.assertIn("await expect(playerPage).toHaveURL(", invite_navigation)
+        self.assertIn(').toBe("completed");', invite_navigation)
+        self.assertIn("const outcome = inviteFlightWaiter.cancel();", invite_navigation.split("finally {", 1)[1])
         self.assertLess(
-            invite_navigation.index("candidateInviteFlightResponseCompleted"),
+            invite_navigation.index("await inviteFlightWaiter.promise"),
             invite_navigation.index('.getByRole("button", { name: "Зарегистрироваться" }).click()'),
         )
+        self.assertIn("response.request() !== trackedRequest", candidate_reporter)
+        self.assertIn("response.status() !== 200", candidate_reporter)
+        self.assertIn("const finished = await response.finished();", candidate_reporter)
+        self.assertIn('finished === null ? "completed" : "finish_non_null"', candidate_reporter)
         self.assertIn('headers.rsc === "1"', candidate_reporter)
         self.assertIn('"next-router-prefetch"', candidate_reporter)
         self.assertIn('"next-router-segment-prefetch"', candidate_reporter)
         self.assertIn("candidateInviteFlightWaiterContract()", candidate_reporter_contract)
-        self.assertIn('headers: () => ({}),', candidate_reporter_contract)
+        self.assertIn('request({ headers: () => ({}) })', candidate_reporter_contract)
         self.assertIn("new Promise(() => undefined)", candidate_reporter_contract)
         self.assertLess(user_workflow.index("try {"), user_workflow.index("const sessions = loadSessions();"))
         self.assertIn("workflowApiTraceByContext.set(context, workflowApiTrace);", user_workflow)

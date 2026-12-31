@@ -601,6 +601,17 @@ const WORKFLOW_CHECKPOINT_DIAGNOSTIC_KEYS = new Set([
   "actual_status",
   "error_class",
 ]);
+const WORKFLOW_INVITE_DIAGNOSTIC_KEYS = new Set([...WORKFLOW_CHECKPOINT_DIAGNOSTIC_KEYS, "invite_flight"]);
+const INVITE_FLIGHT_FAILURES = new Set([
+  "headers_timeout",
+  "request_failed_before_headers",
+  "request_failed_after_headers",
+  "http_non_200",
+  "finish_non_null",
+  "finish_rejected",
+  "finish_timeout",
+  "cancelled",
+]);
 const WORKFLOW_CHECKPOINTS = new Set([
   "setup_sessions",
   "setup_contexts",
@@ -1412,7 +1423,11 @@ function safeWorkflowCheckpointDiagnostic(line, identity) {
   } catch {
     return null;
   }
-  if (!exactKeys(payload, WORKFLOW_CHECKPOINT_DIAGNOSTIC_KEYS)
+  const inviteFailure = exactKeys(payload, WORKFLOW_INVITE_DIAGNOSTIC_KEYS)
+    && payload.checkpoint === "registration_ui"
+    && payload.api_operation === "none"
+    && INVITE_FLIGHT_FAILURES.has(payload.invite_flight);
+  if ((!inviteFailure && !exactKeys(payload, WORKFLOW_CHECKPOINT_DIAGNOSTIC_KEYS))
     || payload.project !== "desktop-chromium"
     || payload.journey !== "candidate:user-workflow"
     || identity.id !== `${payload.journey}@${payload.project}`
@@ -1435,7 +1450,8 @@ function safeWorkflowCheckpointDiagnostic(line, identity) {
     + ` project=desktop-chromium checkpoint=${payload.checkpoint}`
     + ` api_operation=${payload.api_operation} api_stage=${payload.api_stage}`
     + ` expected_status=${payload.expected_status} actual_status=${payload.actual_status}`
-    + ` error_class=${payload.error_class}\n`;
+    + ` error_class=${payload.error_class}`
+    + (inviteFailure ? ` invite_flight=${payload.invite_flight}\n` : "\n");
 }
 
 function safeWorkflowCleanupDiagnostic(line, identity) {
@@ -2247,64 +2263,60 @@ function isCandidateInviteFlightRequest(request, page, expected) {
   }
 }
 
-function waitForCandidateInviteFlight(page, expected, timeoutMs = CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
+function waitForCandidateInviteFlight(page, expected, timeoutMs = CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS, timers = globalThis) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
     throw new TypeError("Candidate invite Flight wait timeout is invalid.");
   }
   let resolveResult;
-  let settled = false;
+  let outcome;
+  let trackedRequest;
+  let receivedHeaders = false;
   let timer;
   const promise = new Promise((resolve) => { resolveResult = resolve; });
-  const cleanup = () => {
-    if (timer !== undefined) clearTimeout(timer);
+  const finish = (result) => {
+    if (outcome !== undefined) return outcome;
+    outcome = result;
+    timers.clearTimeout(timer);
+    try { page.off("request", onRequest); } catch { /* detached pages still release the wait */ }
     try { page.off("response", onResponse); } catch { /* detached pages still release the wait */ }
     try { page.off("requestfailed", onRequestFailed); } catch { /* detached pages still release the wait */ }
+    resolveResult(outcome);
+    return outcome;
   };
-  const finish = (result) => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    resolveResult(result);
+  // A second router request can have the same URL. Only the first matching
+  // request can supply headers, completion or a terminal failure for this wait.
+  const onRequest = (request) => {
+    if (!trackedRequest && isCandidateInviteFlightRequest(request, page, expected)) trackedRequest = request;
   };
-  const onResponse = (response) => {
-    if (!isCandidateInviteFlightRequest(response.request(), page, expected)) return;
-    finish({ kind: "response", response });
+  const onResponse = async (response) => {
+    if (outcome !== undefined || receivedHeaders || !trackedRequest || response.request() !== trackedRequest) return;
+    receivedHeaders = true;
+    if (response.status() !== 200) {
+      finish("http_non_200");
+      return;
+    }
+    timers.clearTimeout(timer);
+    timer = timers.setTimeout(() => finish("finish_timeout"), timeoutMs);
+    try {
+      const finished = await response.finished();
+      finish(finished === null ? "completed" : "finish_non_null");
+    } catch {
+      finish("finish_rejected");
+    }
   };
   const onRequestFailed = (request) => {
-    if (!isCandidateInviteFlightRequest(request, page, expected)) return;
-    finish({ kind: "request_failed" });
+    if (trackedRequest && request === trackedRequest) {
+      finish(receivedHeaders ? "request_failed_after_headers" : "request_failed_before_headers");
+    }
   };
+  page.on("request", onRequest);
   page.on("response", onResponse);
   page.on("requestfailed", onRequestFailed);
-  timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
+  timer = timers.setTimeout(() => finish("headers_timeout"), timeoutMs);
   return {
     promise,
-    cancel: () => finish({ kind: "cancelled" }),
+    cancel: () => finish("cancelled"),
   };
-}
-
-async function candidateInviteFlightResponseCompleted(response, timeoutMs = CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CANDIDATE_INVITE_FLIGHT_TIMEOUT_MS) {
-    return false;
-  }
-  let timer;
-  try {
-    if (response.status() !== 200) return false;
-    const finished = await Promise.race([
-      Promise.resolve().then(() => response.finished()).then(
-        (value) => ({ kind: "finished", value }),
-        () => ({ kind: "failed" }),
-      ),
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
-      }),
-    ]);
-    return finished.kind === "finished" && finished.value === null;
-  } catch {
-    return false;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 function errorChains(result) {
@@ -3044,6 +3056,5 @@ class CandidateQaReporter {
 CandidateQaReporter.settleCandidateLifecycle = settleCandidateLifecycle;
 CandidateQaReporter.createCandidateRequestCancellationTracker = createCandidateRequestCancellationTracker;
 CandidateQaReporter.waitForCandidateInviteFlight = waitForCandidateInviteFlight;
-CandidateQaReporter.candidateInviteFlightResponseCompleted = candidateInviteFlightResponseCompleted;
 CandidateQaReporter.isApprovedSameOriginBundledGameAssetRedirect = isApprovedSameOriginBundledGameAssetRedirect;
 module.exports = CandidateQaReporter;

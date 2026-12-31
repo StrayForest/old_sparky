@@ -3848,6 +3848,35 @@ const workflowPass = workflowCheckpointReport("passed");
 assert.equal(workflowPass.status, "passed");
 assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint-safe/u);
 
+const inviteCheckpoint = workflowCheckpointPayload({
+  checkpoint: "registration_ui",
+  api_operation: "none",
+  api_stage: "none",
+  expected_status: "unavailable",
+  actual_status: "unavailable",
+  invite_flight: "request_failed_after_headers",
+});
+for (const outcome of [
+  "headers_timeout", "request_failed_before_headers", "request_failed_after_headers", "http_non_200",
+  "finish_non_null", "finish_rejected", "finish_timeout", "cancelled",
+]) {
+  workflowCheckpointReport("failed", [workflowCheckpointEvent({ ...inviteCheckpoint, invite_flight: outcome })]);
+  assert.ok(reporterOutput.includes(` invite_flight=${outcome}\n`));
+}
+workflowCheckpointReport("passed", [workflowCheckpointEvent(inviteCheckpoint)]);
+assert.doesNotMatch(reporterOutput, /invite_flight/u);
+for (const invalid of [
+  { ...inviteCheckpoint, checkpoint: "profile_edit" },
+  { ...inviteCheckpoint, invite_flight: "completed" },
+  { ...inviteCheckpoint, invite_flight: "https://private.invalid/?invite_code=PRIVATE_WORKFLOW_MARKER" },
+  { ...inviteCheckpoint, message: "PRIVATE_WORKFLOW_MARKER" },
+  workflowCheckpointPayload({ checkpoint: "registration_ui", invite_flight: "finish_timeout" }),
+]) {
+  const report = workflowCheckpointReport("failed", [workflowCheckpointEvent(invalid)]);
+  assert.doesNotMatch(reporterOutput, /candidate-workflow-checkpoint|invite_flight|PRIVATE_WORKFLOW_MARKER/u);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_WORKFLOW_MARKER|private\.invalid/u);
+}
+
 const invalidWorkflowCheckpoint = (mutate) => {
   const payload = structuredClone(workflowCheckpointPayload());
   mutate(payload);
@@ -6021,7 +6050,12 @@ async function lifecycleCleanupHelperContract() {
 const inviteReadinessSteps = [
   homeHydrationCheck.replace("page.locator", "playerPage.locator"),
   'await expect.poll(() => playerPage.evaluate(() => document.visibilityState)).toBe("visible");',
-  'await expect(playerPage.getByLabel("Код приглашения")).toBeEditable();',
+  'await expect(playerPage.getByTestId("tournament-search-filter")).toBeEnabled();',
+  'const inviteInput = playerPage.getByLabel("Код приглашения");',
+  "await expect(inviteInput).toBeVisible();",
+  "await expect(inviteInput).toBeEditable();",
+  "await inviteInput.focus();",
+  "await expect(inviteInput).toBeFocused();",
   'await settleCandidatePendingRscFetchesBeforeNavigation(playerPage, true, "tournament_list_navigation");',
 ];
 function hasCandidateInviteReadiness(source) {
@@ -6066,55 +6100,113 @@ async function candidateInviteFlightWaiterContract() {
     finished: async () => null,
     ...overrides,
   });
-  const initialResponseListeners = page.listenerCount("response");
-  const initialFailureListeners = page.listenerCount("requestfailed");
+  const active = new Set();
+  const timers = {
+    setTimeout(callback, ms) {
+      assert.equal(ms, 15_000);
+      active.add(callback);
+      return callback;
+    },
+    clearTimeout(callback) { active.delete(callback); },
+  };
+  const onlyTimer = () => {
+    assert.equal(active.size, 1);
+    return [...active][0];
+  };
+  const events = ["request", "response", "requestfailed"];
+  const listeners = () => events.map((event) => page.listenerCount(event));
+  const initial = listeners();
+  const begin = () => {
+    const waiter = Reporter.waitForCandidateInviteFlight(page, expected, undefined, timers);
+    assert.deepEqual(listeners(), initial.map((count) => count + 1));
+    return waiter;
+  };
+  const assertOutcome = async (waiter, outcome) => {
+    // Let the finished() continuation settle. An unresolved promise must fail
+    // this fixture even when the fake clock has no Node handles left.
+    await Promise.resolve();
+    assert.equal(await Promise.race([waiter.promise, Promise.resolve("unsettled")]), outcome);
+    assert.deepEqual(listeners(), initial);
+    assert.equal(active.size, 0);
+    assert.equal(waiter.cancel(), outcome);
+  };
 
-  const delayedWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 1_000);
-  const prefetched = request({
-    headers: () => ({ rsc: "1", "next-router-prefetch": "1" }),
-  });
-  const segmentPrefetched = request({
-    headers: () => ({ rsc: "1", "next-router-segment-prefetch": "1" }),
-  });
-  const nonFlightFetch = request({
-    headers: () => ({}),
-  });
-  page.emit("response", response(prefetched));
-  page.emit("response", response(segmentPrefetched));
-  page.emit("response", response(nonFlightFetch));
-  assert.equal(page.listenerCount("response"), initialResponseListeners + 1);
-  setTimeout(() => page.emit("response", response(request(), {
-    finished: () => new Promise((resolve) => setTimeout(() => resolve(null), 10)),
-  })), 5);
-  const delayedResult = await delayedWaiter.promise;
-  assert.equal(delayedResult.kind, "response");
-  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(delayedResult.response), true);
-  delayedWaiter.cancel();
-  assert.equal(page.listenerCount("response"), initialResponseListeners);
-  assert.equal(page.listenerCount("requestfailed"), initialFailureListeners);
+  const delayed = begin();
+  const headersDeadline = onlyTimer();
+  for (const unrelated of [
+    request({ headers: () => ({ rsc: "1", "next-router-prefetch": "1" }) }),
+    request({ headers: () => ({ rsc: "1", "next-router-segment-prefetch": "1" }) }),
+    request({ headers: () => ({}) }),
+    request({ frame: () => ({}) }),
+    request({ method: () => "POST" }),
+    request({ url: () => "https://candidate.example/tournaments/fixture-slug?invite_code=OTHER" }),
+  ]) {
+    page.emit("request", unrelated);
+    page.emit("response", response(unrelated));
+    page.emit("requestfailed", unrelated);
+  }
+  const first = request();
+  const duplicate = request();
+  page.emit("request", first);
+  page.emit("request", duplicate);
+  page.emit("response", response(duplicate));
+  page.emit("requestfailed", duplicate);
+  assert.equal(onlyTimer(), headersDeadline);
+  const completion = Promise.withResolvers();
+  page.emit("response", response(first, { finished: () => completion.promise }));
+  const finishDeadline = onlyTimer();
+  assert.notEqual(finishDeadline, headersDeadline);
+  page.emit("response", response(first, { status: () => 503 }));
+  page.emit("requestfailed", duplicate);
+  await Promise.resolve();
+  assert.equal(onlyTimer(), finishDeadline);
+  completion.resolve(null);
+  await assertOutcome(delayed, "completed");
 
-  const failedWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 1_000);
-  setTimeout(() => page.emit("requestfailed", request()), 1);
-  assert.deepEqual(await failedWaiter.promise, { kind: "request_failed" });
+  const before = begin();
+  page.emit("request", first);
+  page.emit("requestfailed", first);
+  page.emit("response", response(duplicate));
+  await assertOutcome(before, "request_failed_before_headers");
 
-  const timeoutWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 5);
-  assert.deepEqual(await timeoutWaiter.promise, { kind: "timeout" });
+  const after = begin();
+  const lateSuccess = Promise.withResolvers();
+  page.emit("request", first);
+  page.emit("response", response(first, { finished: () => lateSuccess.promise }));
+  page.emit("request", duplicate);
+  page.emit("response", response(duplicate));
+  page.emit("requestfailed", first);
+  lateSuccess.resolve(null);
+  await assertOutcome(after, "request_failed_after_headers");
 
-  const cancelledWaiter = Reporter.waitForCandidateInviteFlight(page, expected, 1_000);
-  cancelledWaiter.cancel();
-  assert.deepEqual(await cancelledWaiter.promise, { kind: "cancelled" });
-  assert.equal(page.listenerCount("response"), initialResponseListeners);
-  assert.equal(page.listenerCount("requestfailed"), initialFailureListeners);
+  for (const [outcome, overrides] of [
+    ["http_non_200", { status: () => 503 }],
+    ["finish_non_null", { finished: async () => new Error("PRIVATE_WORKFLOW_MARKER") }],
+    ["finish_non_null", { finished: async () => undefined }],
+    ["finish_rejected", { finished: async () => { throw new Error("PRIVATE_WORKFLOW_MARKER"); } }],
+    ["finish_timeout", { finished: () => new Promise(() => undefined) }],
+  ]) {
+    const waiter = begin();
+    page.emit("request", first);
+    page.emit("response", response(first, overrides));
+    if (outcome === "finish_timeout") onlyTimer()();
+    await assertOutcome(waiter, outcome);
+  }
 
-  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(response(request(), {
-    status: () => 503,
-  })), false);
-  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(response(request(), {
-    finished: async () => new Error("private synthetic failure"),
-  })), false);
-  assert.equal(await Reporter.candidateInviteFlightResponseCompleted(response(request(), {
-    finished: () => new Promise(() => undefined),
-  }), 5), false);
+  const timeout = begin();
+  page.emit("request", first);
+  onlyTimer()();
+  await assertOutcome(timeout, "headers_timeout");
+
+  const cancelled = begin();
+  const lateFailure = Promise.withResolvers();
+  page.emit("request", first);
+  page.emit("response", response(first, { finished: () => lateFailure.promise }));
+  cancelled.cancel();
+  page.emit("response", response(first));
+  page.emit("requestfailed", first);
+  lateFailure.reject(new Error("PRIVATE_WORKFLOW_MARKER"));
+  await assertOutcome(cancelled, "cancelled");
 }
 
 Promise.all([
