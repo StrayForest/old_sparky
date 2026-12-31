@@ -115,6 +115,12 @@ test("completion shows both rosters and ordered turns, with one return to setup 
   assert.doesNotMatch(coreSource, /encodeResult|decodeResult|makeResultPayload/u);
 });
 
+test("the final recap reserves portrait columns for incomplete and short rows", () => {
+  assert.match(stylesSource, /\.recap \{[^}]*display: grid;[^}]*grid-template-columns: repeat\(auto-fill,/u);
+  assert.match(stylesSource, /\.recap \{[^}]*grid-template-columns: repeat\(6, minmax\(0, 1fr\)\)/u);
+  assert.doesNotMatch(stylesSource, /\.recap li \{[^}]*\bflex\s*:/u);
+});
+
 test("desktop and portrait share a stable confirmation button, hero search and unscaled portraits", () => {
   assert.equal(activeSource.match(/renderActionBar\(/gu).length, 1);
   assert.match(activeSource, /type="search"/u);
