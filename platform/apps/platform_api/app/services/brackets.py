@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, false, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from python_packages.platform_domain.tournaments import (
     TournamentWorkflowError,
     bracket_round_count,
+    ensure_match_schedule_allowed,
     match_title_for_round,
     strength_seed_team_ids,
 )
@@ -106,6 +108,94 @@ def ensure_expected_revision(
 def advance_revision(tournament: Tournament) -> int:
     tournament.bracket_revision = int(tournament.bracket_revision or 0) + 1
     return tournament.bracket_revision
+
+
+async def validate_schedule_change(
+    db_session: AsyncSession,
+    *,
+    tournament_id: str,
+    match_ids: set[str],
+    source_ids: set[str],
+    scheduled_at: datetime | None,
+    now: datetime,
+) -> None:
+    """All affected matches receive one time. Check their immediate neighbors together."""
+    if scheduled_at is None:
+        return
+    rows = (await db_session.execute(
+        select(TournamentMatch.id, TournamentMatch.scheduled_at).where(
+            TournamentMatch.tournament_id == tournament_id,
+            TournamentMatch.scheduled_at.is_not(None),
+            or_(
+                TournamentMatch.id.in_(source_ids),
+                TournamentMatch.home_source_match_id.in_(match_ids),
+                TournamentMatch.away_source_match_id.in_(match_ids),
+            ),
+        )
+    )).all()
+    ensure_match_schedule_allowed(
+        scheduled_at=scheduled_at,
+        now=now,
+        source_scheduled_at=[row.scheduled_at for row in rows if row.id in source_ids],
+        dependent_scheduled_at=[row.scheduled_at for row in rows if row.id not in source_ids],
+    )
+
+
+async def schedule_round(
+    db_session: AsyncSession,
+    *,
+    tournament_id: str,
+    round_number: int,
+    scheduled_at: datetime | None,
+    keep_overrides: bool,
+    now: datetime,
+) -> int:
+    """Set one round default under the tournament lock and preserve explicit exceptions."""
+    target = (
+        TournamentMatch.tournament_id == tournament_id,
+        TournamentMatch.round_number == round_number,
+    )
+    # A previous application can write scheduled_at without an override flag.
+    # Keep an explicit override even if a later round time happens to match it.
+    keep = (
+        or_(
+            TournamentMatch.schedule_override,
+            TournamentMatch.scheduled_at.is_distinct_from(TournamentMatch.round_scheduled_at),
+        )
+        if keep_overrides else false()
+    )
+    rows = (await db_session.execute(
+        select(
+            TournamentMatch.id,
+            TournamentMatch.home_source_match_id,
+            TournamentMatch.away_source_match_id,
+            keep,
+        ).where(*target).order_by(TournamentMatch.sequence_number).with_for_update()
+    )).all()
+    if not rows:
+        return 0
+    await validate_schedule_change(
+        db_session,
+        tournament_id=tournament_id,
+        match_ids={match_id for match_id, _, _, preserve in rows if not preserve},
+        source_ids={
+            source for _, home, away, preserve in rows if not preserve
+            for source in (home, away) if source is not None
+        },
+        scheduled_at=scheduled_at,
+        now=now,
+    )
+    await db_session.execute(
+        update(TournamentMatch)
+        .where(*target)
+        .values(
+            round_scheduled_at=scheduled_at,
+            schedule_override=keep,
+            scheduled_at=case((keep, TournamentMatch.scheduled_at), else_=scheduled_at),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return len(rows)
 
 
 async def create_full_bracket_graph(

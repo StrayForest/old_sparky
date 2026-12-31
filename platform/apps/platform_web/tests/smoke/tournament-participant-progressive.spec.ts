@@ -307,9 +307,10 @@ test("tournament detail refetches after the authenticated session changes", asyn
   await expectWorkspaceRequests(
     page,
     [expectedWorkspace, expectedWorkspace],
-    page.getByRole("button", { name: "Подтвердить участие" }),
+    page.getByRole("heading", { name: "Вы не регистрировались" }),
     { previousGeneration: sessionLifecycleGeneration }
   );
+  await expect(readyButton).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 });
 
@@ -328,6 +329,7 @@ test("registered detail uses compact workspace state and ready vote avoids full 
 
   const response = await page.goto(`/tournaments/${readyTournamentSlug}`);
   expect(response?.status()).toBe(200);
+  await page.getByTestId("stage-0").click();
   const cancelButton = page.getByRole("button", { name: "Отменить регистрацию" });
   await expect(cancelButton).toBeVisible();
   await expectWorkspaceRequest(page, {
@@ -337,6 +339,7 @@ test("registered detail uses compact workspace state and ready vote avoids full 
     workspaceView: "detail",
     includeCurrentUser: false
   }, cancelButton);
+  await page.getByTestId("stage-1").click();
   await expect(page.getByRole("button", { name: "Подтвердить участие" })).toBeEnabled();
   await expect.poll(() => authBootstrapRequests).toBe(1);
 
@@ -382,6 +385,7 @@ test("active private members use the exact query-free bracket route", async ({ p
     `/tournaments/${privateBearerSlug}?invite_code=${privateBearerCode}`
   );
   expect(detailResponse?.status()).toBe(200);
+  await page.getByTestId("stage-0").click();
   const registrationButton = page.getByRole("button", { name: "Отменить регистрацию" });
   await expect(registrationButton).toBeVisible();
   await expect.poll(() => safeBearerWorkspaceSnapshot()).toEqual([{
@@ -392,16 +396,16 @@ test("active private members use the exact query-free bracket route", async ({ p
   await expect.poll(() => safeBearerStatusSnapshot()).toEqual([{ inviteCodePresented: true, status: 200 }]);
   await waitForWorkspaceQuiescence(page, registrationButton);
 
-  const bracketLink = page.locator("a.bracket-open-link");
+  const bracketLink = page.getByRole("tab", { name: "Сетка" });
   await expect(bracketLink).toBeVisible();
   await expect(bracketLink).toHaveAttribute("href", memberBracketPath);
   await expect(bracketLink).not.toHaveAttribute("aria-disabled", "true");
   await bracketLink.click();
   await expect(page).toHaveURL(`${webBaseUrl}${memberBracketPath}`);
   await expect(page.getByTestId("bracket-match")).toHaveCount(1);
-  await expect(page.getByTestId("bracket-team-name")).toHaveText(["Alpha1000.0", "Beta975.0"]);
+  await expect(page.getByTestId("bracket-team-name")).toHaveText(["Alpha", "Beta"]);
   await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
-  await expect(page.locator("[data-testid='bracket-match'] button")).toHaveCount(0);
+  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
   await expect.poll(() => safeBearerWorkspaceSnapshot()).toEqual([
     {
       slug: privateBearerSlug,
@@ -495,12 +499,15 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
   expect(detailResponse?.status()).toBe(200);
   await expect(page.getByTestId("tournament-read-only-registration")).toBeVisible();
   await expect(page.getByTestId("tournament-read-only-workflow")).toBeVisible();
-  await expect(page.getByTestId("registration-steps").getByRole("button")).toHaveCount(0);
+  for (const stage of ["stage-0", "stage-1"]) {
+    await page.getByTestId(stage).click();
+    await expect(page.locator("#stage-detail").getByRole("button")).toHaveCount(0);
+  }
   await expect(page.getByRole("button", { name: "Зарегистрироваться" })).toHaveCount(0);
   await expect(page.locator("main a[href^='/profile']")).toHaveCount(0);
   await waitForWorkspaceQuiescence(page, page.getByTestId("tournament-read-only-registration"));
 
-  const bracketLink = page.locator("a.bracket-open-link");
+  const bracketLink = page.getByRole("tab", { name: "Сетка" });
   await expect(bracketLink).toHaveAttribute("href", bracketPath);
   await expectBearerWorkspaceRequests(page, [{
     slug: privateBearerSlug,
@@ -512,7 +519,7 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
   await expect(page).toHaveURL(`${webBaseUrl}${bracketPath}`);
   await expect(page.getByTestId("bracket-match")).toHaveCount(1);
   await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
-  await expect(page.locator("[data-testid='bracket-match'] button")).toHaveCount(0);
+  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
   await expect(page.locator("main a[href^='/profile']")).toHaveCount(0);
   await expectBearerWorkspaceRequests(page, [
     {
@@ -640,15 +647,18 @@ test("inactive retained bearer is visibly read-only without join, profile, or wo
   await expect(page.getByTestId("tournament-read-only-registration")).toBeVisible();
   await expect(page.getByTestId("tournament-read-only-workflow")).toBeVisible();
   await expect(page.getByText("Доступ только для просмотра", { exact: true })).toBeVisible();
-  await expect(page.getByTestId("registration-steps").getByRole("button")).toHaveCount(0);
+  for (const stage of ["stage-0", "stage-1"]) {
+    await page.getByTestId(stage).click();
+    await expect(page.locator("#stage-detail").getByRole("button")).toHaveCount(0);
+  }
   await expect(page.getByRole("button", { name: "Зарегистрироваться" })).toHaveCount(0);
   await expect(page.locator("main a[href^='/profile']")).toHaveCount(0);
 
-  await page.locator("a.bracket-open-link").click();
+  await page.getByRole("tab", { name: "Сетка" }).click();
   await expect(page).toHaveURL(`${webBaseUrl}/tournaments/${privateBearerSlug}/bracket?invite_code=${privateBearerCode}`);
   await expect(page.getByTestId("bracket-match")).toHaveCount(1);
   await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
-  await expect(page.locator("[data-testid='bracket-match'] button")).toHaveCount(0);
+  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
   await expect(page.locator("main a[href^='/profile']")).toHaveCount(0);
   expect(inviteClaimRequests).toBe(0);
   expect(apiRequests.join("\n")).not.toContain(privateBearerCode);

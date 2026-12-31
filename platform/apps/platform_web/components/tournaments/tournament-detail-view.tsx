@@ -1,215 +1,287 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
-import { ArrowLeft, Crown, ExternalLink, Info, RefreshCw, Users } from "lucide-react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { BookText, CalendarDays, ChevronRight, CircleCheck, CircleX, Clock, Eye, Info, Layers, LayoutGrid, ShieldCheck, Swords, Trophy, Users, Workflow } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import type { ReactNode } from "react";
-import { TournamentCard } from "@/components/tournaments/tournament-card";
-import { TournamentRegistrationActions } from "@/components/tournaments/tournament-registration-actions";
-import { currentReadyCheckRound } from "@/components/ready-check/ready-check-timer";
-import { useI18n } from "@/components/i18n-provider";
-import { CspImage } from "@/components/media/csp-image";
-import { deadlockRankIconPath, deadlockRankPlaceholderPath } from "@/lib/deadlock";
-import { isActiveParticipantStatus } from "@/lib/tournament-model";
 import { CopyButton } from "@/components/editor/copy-button";
-import type { Registration, Team, TournamentDetail } from "@/lib/types";
+import { useI18n } from "@/components/i18n-provider";
+import { RouteLoadingPanel } from "@/components/layout/loading-shells";
+import { CspImage } from "@/components/media/csp-image";
+import { PreparedMedia } from "@/components/media/prepared-media";
+import { deadlockRankIconPath } from "@/lib/deadlock";
+import { translate as t } from "@/lib/i18n";
+import { isActiveParticipantStatus, participantLimit, ranks } from "@/lib/tournament-model";
+import type { Registration, TournamentDetail } from "@/lib/types";
+import { useTournamentRegistration } from "./tournament-registration-actions";
+import { currentStage, formatRule, stageDate, TournamentStages } from "./tournament-stages";
+import styles from "./tournament-workspace.module.css";
 
-type TournamentDetailViewProps = {
+const Board = dynamic(() => import("@/components/bracket/bracket-board").then((module) => module.BracketBoard), {
+  loading: () => <RouteLoadingPanel />
+});
+
+const tabs = ["overview", "teams", "bracket", "rules"] as const;
+const icons = [LayoutGrid, Users, Workflow, BookText];
+type Tab = typeof tabs[number];
+type Target = { teamId?: string; matchId?: string; focusId?: string };
+
+const plural = new Intl.PluralRules("ru-RU");
+const format = new Intl.NumberFormat("ru-RU", { useGrouping: true });
+
+function roundSummary(detail: TournamentDetail) {
+  if (detail.status === "completed") return t("cup.complete");
+  if (detail.status === "cancelled") return t("cup.cancelled");
+  const { matches } = detail.bracket;
+  const active = matches.find((match) => match.status === "live")
+    ?? matches.find((match) => match.status !== "completed" && match.ready) ?? matches[0];
+  if (!active) {
+    const count = Math.ceil(Math.log2(detail.formedTeamsCount || detail.teamsCount || 2));
+    return count + " " + t("cup.round." + plural.select(count));
+  }
+  const last = matches.reduce((max, match) => Math.max(max, match.roundNumber), 0);
+  const final = matches.filter((match) => match.roundNumber === last).length === 1;
+  const labels = [t("cup.final"), t("bracket.semi"), t("bracket.quarter")];
+  return (final && labels[last - active.roundNumber]) || t("bracket.round", { round: active.roundNumber });
+}
+
+function Overview({ detail }: { detail: TournamentDetail }) {
+  const available = ranks.filter((rank) => !detail.allowedRanks.length || detail.allowedRanks.includes(rank.code)).reverse();
+  const facts = [
+    { icon: ShieldCheck, label: "cup.teams", value: format.format(detail.formedTeamsCount ?? detail.teamsCount) },
+    { icon: Swords, label: "cup.early", value: detail.matchFormat.toUpperCase() },
+    { icon: Workflow, label: "bracket.semi", value: detail.semifinalFormat.toUpperCase() },
+    { icon: Trophy, label: "cup.final", value: detail.finalFormat.toUpperCase() }
+  ];
+  return (
+    <section className={styles.about}>
+      <div>
+        <div className={styles.aboutTitle}>
+          <h2>{t("cup.about")}</h2>
+          {detail.inviteCode ? (
+            <CopyButton showCode value={detail.inviteCode} className="tournament-invite-code"
+              testId="tournament-detail-invite-code" label={t("tournament.copyInvite")} copiedLabel={t("tournament.inviteCopied")} />
+          ) : null}
+        </div>
+        {detail.description ? <p className="tournament-description-text">{detail.description}</p> : null}
+      </div>
+      <dl className={styles.facts}>
+        {facts.map(({ icon: Icon, label, value }) => (
+          <div key={label}>
+            <dt><Icon size={20} aria-hidden="true" />{t(label)}</dt>
+            <dd data-testid={label === "cup.teams" ? "team-limit-value" : undefined}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className={styles.ranks}>
+        <div><h3>{t("cup.ranks")}</h3>
+          <span>{available.length > 1 ? available[0].label + " — " + available[available.length - 1].label : available[0]?.label}</span>
+        </div>
+        <div>{available.map((rank) => (
+          <CspImage key={rank.code} src={deadlockRankIconPath(rank.code)} alt={rank.label} title={rank.label} height={40} width={40} />
+        ))}</div>
+      </div>
+    </section>
+  );
+}
+
+function Rules({ detail }: { detail: TournamentDetail }) {
+  const allowed = ranks.filter((rank) => detail.allowedRanks.includes(rank.code)).reverse();
+  const rules = [
+    ["cup.registrationRule", t("cup.registrationInfo") + (allowed.length ? " " + t("cup.ranks") + " — " + allowed.map(({ label }) => label).join(", ") + "." : "")],
+    ["cup.confirmRule", stageDate(detail.schedule?.checkInStartsAt, false, detail.schedule?.checkInEndsAt) + ". " + t("cup.confirmInfo")],
+    ["cup.teamRule", t("cup.teamInfo") + " " + stageDate(detail.startsAtIso)],
+    ["cup.formatRule", formatRule(detail)]
+  ];
+  return (
+    <section className={styles.rules}>
+      <h2>{t("cup.rulesTitle")}</h2>
+      {rules.map(([name, text], index) => (
+        <div key={name}>
+          <span aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+          <div><h3>{t(name)}</h3><p>{text}</p></div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
   tournament: TournamentDetail;
   actorUserId: string | null;
-};
-
-export function TournamentDetailView({ tournament, actorUserId }: TournamentDetailViewProps) {
+  boardEntry: boolean;
+}) {
   const { t } = useI18n();
-  const [detail, setDetail] = useState<TournamentDetail>(tournament);
-  const [selectedOpponentId, setSelectedOpponentId] = useState<string | null>(null);
-  const initialReadyChoice = currentReadyCheckRound(
-    detail.readyCheckState,
-    detail.schedule?.checkInStartsAt,
-  )?.current_user_choice ?? null;
-  const [readyChoice, setReadyChoice] = useState<string | null>(initialReadyChoice);
-
+  const router = useRouter();
+  const params = useSearchParams();
+  const [detail, setDetail] = useState(tournament);
+  const [loadedAt] = useState(() => performance.now());
+  const [rail, setRail] = useState<HTMLDivElement | null>(null);
+  const [vertical, setVertical] = useState(true);
   useEffect(() => {
-    setDetail(tournament);
-  }, [tournament]);
-
-  useEffect(() => {
-    setReadyChoice(initialReadyChoice);
-  }, [initialReadyChoice]);
-
-  const currentTeam = useMemo(
-    () => actorUserId
-      ? detail.teams.find(
-          (team) => team.members.some((member) => member.userId === actorUserId)
-        ) ?? null
-      : null,
-    [actorUserId, detail.teams]
-  );
-  const opponents = useMemo(
-    () => detail.teams.filter((team) => team.id !== currentTeam?.id),
-    [currentTeam?.id, detail.teams]
-  );
-  const selectedOpponent = opponents.find((team) => team.id === selectedOpponentId) ?? null;
-  const registered = Boolean(
-    actorUserId
-    && (
-      isActiveParticipantStatus(detail.currentUserParticipantStatus)
-      || detail.registrations.some(
-        (registration) => (
-          registration.userId === actorUserId
-          && isActiveParticipantStatus(registration.status)
-        )
-      )
-    )
-  );
-  const checkedIn = Boolean(
-    actorUserId
-    && (
-      readyChoice === "yes"
-      || detail.registrations.some(
-        (registration) => registration.userId === actorUserId && registration.checkInStatus === "checked_in"
-      )
-    )
-  );
-  const teamsFormed = detail.teams.length > 0;
-  const inactiveParticipant = Boolean(
-    actorUserId
-    && detail.currentUserParticipantStatus
-    && !isActiveParticipantStatus(detail.currentUserParticipantStatus)
-  );
-  const readOnlyBearer = Boolean(
-    detail.visibility === "private"
-    && detail.inviteCode
-    && (!actorUserId || inactiveParticipant)
-  );
-  const conflict = actorUserId && !teamsFormed && !inactiveParticipant
-    && (detail.status === "registration_open" || (registered && detail.status === "registration_closed"))
+    const wide = window.matchMedia("(min-width:1080px)");
+    const update = () => setVertical(wide.matches);
+    update();
+    wide.addEventListener("change", update);
+    return () => wide.removeEventListener("change", update);
+  }, []);
+  const state = useTournamentRegistration({
+    tournament: detail,
+    actorUserId,
+    onRegistrationChange: (registration, previous) => {
+      setDetail((current) => updateCurrentUserRegistration(current, actorUserId, registration, previous));
+    }
+  });
+  const team = useMemo(() => actorUserId ? detail.teams.find((item) =>
+    item.id === detail.currentUserTeamId || item.members.some((member) => member.userId === actorUserId)
+  ) : undefined, [actorUserId, detail.teams, detail.currentUserTeamId]);
+  const reserve = team?.members.find((member) => member.userId === actorUserId)?.isSubstitute ?? detail.currentUserIsSubstitute;
+  const personal = team ? t(reserve ? "cup.reserve" : "cup.starter")
+    : t(!state.registered ? "cup.noEntry" : state.teamsFormed ? "tournament.notAssignedTitle"
+      : state.checkedIn ? "cup.distributing" : "cup.noVote");
+  const PersonalIcon = team ? (reserve ? Layers : CircleCheck)
+    : !state.registered ? Eye : state.checkedIn && !state.teamsFormed ? Clock : CircleX;
+  const personalLabel = team ? personal : !state.registered ? t("cup.watching")
+    : t(state.checkedIn ? "tournament.stepReadyDoneAction" : "cup.status");
+  const current = currentStage(detail, state);
+  const conflict = actorUserId && !state.teamsFormed && !state.inactiveParticipant
+    && (detail.status === "registration_open" || (state.registered && detail.status === "registration_closed"))
     && detail.activeCommitment?.tournamentId !== detail.id
     ? detail.activeCommitment : null;
-  const bracketReady = detail.bracket.status === "ready" || detail.bracket.revision > 0;
-
+  const status = detail.status === "cancelled" ? "cup.cancelled" : detail.status === "completed" ? "cup.complete"
+    : ["cup.open", "cup.confirmation", "cup.distributing", "cup.matches"][current];
+  const limit = participantLimit(detail);
+  const portraits = detail.teams.slice(0, 5).flatMap((item) => item.members).filter((player) => player.avatarUrl).slice(0, 5);
+  const count = detail.formedTeamsCount;
+  const summaries = [
+    t("cup.conditions"),
+    count ? format.format(count) + " " + t("cup.team." + plural.select(count)) : t("cup.players"),
+    roundSummary(detail),
+    t("cup.order")
+  ];
+  const tab: Tab = params.get("tab") === "teams" ? "teams" : boardEntry ? "bracket"
+    : params.get("tab") === "rules" ? "rules" : "overview";
+  const path = "/tournaments/" + encodeURIComponent(detail.slug);
+  function href(next: Tab, target: Target = {}) {
+    const query = new URLSearchParams();
+    if (detail.inviteCode) query.set("invite_code", detail.inviteCode);
+    if (next === "teams" || next === "rules") query.set("tab", next);
+    if (target.teamId) query.set("team", target.teamId);
+    if (target.matchId) query.set("match", target.matchId);
+    if (target.focusId) query.set("focus", target.focusId);
+    return path + (next === "bracket" || (next === "teams" && boardEntry) ? "/bracket" : "")
+      + (query.size ? "?" + query.toString() : "");
+  }
+  function navigate(next: Tab, target?: Target) {
+    const url = href(next, target);
+    if (url.split("?")[0] === window.location.pathname) {
+      window.history.pushState(null, "", url);
+    } else {
+      router.push(url, { scroll: false });
+    }
+  }
+  const goTeam = () => navigate("teams", { teamId: team?.id });
   return (
-    <>
-      <section className="top-detail-grid">
-        <TournamentCard interactive={false} tournament={detail} />
-        <section className="panel panel-pad description-panel">
-          <div className="panel-title description-panel-title">
-            <span className="description-panel-heading"><Info size={17} />{t("tournament.descriptionTitle")}</span>
-            {detail.inviteCode ? (
-              <CopyButton showCode value={detail.inviteCode} className="tournament-invite-code"
-                testId="tournament-detail-invite-code" label={t("tournament.copyInvite")} copiedLabel={t("tournament.inviteCopied")} />
+    <div className={styles.workspace}>
+      <div className={styles.banner}>
+        <div className={styles.heading}>
+          <div>
+            <div className={styles.status}>{t(status)}</div>
+            <h1>{detail.title}</h1>
+            <div className={styles.meta}>
+              <span data-testid="cup-date">
+                <CalendarDays size={16} aria-hidden="true" />
+                {detail.startsAtLabel.includes(" – ") ? detail.startsAtLabel + " · " + detail.startTimeLabel : stageDate(detail.startsAtIso)}
+              </span>
+              <span>
+                {detail.organizerAvatarMedia || detail.organizerAvatarUrl ? (
+                  <PreparedMedia alt="" descriptor={detail.organizerAvatarMedia} fallbackUrl={detail.organizerAvatarUrl}
+                    sizes="26px" width={26} height={26} />
+                ) : null}
+                {detail.organizerName}
+              </span>
+            </div>
+          </div>
+          <div className={styles.entry}>
+            <div className={styles.enrolled}>
+              {portraits.length ? (
+                <div>{portraits.map((player) => <CspImage key={player.userId} alt="" width={37} height={37} src={player.avatarUrl!} />)}</div>
+              ) : null}
+              <div><small>{t("cup.enrolled")}</small>
+                <b className="participants-value">{format.format(limit.current)}{limit.kind === "limited" ? <em> / {format.format(limit.max)}</em> : null}</b>
+              </div>
+            </div>
+            {current >= 2 && detail.status !== "cancelled" ? (
+              <button type="button" className={styles.personal} data-state={!team ? "observer" : reserve ? "reserve" : "starter"} onClick={team ? goTeam : () => navigate("overview")}>
+                <PersonalIcon size={22} aria-hidden="true" />
+                <span><small>{personalLabel}</small>
+                  <b>{team ? <>{team.name} <ChevronRight size={16} aria-hidden="true" /></> : personal}</b>
+                </span>
+              </button>
             ) : null}
           </div>
-          <p className="description-text tournament-description-text">
-            {detail.description || `${detail.title} - турнир Deadlock для игроков платформы.`}
-          </p>
-        </section>
-      </section>
-
-      {conflict ? (
-        <aside className="panel tournament-conflict" data-testid="tournament-commitment-blocked">
-          <Info size={20} aria-hidden="true" />
-          <div>
-            <strong>{t("tournament.commitmentTitle")}</strong>
-            <p>{t("tournament.commitmentWarning", { team: conflict.teamName, tournament: conflict.tournamentName })}</p>
-          </div>
-        </aside>
-      ) : null}
-
-      <TournamentRegistrationActions
-        tournament={detail}
-        actorUserId={actorUserId}
-        onRegistrationChange={(registration, previous) => {
-          setDetail((current) => updateCurrentUserRegistration(current, actorUserId, registration, previous));
-        }}
-        onReadyChoiceChange={setReadyChoice}
-      />
-
-      <section className="info-grid">
-        <div className="panel bracket-panel">
-          <div className="bracket-panel-title">
-            <ReferenceBracketIcon />
-            <div className="small-title">{t("tournament.bracketTitle")}</div>
-          </div>
-          <div className="bracket-format-group">
-            <div className="bracket-format-summary">
-              <span>{t("tournament.matchesLabel")}</span>
-              <strong>{detail.matchFormat.toUpperCase()}</strong>
-            </div>
-            <div className="bracket-format-summary">
-              <span>{t("tournament.finalLabel")}</span>
-              <strong>{detail.finalFormat.toUpperCase()}</strong>
-            </div>
-          </div>
-          <Link
-            aria-disabled={!bracketReady}
-            aria-label={t("tournament.openBracketShort")}
-            className={bracketReady ? "outline-button bracket-open-link" : "outline-button bracket-open-link disabled-link"}
-            href={detail.inviteCode
-              ? `/tournaments/${detail.slug}/bracket?invite_code=${encodeURIComponent(detail.inviteCode)}`
-              : `/tournaments/${detail.slug}/bracket`}
-            prefetch={false}
-            onClick={(event) => {
-              if (!bracketReady) {
-                event.preventDefault();
-              }
-            }}
-          >
-            {t("tournament.openBracket")}
-            <ExternalLink aria-hidden="true" size={15} />
-          </Link>
         </div>
-        <div className="panel next-panel">
-          <div>
-            <div className="small-title">{t("tournament.nextStepsTitle")}</div>
-            <div className="check-list">
-              {readOnlyBearer ? (
-                <CheckItem label={t("tournament.nextStepReadOnly")} done={false} />
-              ) : (
-                <>
-                  <CheckItem label={registered ? t("tournament.nextStepRegistered") : t("tournament.nextStepRegister")} done={registered} />
-                  <CheckItem label={checkedIn ? t("tournament.nextStepReadyDone") : t("tournament.nextStepReady")} done={checkedIn} />
-                  <CheckItem label={teamsFormed ? t("tournament.nextStepTeamsDone") : t("tournament.nextStepTeams")} done={teamsFormed} />
-                </>
-              )}
-            </div>
-          </div>
+      </div>
+      <div className={styles.content}>
+        <div className={styles.rail}>
+          <nav role="tablist" className={styles.tabs} aria-label={t("cup.sections")} aria-orientation={vertical ? "vertical" : "horizontal"}>
+            {tabs.map((name, index) => {
+              const Icon = icons[index];
+              return (
+                <Link id={"cup-" + name} key={name} href={href(name)} prefetch={false} scroll={false} role="tab"
+                  aria-selected={tab === name} aria-controls="cup-panel" aria-label={t("cup." + name)} tabIndex={name === tab ? 0 : -1}
+                  onClick={(event) => {
+                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                    event.preventDefault();
+                    navigate(name);
+                  }}
+                  onKeyDown={(event) => {
+                    const key = event.key;
+                    const destination = key === "Home" ? 0 : key === "End" ? 3
+                      : key === (vertical ? "ArrowDown" : "ArrowRight") ? (index + 1) % 4
+                        : key === (vertical ? "ArrowUp" : "ArrowLeft") ? (index + 3) % 4
+                          : key === " " ? index : null;
+                    if (destination === null) return;
+                    event.preventDefault();
+                    document.getElementById("cup-" + tabs[destination])?.focus();
+                    navigate(tabs[destination]);
+                  }}>
+                  <Icon aria-hidden="true" size={20} /><span>{t("cup." + name)}<small>{summaries[index]}</small></span>
+                </Link>
+              );
+            })}
+          </nav>
+          <div ref={setRail} />
         </div>
-      </section>
-
-      {registered && teamsFormed && currentTeam ? (
-        <section className="team-grid">
-          <TeamTable
-            title={t("tournament.myTeam")}
-            team={currentTeam}
-            tournamentSlug={detail.slug}
-          />
-          {selectedOpponent ? (
-            <TeamTable
-              title={selectedOpponent.name}
-              team={selectedOpponent}
-              tournamentSlug={detail.slug}
-              headerAction={(
-                <button className="team-control roster-back-btn" onClick={() => setSelectedOpponentId(null)} type="button">
-                  <ArrowLeft size={14} aria-hidden="true" />
-                  {t("common.back")}
-                </button>
-              )}
-            />
-          ) : (
-            <OpponentTeamsTable teams={opponents} onSelectTeam={setSelectedOpponentId} />
+        <div id="cup-panel" role="tabpanel" aria-labelledby={"cup-" + tab} className={styles.panel}>
+          {tab === "overview" ? (
+            <>
+              {conflict ? (
+                <aside className="panel tournament-conflict" data-testid="tournament-commitment-blocked">
+                  <Info size={20} aria-hidden="true" />
+                  <div>
+                    <strong>{t("tournament.commitmentTitle")}</strong>
+                    <p>{t("tournament.commitmentWarning", { team: conflict.teamName, tournament: conflict.tournamentName })}</p>
+                  </div>
+                </aside>
+              ) : null}
+              <TournamentStages detail={detail} current={current} state={state} personal={personal} team={team} loadedAt={loadedAt}
+                StatusIcon={PersonalIcon} onTeam={goTeam} onBoard={() => navigate("bracket", { teamId: team?.id })} />
+              <Overview detail={detail} />
+            </>
+          ) : tab === "rules" ? <Rules detail={detail} /> : (
+            <Board slug={detail.slug} initialBracket={detail.bracket} inviteCode={detail.inviteCode ?? undefined}
+              view={tab} teams={detail.teams} actorUserId={actorUserId} rail={rail} onViewChange={navigate}
+              ownTeamId={team?.id} teamId={params.get("team") ?? undefined}
+              matchId={params.get("match") ?? undefined} focusId={params.get("focus") ?? undefined}
+              onBracketChange={(bracket) => setDetail((previous) => ({
+                ...previous, bracket, teams: bracket.teams, status: bracket.tournamentStatus
+              }))} />
           )}
-        </section>
-      ) : registered && teamsFormed ? (
-        <section className="panel team-unassigned-panel" data-testid="tournament-team-unassigned">
-          <Users size={22} aria-hidden="true" />
-          <div>
-            <div className="small-title">{t("tournament.notAssignedTitle")}</div>
-          </div>
-        </section>
-      ) : null}
-
-    </>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -258,138 +330,4 @@ function upsertRegistration(registrations: Registration[], registration: Registr
     return [...registrations, registration];
   }
   return registrations.map((item, index) => index === existingIndex ? registration : item);
-}
-
-function ReferenceBracketIcon() {
-  return (
-    <svg className="bracket-icon" width="54" height="54" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-      <path d="M10 8h14v12H10zM10 26h14v12H10zM10 44h14v12H10zM24 14h10v18h8M24 32h18M24 50h10V32M42 26h12v12H42z" stroke="currentColor" strokeWidth="3" />
-    </svg>
-  );
-}
-
-function CheckItem({ label, done }: { label: string; done: boolean }) {
-  const { t } = useI18n();
-  return (
-    <div className="check-item">
-      <span className={done ? "dot done" : "dot wait"} />
-      <span>{label}</span>
-      <span className={done ? "check-state done" : "check-state wait"}>{done ? t("common.done") : t("common.notDone")}</span>
-    </div>
-  );
-}
-
-function TeamTable({
-  title,
-  team,
-  tournamentSlug,
-  headerAction,
-}: {
-  title: string;
-  team: Team | null;
-  tournamentSlug: string;
-  headerAction?: ReactNode;
-}) {
-  const { t } = useI18n();
-  return (
-    <div className="panel team-panel">
-      <div className="team-header">
-        <div className="team-title"><Users size={18} />{title}</div>
-        {headerAction ? <div className="team-header-control">{headerAction}</div> : null}
-      </div>
-      <table className="table">
-        <tbody>
-          {team?.members.length ? team.members.map((member) => (
-            <tr key={member.userId}>
-              <td className="player-cell">
-                <span className="team-player-identity">
-                  <span className="team-player-avatar">
-                    {member.avatarUrl ? (
-                      <CspImage alt="" height={32} src={member.avatarUrl} width={32} />
-                    ) : avatarInitials(member.handle)}
-                    {member.isCaptain ? (
-                      <span className="team-player-role-icon team-player-role-icon-captain" role="img" aria-label="Капитан">
-                        <Crown aria-hidden="true" size={14} strokeWidth={2.5} />
-                      </span>
-                    ) : member.isSubstitute ? (
-                      <span className="team-player-role-icon team-player-role-icon-substitute" role="img" aria-label="Замена">
-                        <RefreshCw aria-hidden="true" size={13} strokeWidth={2.5} />
-                      </span>
-                    ) : null}
-                  </span>
-                  <span>{member.handle}</span>
-                </span>
-                {member.rank ? (
-                  <span className="team-player-rank" title={[member.rank, member.subrank].filter(Boolean).join(" ")}>
-                    <CspImage
-                      alt=""
-                      height={34}
-                      onError={(event) => {
-                        event.currentTarget.onerror = null;
-                        event.currentTarget.src = deadlockRankPlaceholderPath;
-                      }}
-                      src={deadlockRankIconPath(member.rank)}
-                      width={34}
-                    />
-                    {member.subrank ? <span>{member.subrank}</span> : null}
-                  </span>
-                ) : null}
-              </td>
-              <td className="team-action-cell">
-                <Link
-                  className="team-control"
-                  href={`/tournaments/${encodeURIComponent(tournamentSlug)}/profiles/${encodeURIComponent(member.userId)}`}
-                  prefetch={false}
-                >
-                  {t("tournament.viewProfile")}
-                </Link>
-              </td>
-            </tr>
-          )) : (
-            <tr><td className="player-cell" colSpan={3}>{t("tournament.teamsNotFormed")}</td></tr>
-          )}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-function OpponentTeamsTable({ teams, onSelectTeam }: { teams: Team[]; onSelectTeam: (teamId: string) => void }) {
-  const { t } = useI18n();
-  return (
-    <div className="panel team-panel opponent-team-panel">
-      <div className="team-header">
-        <div className="team-title">
-          <Users size={18} />
-          <span className="opponent-title-full">{t("tournament.opponentTeams")}</span>
-          <span className="opponent-title-short">{t("tournament.opponentsShort")}</span>
-        </div>
-        <div className="team-header-control">
-          <span className="team-badge team-control">{t("tournament.teamsCountBadge", { count: teams.length })}</span>
-        </div>
-      </div>
-      <div className="opponents-scroll">
-        <table className="table">
-          <tbody>
-            {teams.length ? teams.map((team, index) => (
-              <tr key={team.id}>
-                <td className="player-cell"><span className={`team-list-mark mark-${(index % 4) + 1}`} />{team.name}</td>
-                <td className="team-action-cell">
-                  <button className="team-control" onClick={() => onSelectTeam(team.id)} type="button">
-                    {t("tournament.roster")}
-                  </button>
-                </td>
-              </tr>
-            )) : (
-              <tr><td className="player-cell" colSpan={2}>{t("tournament.noOpponentTeams")}</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-function avatarInitials(handle: string): string {
-  return handle.trim().slice(0, 2).toUpperCase() || "?";
 }

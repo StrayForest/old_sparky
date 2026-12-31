@@ -104,7 +104,10 @@ CREATE TABLE platform.tournament_list_read_models (
 CRITICAL_SCHEMA_COLUMNS: dict[str, tuple[str, ...]] = {
     "users": ("id", "email", "status"),
     "roles": ("slug",),
-    "tournaments": ("id", "slug", "status", "organizer_user_id", "ends_on", "commitment_period"),
+    "tournaments": (
+        "id", "slug", "status", "organizer_user_id", "ends_on", "commitment_period", "semifinal_format",
+    ),
+    "tournament_matches": ("scheduled_at", "round_scheduled_at", "schedule_override"),
     "tournament_deadlock_ready_rounds": ("id", "profile_snapshot"),
     "player_tournament_commitments": ("user_id", "commitment_period"),
     "tournament_participants": ("tournament_id", "user_id", "status"),
@@ -1041,6 +1044,11 @@ async def _seed_legacy_commitments() -> None:
             ) AS fixtures(id, starts_at)
             """,
             """
+            INSERT INTO platform.tournament_matches
+                (id, tournament_id, round_number, sequence_number, home_label, away_label, scheduled_at)
+            VALUES ('legacy-time', 'dates-a', 1, 1, 'Team A', 'Team B', timestamptz '2034-01-03 15:00:00+00')
+            """,
+            """
             INSERT INTO platform.tournament_deadlock_ready_rounds (tournament_id, status)
             VALUES ('dates-a', 'closed'), ('dates-b', 'closed'), ('dates-c', 'closed')
             """,
@@ -1082,6 +1090,17 @@ async def _assert_legacy_commitments() -> None:
         ))
         if matched != 3:
             raise RuntimeError("Legacy Moscow dates, unbounded, released or snapshot state changed")
+        legacy_schedule = await db.scalar(text(
+            """
+            SELECT t.semifinal_format IS NULL AND m.round_scheduled_at IS NULL
+                   AND NOT m.schedule_override AND m.scheduled_at = timestamptz '2034-01-03 15:00:00+00'
+            FROM platform.tournament_matches AS m
+            JOIN platform.tournaments AS t ON t.id = m.tournament_id
+            WHERE m.id = 'legacy-time'
+            """
+        ))
+        if legacy_schedule is not True:
+            raise RuntimeError("Legacy bracket schedule or format inheritance changed")
 
 
 async def _assert_calendar_downgrade_refusal(base_revision: str, head_revision: str) -> None:

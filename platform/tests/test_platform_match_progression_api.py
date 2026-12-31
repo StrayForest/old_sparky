@@ -169,7 +169,8 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
                     "description": "Bracket progression helper",
                     "visibility": "invite_only",
                     "format_slug": "solo",
-                    "match_format": "bo3",
+                    "match_format": "bo1",
+                    "semifinal_format": "bo3",
                     "final_format": "bo5",
                 },
                 headers=same_origin_request_headers(organizer["client"]),
@@ -226,6 +227,23 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
             ),
             201,
         )
+
+        async def bracket_formats():
+            graph = self._assert_status(
+                await organizer["client"].get(f"/api/v1/tournaments/{slug}/bracket?teams_view=summary"),
+                200,
+            )
+            self.assertEqual(graph["tournament_status"], "registration_closed")
+            return [match["match_format"] for match in graph["matches"]]
+
+        self.assertEqual(await bracket_formats(), ["bo3", "bo3"])
+        premature_win = await organizer["client"].post(
+            f"/api/v1/tournaments/{slug}/matches/{semifinal_one['id']}/report",
+            json={"home_score": 1, "away_score": 0},
+            headers=same_origin_request_headers(organizer["client"]),
+        )
+        self.assertEqual(premature_win.status_code, 422, premature_win.text)
+        self.assertIn("BO3", premature_win.json()["detail"])
 
         schedule_base = datetime.now(UTC) + timedelta(days=1)
         semifinal_one_start = schedule_base.replace(minute=0, second=0, microsecond=0)
@@ -329,6 +347,7 @@ class PlatformMatchProgressionApiTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(next_round_payload[0]["title"], "Grand Final")
         self.assertEqual(next_round_payload[0]["home_label"], "Team 1")
         self.assertEqual(next_round_payload[0]["away_label"], "Team 2")
+        self.assertEqual(await bracket_formats(), ["bo3", "bo3", "bo5"])
 
         final_match_id = next_round_payload[0]["id"]
         invalid_final_schedule = await organizer["client"].patch(

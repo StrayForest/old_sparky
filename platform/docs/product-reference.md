@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform API and web
-- Last reviewed: 2026-12-29
+- Last reviewed: 2026-12-31
 
 ## Public surface
 
@@ -364,6 +364,33 @@ exceptions live in the [security audit](application-security-audit.md).
   commitment. Reopening an eligible non-final result or a tournament must
   reacquire every required commitment atomically. An overlapping roster
   blocks that correction with `409`. Release leaves roster history intact.
+- A signed-in active participant's workspace includes their bracket team key
+  in `tournament.current_user_team_id` and their reserve status in
+  `tournament.current_user_is_substitute`, even after elimination. These fields
+  come from that tournament's roster. Other viewers receive null and false.
+  Invite links grant no team membership or additional profile access.
+- At creation, `match_format`, `semifinal_format` and `final_format` independently
+  select BO1, BO3 or BO5 for rounds before the semifinals, the semifinals
+  and the final. An omitted semifinal format inherits `match_format`.
+  The bracket determines the stages from its actual depth after roster lock.
+  When an organizer stages rounds manually, exactly two matches in the latest
+  round use the semifinal format even before the final is created.
+- Only the tournament owner and platform admins can change the schedule and
+  score on the bracket board. The standalone match page is read-only. Completed
+  and cancelled tournaments disable both actions. The board sends the current
+  revision with every edit. A conflicting change requires a fresh read.
+- Round scheduling sets the default for all matches in one round, including
+  pairs awaiting qualification. Organizers can keep or replace individual
+  times and explicitly cleared slots. A match can return to the round time.
+  The board displays Moscow time. A new start must be in the future, at or
+  after its source matches and at or before its dependent match.
+- Series scoring requires both teams and closed registration or a tournament
+  in progress. A nonzero score below the winning threshold leaves the series
+  live, including a tie. A 0–0 reset returns it to scheduled. One team reaching
+  the required wins completes the match and advances the winner. Changing
+  a previous winner requires a still-unplayed dependent match and successful
+  reacquisition of the eliminated team's commitments. A score correction that
+  preserves the winner leaves later matches unchanged.
 - Match scheduling and result changes use tournament locks and revision checks.
   The bracket page requests `workspace_view=bracket_board` with
   `participants_limit=0` and `include_current_user=false`. It receives the
@@ -373,7 +400,9 @@ exceptions live in the [security audit](application-security-audit.md).
   workflow state. Each view has its own workspace ETag. Explicit mutations may
   refetch their authoritative result. Passive changes appear on manual reload.
 - `POST /api/v1/tournaments/{slug}/matches/{match_id}/report` returns the
-  scored match by default. The organizer board requests `?return_bracket=summary`
+  scored match by default. The board sends `series_score=true` to allow live
+  scores and corrections. Other callers must submit a winning result.
+  The organizer board requests `?return_bracket=summary`
   to receive the updated match graph, team summaries and manager capabilities
   at the new revision. Reporting the final completes the tournament and
   disables further match changes. If the summary is missing or invalid, or the

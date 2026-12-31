@@ -1,7 +1,11 @@
 "use client";
 
-import { ZoomIn, ZoomOut } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  CalendarClock, ChevronLeft, ChevronRight, GitFork, Hand, Info, LocateFixed, Map as MapIcon,
+  Maximize, Minimize, Minus, Pencil, Play, Plus, Search, Trophy,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { PointerEvent as ReactPointerEvent } from "react";
 
 import { useI18n } from "@/components/i18n-provider";
@@ -11,62 +15,16 @@ import {
   PlatformApiError,
   platformApiMessage,
   platformApiRequest,
-  reportedBracket,
+  updatedBracket,
 } from "@/lib/platform-api";
 import type { Bracket, Match, Team } from "@/lib/types";
+import { MatchCard, RoundHeader, matchStatusKey } from "./bracket-editors";
+import type { EditMode, EditTarget, EditorProps } from "./bracket-editors";
+import { BracketTeams, TeamCrest } from "./bracket-teams";
 
-const MATCH_W = 272;
-const MATCH_H_VIEW = 146;
-const MATCH_H_MANAGE = MATCH_H_VIEW + 58;
-const GAP_X = 70;
-const GAP_Y = 26;
-const MATCH_FRAME_CENTER_Y = 92;
-const PANNING_IGNORE_SELECTOR = "button,input,select,textarea,a,[role='button']";
+import "./bracket.css";
 
-type LayoutMatch = {
-  match: Match;
-  x: number;
-  y: number;
-};
-
-type RoundPosition = {
-  cxLeft: number;
-  cxRight: number;
-  cy: number;
-};
-
-type ScoreDraft = {
-  home: string;
-  away: string;
-};
-
-type ScheduleDraft = {
-  date: string;
-  time: string;
-};
-
-type ScheduleBounds = {
-  min: string;
-  max: string | null;
-};
-
-const moscowScheduleFormatter = new Intl.DateTimeFormat("ru-RU", {
-  day: "numeric",
-  month: "long",
-  hour: "2-digit",
-  minute: "2-digit",
-  timeZone: "Europe/Moscow",
-});
-
-const scheduleInputFormatter = new Intl.DateTimeFormat("en-CA", {
-  day: "2-digit",
-  hour: "2-digit",
-  hour12: false,
-  minute: "2-digit",
-  month: "2-digit",
-  timeZone: "Europe/Moscow",
-  year: "numeric",
-});
+const PANNING_IGNORE_SELECTOR = "button:not(.team-name-label),input,select,textarea,a,[role='button']";
 
 type PanState = {
   pointerId: number;
@@ -76,30 +34,179 @@ type PanState = {
   scrollTop: number;
 } | null;
 
-export function BracketBoard({
-  initialBracket,
-  inviteCode,
-  slug,
-}: {
+type BoardView = "bracket" | "teams";
+type Navigation = { teamId?: string; matchId?: string; focusId?: string };
+
+type GridPosition = {
+  tournamentId: string;
+  selectedId: string;
+  expanded: boolean;
+  zoom: number | null;
+  size: { width: number; height: number };
+  scroll?: { x: number; y: number };
+};
+
+type BoardProps = Navigation & {
+  slug: string;
   initialBracket?: Bracket | null;
   inviteCode?: string;
-  slug: string;
+  view: BoardView;
+  teams: Team[];
+  actorUserId: string | null;
+  ownTeamId?: string | null;
+  rail: HTMLElement | null;
+  onViewChange: (view: BoardView, target?: Navigation) => void;
+  onBracketChange: (bracket: Bracket) => void;
+};
+
+export function BracketBoard(props: BoardProps) {
+  const { t } = useI18n();
+  const [position, setPosition] = useState<GridPosition | null>(null);
+  const { initialBracket, view, actorUserId, teams, onViewChange, teamId, matchId, slug, inviteCode } = props;
+  const bracket = initialBracket;
+  if (!bracket || (!bracket.matches.length && view === "bracket")) {
+    return <section className="bracket-empty-state" data-testid="bracket-empty">
+      <strong>{t("tournament.bracketEmpty")}</strong><span>{t("bracket.noFabricatedData")}</span>
+    </section>;
+  }
+  if (view === "teams") {
+    return <BracketTeams key={teamId} bracket={bracket} initialTeamId={teamId} actorUserId={actorUserId} ownTeamId={props.ownTeamId}
+      teams={teams} slug={slug} inviteCode={inviteCode}
+      origin={matchId} back={() => onViewChange("bracket", { matchId })}
+      find={(id) => onViewChange("bracket", { teamId: id })} />;
+  }
+  const match = matchId && bracket.matches.find((item) => item.id === matchId);
+  const previous = position?.tournamentId === bracket.tournamentId ? position : null;
+  if (match) return <MatchSpotlight match={match} bracket={bracket} navigate={onViewChange}
+    back={() => onViewChange("bracket", { focusId: previous?.selectedId ?? match.id })}
+    find={() => {
+      setPosition(previous && { ...previous, selectedId: match.id, scroll: undefined, zoom: null });
+      onViewChange("bracket", { focusId: match.id });
+    }} />;
+  return <Grid key={`${slug}:${props.focusId ?? teamId ?? ""}`} {...props} bracket={bracket}
+    restore={previous?.selectedId === props.focusId ? previous : null} savePosition={setPosition} />;
+}
+
+function MatchSpotlight({ match, bracket, navigate, back, find }: {
+  match: Match; bracket: Bracket; navigate: BoardProps["onViewChange"];
+  back: () => void;
+  find: () => void;
+}) {
+  const { t } = useI18n();
+  const { matches, rounds, titles, numbers, final } = graph(bracket, t);
+  const number = numbers.get(match.id);
+  const next = matches.find((item) => [item.homeSourceMatchId, item.awaySourceMatchId].includes(match.id));
+  const winner = match.status === "completed" && bracket.teams.find((team) => team.id === match.winnerTeamId);
+  const side = (id: string | null, source: string | null) => {
+    const team = bracket.teams.find((item) => item.id === id);
+    const previous = source ? numbers.get(source) : null;
+    return <button type="button" className="big-club"
+      aria-label={team ? t("bracket.roster", { name: team.name }) : undefined}
+      disabled={!team && !previous} onClick={() => team
+        ? navigate("teams", { teamId: team.id, matchId: match.id })
+        : navigate("bracket", { matchId: source ?? undefined })}>
+      <TeamCrest team={team} />
+      <b>{team?.name ?? (previous ? t("bracket.source", { number: previous }) : t("bracket.statusWaiting"))}</b>
+    </button>;
+  };
+  return <section className="bracket-detail" onKeyDown={(event) => { if (event.key === "Escape") back(); }}>
+    <div className="match-back">
+      <button type="button" onClick={back}><ChevronLeft size={16} />{t("bracket.back")}</button>
+      <button type="button" onClick={find}><LocateFixed size={16} />{t("bracket.find")}</button>
+    </div>
+    <div className="match-heading">
+      <h2>{t("bracket.match", { number })}</h2>
+      {match.scheduledAt && <time dateTime={match.scheduledAt}><CalendarClock size={16} />
+        {new Intl.DateTimeFormat("ru", { dateStyle: "long", timeStyle: "short", timeZone: "Europe/Moscow" })
+          .format(new Date(match.scheduledAt))} {t("bracket.moscow")}
+      </time>}
+    </div>
+    <div className="bracket-versus">
+      {side(match.teamAId, match.homeSourceMatchId)}
+      <div className="match-points" data-status={match.status}>
+        <span>{match.status === "live" && <i />}{t(matchStatusKey(match))}</span>
+        <strong>{match.status === "scheduled" ? "–" : match.scoreA ?? "–"} <em>:</em> {match.status === "scheduled" ? "–" : match.scoreB ?? "–"}</strong>
+        <small>{titles[rounds.indexOf(match.roundNumber)]} · {match.matchFormat.toUpperCase()}</small>
+      </div>
+      {side(match.teamBId, match.awaySourceMatchId)}
+    </div>
+    {winner && next && <button type="button" onClick={() => navigate("bracket", { focusId: next.id })}>
+      <GitFork size={16} />{t("bracket.next", { number: numbers.get(next.id), name: winner.name })}<ChevronRight size={16} />
+    </button>}
+    {winner && match === final && bracket.tournamentStatus === "completed" &&
+      <strong className="bracket-winner">{t("bracket.winner", { name: winner.name })}</strong>}
+  </section>;
+}
+
+function graph(bracket: Bracket, t: ReturnType<typeof useI18n>["t"]) {
+  const matches = [...bracket.matches].sort((a, b) => a.roundNumber - b.roundNumber || a.matchOrder - b.matchOrder);
+  const rounds = [...new Set(matches.map((match) => match.roundNumber))];
+  const byRound = new Map<number, Match[]>(rounds.map((round) => [round, []]));
+  const lastFor = new Map<string, Match>();
+  for (const match of matches) {
+    byRound.get(match.roundNumber)!.push(match);
+    if (match.teamAId) lastFor.set(match.teamAId, match);
+    if (match.teamBId) lastFor.set(match.teamBId, match);
+  }
+  const groups = [...byRound.values()];
+  const active = matches.find((match) => match.status === "live")
+    ?? matches.find((match) => match.status !== "completed" && match.ready) ?? matches[0];
+  const final = groups.at(-1)?.length === 1 ? matches.at(-1) : null;
+  const labels = [t("tournament.finalLabel"), t("bracket.semi"), t("bracket.quarter")];
+  const titles = rounds.map((round, index) => (final && labels[rounds.length - index - 1]) || t("bracket.round", { round }));
+  const numbers = new Map(matches.map((match, index) => [match.id, index + 1]));
+  const teamsById = new Map(bracket.teams.map((team) => [team.id, team]));
+  return { matches, rounds, groups, titles, numbers, teamsById, final, active, lastFor };
+}
+
+function Grid({ bracket, slug, inviteCode, rail, teamId, actorUserId, ownTeamId, teams, focusId, onViewChange, onBracketChange,
+  restore, savePosition }: BoardProps & {
+  bracket: Bracket;
+  restore: GridPosition | null;
+  savePosition: (position: GridPosition) => void;
 }) {
   const { t } = useI18n();
   const nonce = useCspNonce();
-  const [bracket, setBracket] = useState<Bracket | null>(initialBracket ?? null);
-  const [zoom, setZoom] = useState(90);
-  // Server-rendered inputs must not accept drafts before React owns them.
-  const [busy, setBusy] = useState(Boolean(
-    initialBracket?.capabilities.canScheduleMatches || initialBracket?.capabilities.canReportMatches,
-  ));
+  const model = useMemo(() => graph(bracket, t), [bracket, t]);
+  const { matches, rounds, titles, teamsById, numbers, final, groups, active, lastFor } = model;
+  const personal = useMemo(() => ownTeamId ?? teams.find((team) =>
+    team.members.some((member) => member.userId === actorUserId))?.id, [ownTeamId, teams, actorUserId]);
+  const own = lastFor.get(personal ?? "");
+  const initial = matches[(numbers.get(focusId ?? "") ?? 0) - 1] ?? lastFor.get(teamId ?? "") ?? own ?? active;
+  const [selectedId, setSelectedId] = useState(initial.id);
+  const selected = matches[(numbers.get(selectedId) ?? 0) - 1] ?? active;
+  const [zoom, setZoom] = useState<number | null>(restore?.zoom ?? null);
+  const [mode, setMode] = useState<EditMode>(null);
+  const [target, setTarget] = useState<EditTarget>(null);
+  const [query, setQuery] = useState("");
+  const [showMap, setShowMap] = useState(false);
+  const [expanded, setExpanded] = useState(restore?.expanded ?? false);
+  const [guide, setGuide] = useState(false);
+  const zoomPoint = useRef<{ x: number; y: number; col: number; row: number; index: number } | null>(null);
+  const [notice, setNotice] = useState("");
+  const [workline, setWorkline] = useState<HTMLDivElement | null>(null);
+  const [size, setSize] = useState(restore?.size ?? { width: 1016, height: 523 });
+  const [scroll, setScroll] = useState(restore?.scroll ?? { x: 0, y: 0 });
+  const pendingScroll = useRef(restore?.scroll);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [panning, setPanning] = useState(false);
   const shellRef = useRef<HTMLElement | null>(null);
   const panState = useRef<PanState>(null);
   const activeMutation = useRef<AbortController | null>(null);
   const bracketEtag = useRef<string | null>(null);
-
+  const suppressClick = useRef(false);
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const observer = new ResizeObserver(() => {
+      const width = shell.clientWidth;
+      const height = Math.max(1, shell.clientHeight - 43);
+      setSize((prev) => prev.width === width && prev.height === height ? prev : { width, height });
+    });
+    observer.observe(shell);
+    return () => observer.disconnect();
+  }, [guide]);
   useEffect(() => {
     bracketEtag.current = null;
     setBusy(false);
@@ -112,10 +219,10 @@ export function BracketBoard({
   const mutate = useCallback(async (
     path: string,
     init: RequestInit,
-    reportMatchId?: string,
+    score?: Parameters<typeof updatedBracket>[2],
   ) => {
     // Keep a single writer through the optional read. Never join a previous
-    // refresh or use its validator for a graph supplied by the score POST.
+    // refresh or use its validator for a graph supplied by the mutation.
     if (!bracket || activeMutation.current) {
       return false;
     }
@@ -127,18 +234,18 @@ export function BracketBoard({
       let result: unknown;
       let conflict: PlatformApiError | undefined;
       try {
-        result = await platformApiRequest(path, init);
+        result = await platformApiRequest(path, { ...init, signal: controller.signal });
       } catch (caught) {
         if (caught instanceof PlatformApiError && caught.status === 409) {
           conflict = caught;
-        } else if (!reportMatchId || !(caught instanceof SyntaxError)) {
+        } else if (!(caught instanceof SyntaxError)) {
           throw caught;
         }
       }
       if (controller.signal.aborted) {
         return false;
       }
-      const reported = reportMatchId ? reportedBracket(result, bracket, reportMatchId) : null;
+      const reported = updatedBracket(result, bracket, score);
       let etag: string | null = null;
       const next = reported ?? await getTournamentBracket(slug, {}, {
         teamsView: "summary",
@@ -153,17 +260,33 @@ export function BracketBoard({
       }
       if (next && next.tournamentId === bracket.tournamentId && next.revision >= bracket.revision) {
         bracketEtag.current = etag;
-        setBracket(next);
+        onBracketChange(next);
+        if (!next.capabilities.canManage || next.tournamentStatus === "completed" || next.tournamentStatus === "cancelled"
+          || (mode === "score" && !next.capabilities.canReportMatches)
+          || (mode === "schedule" && !next.capabilities.canScheduleMatches)) {
+          setMode(null);
+          setTarget(null);
+        }
       } else {
         setError(t("bracket.loadFailed"));
+        return false;
       }
       if (conflict) {
-        setError(platformApiMessage(conflict, t("bracket.actionFailed")));
+        setError(platformApiMessage(conflict, t("bracket.actionFailed"), t("bracket.conflict")));
+        return false;
       }
-      return !conflict;
+      const scored = score && next.matches.find((item) => item.id === score.matchId);
+      if (next.revision === bracket.revision || (score && (!scored
+        || (scored.scoreA ?? 0) !== score.home || (scored.scoreB ?? 0) !== score.away))) {
+        setError(t("bracket.loadFailed"));
+        return false;
+      }
+      setTarget(null);
+      setNotice(t("bracket.saved"));
+      return true;
     } catch (caught) {
       if (!controller.signal.aborted) {
-        setError(platformApiMessage(caught, t("bracket.actionFailed")));
+        setError(t("bracket.actionFailed"));
       }
       return false;
     } finally {
@@ -172,10 +295,11 @@ export function BracketBoard({
         setBusy(false);
       }
     }
-  }, [bracket, inviteCode, slug, t]);
+  }, [bracket, inviteCode, mode, onBracketChange, slug, t]);
 
   const beginPan = useCallback((event: ReactPointerEvent<HTMLElement>) => {
-    if (event.button !== 0) {
+    suppressClick.current = false;
+    if (event.button !== 0 || event.pointerType === "touch") {
       return;
     }
     const target = event.target as HTMLElement | null;
@@ -193,8 +317,7 @@ export function BracketBoard({
       scrollLeft: shell.scrollLeft,
       scrollTop: shell.scrollTop,
     };
-    shell.setPointerCapture(event.pointerId);
-    setPanning(true);
+
   }, []);
 
   const movePan = useCallback((event: ReactPointerEvent<HTMLElement>) => {
@@ -203,6 +326,10 @@ export function BracketBoard({
     if (!state || !shell || state.pointerId !== event.pointerId) {
       return;
     }
+    if (!suppressClick.current && Math.hypot(event.clientX - state.x, event.clientY - state.y) < 5) return;
+    suppressClick.current = true;
+    shell.setPointerCapture(event.pointerId);
+    setPanning(true);
     event.preventDefault();
     shell.scrollLeft = state.scrollLeft - (event.clientX - state.x);
     shell.scrollTop = state.scrollTop - (event.clientY - state.y);
@@ -219,484 +346,405 @@ export function BracketBoard({
     }
   }, []);
 
-  if (!bracket || bracket.matches.length === 0) {
-    return (
-      <section className="bracket-empty-state" data-testid="bracket-empty">
-        <strong>{t("tournament.bracketEmpty")}</strong>
-        <span>{error ?? t("bracket.noFabricatedData")}</span>
-      </section>
-    );
+  const terminal = ["completed", "cancelled"].includes(bracket.tournamentStatus);
+  const manage = !terminal && bracket.capabilities.canManage;
+  const schedule = manage && bracket.capabilities.canScheduleMatches;
+  const scores = manage && bracket.capabilities.canReportMatches;
+  const current = rounds.indexOf(selected.roundNumber);
+  const activeColumn = rounds.indexOf(active.roundNumber);
+  const winner = final && final.status === "completed" && bracket.tournamentStatus === "completed" && final.winnerTeamId ? teamsById.get(final.winnerTeamId) : null;
+  const shape = useMemo(() => dimensions(size.width, Boolean(mode)), [size.width, mode]);
+  const scale = Math.max(mode ? .88 : .55, zoom ?? shape.fit);
+  const geometry = useMemo(() => layout(model, size, shape, scale, selected), [model, size, shape, scale, selected]);
+  const { column, cardWidth, width, cards } = geometry;
+  const jump = useCallback((match: Match, keyboard = true) => {
+    const index = numbers.get(match.id)! - 1;
+    const card = cards[index];
+    const shell = shellRef.current;
+    if (!card || !shell) return;
+    setSelectedId(match.id);
+    if (keyboard) setQuery("");
+    const offset = size.width < 738 && column <= size.width * .56
+      ? (current === rounds.length - 2 ? .5 : -.5) * column : 0;
+    shell.scrollTo(card.x + cardWidth / 2 + offset - size.width / 2, geometry.center - size.height / 2);
+    if (keyboard) requestAnimationFrame(() => shell.querySelector<HTMLElement>(
+      `[data-bracket-match-index="${index}"]`)?.focus({ preventScroll: true }));
+  }, [cards, cardWidth, column, current, geometry.center, numbers, rounds.length, size]);
+  const zoomAt = useCallback((value: number, x = size.width / 2, y = size.height / 2) => {
+    const shell = shellRef.current;
+    const next = Math.min(1.65, Math.max(mode ? .88 : .55, value));
+    if (!shell || next === scale) return;
+    const col = (shell.scrollLeft + x - geometry.pad) / column;
+    const index = Math.max(0, Math.min(geometry.bands.length - 1, Math.floor(col)));
+    const band = geometry.bands[index];
+    const row = (shell.scrollTop + y - band.top) / band.height;
+    zoomPoint.current = { x, y, col, row, index };
+    setZoom(next);
+  }, [size, mode, scale, column, geometry]);
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const wheel = (event: WheelEvent) => {
+      if (!event.deltaY || event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      if (panState.current || (event.target as Element).closest("input,select,.bracket-pencil,.match-controls")) return;
+      const rect = shell.getBoundingClientRect();
+      const unit = event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? size.height : 1;
+      const delta = Math.min(160, Math.max(-160, event.deltaY * unit));
+      zoomAt(scale * Math.exp(-delta * .00155), event.clientX - rect.left, event.clientY - rect.top - 43);
+    };
+    shell.addEventListener("wheel", wheel, { passive: false });
+    return () => shell.removeEventListener("wheel", wheel);
+  }, [guide, scale, size.height, zoomAt]);
+  useEffect(() => {
+    if (pendingScroll.current) {
+      shellRef.current?.scrollTo(pendingScroll.current.x, pendingScroll.current.y);
+      pendingScroll.current = undefined;
+      return;
+    }
+    const point = zoomPoint.current;
+    zoomPoint.current = null;
+    const band = point && geometry.bands[point.index];
+    if (point && band) {
+      shellRef.current?.scrollTo(geometry.pad + point.col * column - point.x,
+        band.top + point.row * band.height - point.y);
+    } else {
+      jump(selected, false);
+    }
+  }, [jump, selected, geometry, column, guide]);
+  const edit = (value: EditTarget) => {
+    setTarget(value);
+    setError(null);
+    setNotice("");
+    if (value) requestAnimationFrame(() => shellRef.current?.querySelector<HTMLInputElement>("input")?.focus());
+  };
+  const editor: EditorProps = {
+    bracket, teamsById, numbers, workline, busy, target, edit, mutate, slug,
+    mode: (mode === "schedule" ? schedule : scores) ? mode : null,
+  };
+  const toggle = (value: EditMode) => {
+    edit(null);
+    setMode(mode === value ? null : value);
+  };
+  const term = query.trim().toLowerCase();
+  const results = useMemo(() => {
+    const found: { index: number; names: string }[] = [];
+    if (!term) return found;
+    const number = Number(term.replace(/^(?:матч\s*)?[#№]?\s*/u, "")) - 1;
+    for (const [index, match] of matches.entries()) {
+      if (found.length >= 40 && index !== number) continue;
+      const names = [match.teamAId, match.teamBId].map((id) => id ? teamsById.get(id)?.name : null);
+      const entry = { index, names: names.filter(Boolean).join(" · ") };
+      if (index === number) found.unshift(entry);
+      else if (names.some((name) => name?.toLowerCase().includes(term))) found.push(entry);
+      if (found.length >= 40 && (!Number.isInteger(number) || index >= number)) break;
+    }
+    return found.slice(0, 40);
+  }, [term, matches, teamsById]);
+  const count = (value: number, family: string) => {
+    const plural = new Intl.PluralRules("ru").select(value);
+    const unit = t(`bracket.${family}${plural === "one" ? 1 : plural === "few" ? 2 : 5}`);
+    return t("bracket.teamsCount", { count: value.toLocaleString("ru"), unit });
+  };
+  const editing = target && matches.find((match) => target === `match-${match.id}`);
+  const heading = editing ? t("bracket.match", { number: numbers.get(editing.id) })
+    : titles[rounds.findIndex((round) => target === `round-${round}`)];
+  const instructions = !heading ? t(mode === "schedule" ? "bracket.instructionsTime" : "bracket.instructionsScore")
+    : mode === "schedule" ? `${heading} · ${t("bracket.moscow")}`
+    : `${heading} · ${editing?.matchFormat.toUpperCase()}${editing === final ? " · " + t("bracket.finalNotice") : ""}`;
+  const focus = numbers.get(selected.id)! - 1;
+  const row = groups[current].indexOf(selected);
+  const origin = (row + .5) / groups[current].length;
+  const jumpColumn = (i: number) => jump(groups[i][Math.floor(origin * groups[i].length)]);
+  const left = Math.max(0, Math.floor((scroll.x - geometry.pad) / column));
+  const right = Math.min(rounds.length - 1, Math.ceil((scroll.x + size.width - geometry.pad) / column) - 1);
+  const scope = `bracket-layout-${stableNumericId(bracket.tournamentId)}`;
+  const tracked = [teamId, personal, selected.winnerTeamId].find((id) => id && [selected.teamAId, selected.teamBId].includes(id));
+  const route = new Set(tracked ? [selected.id] : [selected.id, selected.homeSourceMatchId, selected.awaySourceMatchId]);
+  let cursor = selected;
+  while (tracked && (cursor.homeSourceMatchId || cursor.awaySourceMatchId)) {
+    const source = [cursor.homeSourceMatchId, cursor.awaySourceMatchId].find((id) => id
+      && matches[(numbers.get(id) ?? 0) - 1]?.winnerTeamId === tracked);
+    if (!source || route.has(source)) break;
+    route.add(source);
+    cursor = matches[numbers.get(source)! - 1];
   }
-
-  const terminalTournament = bracket.tournamentStatus === "completed"
-    || bracket.tournamentStatus === "cancelled";
-  const canManageMatches = bracket.capabilities.canManage && !terminalTournament;
-  const canScheduleMatches = bracket.capabilities.canScheduleMatches && !terminalTournament;
-  const canReportMatches = bracket.capabilities.canReportMatches && !terminalTournament;
-  const resolvedMatchHeight = canManageMatches ? MATCH_H_MANAGE : MATCH_H_VIEW;
-  const model = buildLayout(bracket, resolvedMatchHeight);
-  const scale = zoom / 100;
-  const layoutScope = `bracket-layout-${stableNumericId(bracket.tournamentId)}`;
-  const layoutCss = bracketLayoutCss(layoutScope, model, scale, resolvedMatchHeight);
-
+  const planned = new Set<string>();
+  cursor = selected;
+  for (let i = current + 1; i < groups.length; i++) {
+    const next = groups[i].find((item) => item.homeSourceMatchId === cursor.id || item.awaySourceMatchId === cursor.id);
+    if (!next) break;
+    planned.add(cursor.id);
+    cursor = next;
+  }
+  const visible = cards.filter(({ index, y, x, match }) => cards.length <= 128 || index === focus
+    || target === `match-${match.id}` || (x + cardWidth >= scroll.x - column && x <= scroll.x + size.width + column
+      && y >= scroll.y - 350 && y <= scroll.y + size.height + 350));
+  const rendered = new Set(visible.map(({ match }) => match.id));
+  const band = geometry.bands[current];
+  if (guide) {
+    return <section className="bracket-detail bracket-guide" onKeyDown={(event) => {
+      if (event.key === "Escape") setGuide(false);
+    }}>
+      <button type="button" onClick={() => setGuide(false)}><ChevronLeft size={16} />{t("bracket.back")}</button>
+      <h2>{t("bracket.guide")}</h2>
+      <dl>{[Hand, GitFork, MapIcon, Search, Plus, LocateFixed].map((Icon, index) =>
+        <div key={index}><dt><Icon size={18} />{t(`bracket.tip${index}`)}</dt>
+          <dd>{t(`bracket.tip${index}Text`)}</dd></div>)}</dl>
+    </section>;
+  }
+  const map = <BracketMap groups={groups} title={titles[current]} number={focus + 1}
+    guide={() => { setExpanded(false); setGuide(true); }} disabled={busy || Boolean(target)}
+    column={current} origin={origin} jump={jump} viewport={{ width: size.width / width, height: Math.min(1, size.height / band.height) }}
+    offset={{ x: scroll.x / width, y: Math.max(0, Math.min(1 - size.height / band.height, (scroll.y - band.top) / band.height)) }} />;
   return (
-    <div className="bracket-wrap" id={layoutScope}>
-      <style nonce={nonce ?? undefined}>{layoutCss}</style>
-      <div className="floating-zoom" aria-label={t("bracket.zoomControls")}>
-        <button
-          className="floating-zoom-button"
-          type="button"
-          onClick={() => setZoom((value) => Math.min(210, value + 20))}
-          aria-label={t("tournament.bracketZoomIn")}
-        >
-          <ZoomIn size={20} />
-        </button>
-        <button
-          className="floating-zoom-button"
-          type="button"
-          onClick={() => setZoom((value) => Math.max(30, value - 20))}
-          aria-label={t("tournament.bracketZoomOut")}
-        >
-          <ZoomOut size={20} />
-        </button>
+    <div className="bracket-wrap" id={scope} data-expanded={expanded} data-mode={editor.mode ?? ""}
+      data-compact={cardWidth / scale < 215} onKeyDown={(event) => {
+        if (event.key !== "Escape" || busy) return;
+        if (target) edit(null);
+        else if (mode) toggle(null);
+        else if (query) setQuery("");
+        else setExpanded(false);
+      }}>
+      <style nonce={nonce ?? undefined}>{layoutCss(scope, geometry, visible, scale)}</style>
+      {winner && <strong className="bracket-winner">{t("bracket.winner", { name: winner.name })}</strong>}
+      <div className="bracket-tools">
+        <div className="board-name">
+          <h2>{t("tournament.bracketTitle")}</h2>
+          <small>{[count(teamsById.size, "teams"), count(rounds.length, "rounds"), count(matches.length, "matches"),
+            t("bracket.moscow")].join(" · ")}</small>
+        </div>
+        {(schedule || scores) && <div className="grid-manage">
+          {schedule && <button type="button" data-testid="bracket-schedule-mode" disabled={busy}
+            aria-pressed={editor.mode === "schedule"} onClick={() => toggle("schedule")}>
+            <CalendarClock size={17} />{t("bracket.schedule")}
+          </button>}
+          {scores && <button type="button" className="manage-result" data-testid="bracket-score-mode" disabled={busy}
+            aria-pressed={editor.mode === "score"} onClick={() => toggle("score")}>
+            <Pencil size={16} />{t("bracket.score")}
+          </button>}
+        </div>}
+        <div className="board-search">
+          <label><Search size={17} />
+            <input type="search" aria-label={t("bracket.search")} placeholder={t("bracket.search")} value={query}
+              onChange={(event) => setQuery(event.target.value)} />
+          </label>
+          <button type="button" className="go-match" aria-label={t(own ? "bracket.matchMine" : "bracket.go")}
+            onClick={() => jump(own ?? active)}>
+            {own ? <LocateFixed size={18} /> : <Play size={16} />}<span>{t(own ? "bracket.matchMine" : "bracket.go")}</span>
+          </button>
+          <button type="button" className="bracket-expand" aria-label={t(expanded ? "bracket.collapse" : "bracket.expand")}
+            onClick={() => setExpanded(!expanded)}>{expanded ? <Minimize size={18} /> : <Maximize size={18} />}</button>
+        </div>
       </div>
-
-      {error ? <div className="bracket-error" role="alert">{error}</div> : null}
-
-      <section
-        className={["bracket-shell", panning ? "is-panning" : ""].filter(Boolean).join(" ")}
-        aria-label={t("tournament.bracketTitle")}
-        data-testid="bracket-shell"
-        onPointerCancel={endPan}
-        onPointerDown={beginPan}
-        onPointerLeave={endPan}
-        onPointerMove={movePan}
-        onPointerUp={endPan}
-        ref={shellRef}
-      >
-        <div
-          className="bracket-viewport"
-          data-testid="bracket-viewport"
-        >
+      {term && <div className="bracket-results">
+        {results.length ? results.map(({ index, names }) => <button key={index} type="button"
+          onClick={() => jump(matches[index])}>#{index + 1} {names}</button>) : t("bracket.noResults")}
+      </div>}
+      {editor.mode && <div className="bracket-workline">
+        <span role="status">{notice || instructions}</span><div ref={setWorkline} />
+      </div>}
+      {error && <div className="bracket-error" role="alert">{error}</div>}
+      {!expanded && rail && createPortal(map, rail)}
+      {showMap && <div className="inline-map">{map}</div>}
+      <section className={panning ? "bracket-shell is-panning" : "bracket-shell"}
+        aria-label={t("tournament.bracketTitle")} tabIndex={0} data-testid="bracket-shell"
+        onScroll={(event) => {
+          const shell = event.currentTarget;
+          const i = Math.floor((shell.scrollLeft + size.width / 2 - geometry.pad) / column);
+          const centerBand = geometry.bands[Math.max(0, Math.min(groups.length - 1, i))];
+          const radius = Math.min(56 * scale, size.height / 4);
+          const min = centerBand.top + radius - size.height / 2;
+          const max = centerBand.top + centerBand.height - radius - size.height / 2;
+          if (shell.scrollTop < min - 1 || shell.scrollTop > max + 1) {
+            shell.scrollTop = Math.max(min, Math.min(max, shell.scrollTop));
+          }
+          setScroll({ x: shell.scrollLeft, y: shell.scrollTop });
+        }}
+        onClickCapture={(event) => {
+          if (suppressClick.current && event.detail) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
+        onPointerCancel={endPan} onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} ref={shellRef}>
+        <div className="bracket-viewport" data-testid="bracket-viewport">
+          <div className="bracket-heads">
+            {groups.map((group, i) => <RoundHeader {...editor} title={titles[i]} match={group[0]} key={group[0].id}
+              current={activeColumn === i} jump={() => jumpColumn(i)} />)}
+          </div>
           <div className="bracket-canvas">
-            <svg
-              className="bracket-lines"
-              width={model.width}
-              height={model.height}
-              viewBox={`0 0 ${model.width} ${model.height}`}
-              aria-hidden="true"
-            >
-              {model.paths.map((path) => <path d={path} key={path} />)}
+            <svg className="bracket-lines" width={width} height={geometry.height} aria-hidden="true">
+              {geometry.lines.map(({ id, next, d }) => (rendered.has(id) || rendered.has(next)) && <path key={id} d={d}
+                className={planned.has(id) ? "planned-wire" : route.has(id) ? "active-wire" : undefined} />)}
             </svg>
-            {model.matches.map(({ match }, matchIndex) => (
-              <MatchCard
-                bracket={bracket}
-                busy={busy}
-                canReportMatches={canReportMatches}
-                canScheduleMatches={canScheduleMatches}
-                layoutIndex={matchIndex}
-                key={match.id}
-                match={match}
-                mutate={mutate}
-                slug={slug}
-                t={t}
-              />
+            {visible.map(({ match, index }) => (
+              <MatchCard {...editor} match={match} layoutIndex={index}
+                key={`${match.id}-${match.teamAId}-${match.teamBId}`}
+                highlight={index === focus ? "selected" : route.has(match.id) ? "route" : undefined}
+                openTeam={(id) => onViewChange("teams", { teamId: id })}
+                openMatch={() => {
+                  const shell = shellRef.current;
+                  if (shell) savePosition({
+                    tournamentId: bracket.tournamentId, selectedId: selected.id, expanded, zoom, size,
+                    scroll: { x: shell.scrollLeft, y: shell.scrollTop },
+                  });
+                  onViewChange("bracket", { matchId: match.id });
+                }} />
             ))}
           </div>
         </div>
       </section>
+      <div className="floating-zoom" aria-label={t("bracket.zoomControls")}>
+        <div className="grid-zoom">
+          <button type="button" disabled={scale <= (mode ? .88 : .55)} onClick={() => zoomAt(scale - .15)}
+            aria-label={t("tournament.bracketZoomOut")}><Minus size={16} /></button>
+          <button type="button" onClick={() => setZoom(null)} aria-label={t("bracket.resetZoom")}>{Math.round(scale * 100)}%</button>
+          <button type="button" disabled={scale >= 1.65} onClick={() => zoomAt(scale + .15)}
+            aria-label={t("tournament.bracketZoomIn")}><Plus size={16} /></button>
+        </div>
+        <button type="button" aria-label={t("bracket.recenter")} onClick={() => jump(selected)}><LocateFixed size={17} /></button>
+        <button type="button" className="map-toggle" aria-pressed={showMap} onClick={() => setShowMap(!showMap)}
+          aria-label={t("bracket.map")}><MapIcon size={16} /></button>
+        <span><GitFork size={15} />{left === right ? titles[left] : t("bracket.range", { first: left + 1, last: right + 1 })}</span>
+        <div className="grid-jump">
+          <button type="button" disabled={!current} aria-label={t("bracket.prevRound")}
+            onClick={() => jumpColumn(current - 1)}><ChevronLeft size={16} /></button>
+          <select aria-label={t("bracket.jump")} value={current} onChange={(event) => jumpColumn(Number(event.target.value))}>
+            {titles.map((title, i) => <option value={i} key={title}>{title}</option>)}
+          </select>
+          <button type="button" disabled={current === groups.length - 1} aria-label={t("bracket.nextRound")}
+            onClick={() => jumpColumn(current + 1)}><ChevronRight size={16} /></button>
+          {final && <button type="button" onClick={() => jump(final)}><Trophy size={15} />{t("tournament.finalLabel")}</button>}
+        </div>
+      </div>
     </div>
   );
 }
 
-type MatchCardProps = {
-  bracket: Bracket;
-  busy: boolean;
-  canReportMatches: boolean;
-  canScheduleMatches: boolean;
-  layoutIndex: number;
-  match: Match;
-  mutate: (path: string, init: RequestInit, reportMatchId?: string) => Promise<boolean>;
-  slug: string;
-  t: (key: string, params?: Record<string, string | number | null | undefined>) => string;
-};
+type CardPosition = { x: number; y: number; match: Match; index: number };
 
-function MatchCard(props: MatchCardProps) {
-  const { bracket, canReportMatches, canScheduleMatches, layoutIndex, match } = props;
-  const slots = [
-    { teamId: match.teamAId, label: match.homeLabel },
-    { teamId: match.teamBId, label: match.awayLabel },
-  ];
-
-  return (
-    <article
-      className="match"
-      data-bracket-match-index={layoutIndex}
-      data-testid="bracket-match"
-    >
-      <div className="match-schedule">
-        {canScheduleMatches ? (
-          <MatchScheduleControls {...props} />
-        ) : match.scheduledAt ? (
-          <time dateTime={match.scheduledAt}>{formatMatchSchedule(match.scheduledAt)}</time>
-        ) : null}
-      </div>
-
-      <div className="match-frame">
-        <header className="match-meta">
-          <strong>{match.matchFormat.toUpperCase()}</strong>
-        </header>
-        {slots.map((slot, sideIndex) => {
-          const team = slot.teamId
-            ? bracket.teams.find((item) => item.id === slot.teamId) ?? null
-            : null;
-          const scoreValue = sideIndex === 0 ? match.scoreA : match.scoreB;
-          return (
-            <TeamSlot
-              isWinner={Boolean(team && match.winnerTeamId === team.id)}
-              key={`${match.id}-${sideIndex}`}
-              label={team?.name ?? (slot.teamId ? slot.label : "")}
-              score={scoreValue}
-              team={team}
-            />
-          );
-        })}
-      </div>
-
-      {canReportMatches ? <MatchScoreControls {...props} /> : null}
-    </article>
-  );
+function dimensions(w: number, editing: boolean) {
+  const columns = w < 738 ? 2 : w < 1500 ? 3 : 5;
+  const step = w < 350 ? 194 : w < 498 ? 216 : w < 578 ? 274 : Math.max(316, w / columns);
+  const card = w < 350 ? 168 : w < 498 ? 184 : w < 578 ? 222 : Math.min(330, Math.round(step * .76));
+  const fit = editing && w < 550 ? 1 : Math.min(1, Math.max(.74, w / (columns * step)));
+  return { card: Math.max(editing ? 300 : 0, card), step: Math.max(editing ? 330 : 0, step), fit };
 }
 
-function MatchScheduleControls({ bracket, busy, canScheduleMatches, match, mutate, slug, t }: MatchCardProps) {
-  const [schedule, setSchedule] = useState<ScheduleDraft>(() => scheduleDraftFromIso(match.scheduledAt));
-  const scheduleEditedRef = useRef(false);
-  const scheduleMatchIdRef = useRef(match.id);
-
-  useEffect(() => {
-    if (scheduleMatchIdRef.current !== match.id) {
-      scheduleMatchIdRef.current = match.id;
-      scheduleEditedRef.current = false;
-    }
-    const serverSchedule = scheduleDraftFromIso(match.scheduledAt);
-    setSchedule((current) => {
-      const currentIso = scheduleDraftToIso(current);
-      const matchesServerSchedule = Boolean(
-        currentIso
-        && match.scheduledAt
-        && Date.parse(currentIso) === Date.parse(match.scheduledAt)
-      );
-      if (matchesServerSchedule) {
-        scheduleEditedRef.current = false;
-        return serverSchedule;
+function layout(model: ReturnType<typeof graph>, size: { width: number; height: number },
+  shape: ReturnType<typeof dimensions>, scale: number, selected: Match) {
+  const { groups, numbers, rounds } = model;
+  const w = size.width;
+  const cardWidth = shape.card * scale;
+  const column = shape.step * scale;
+  const width = Math.max(w, groups.length * column);
+  const pad = (width - groups.length * column) / 2;
+  // Center the selected branch. Far rounds stay compact even in an 8192-team tree.
+  const current = rounds.indexOf(selected.roundNumber);
+  const base = Math.max(0, Math.min(current - 1, groups.length - 3));
+  const row = groups[current].indexOf(selected);
+  const paired = current === base + 1 && groups[current].length % 2 === 0 && size.height >= 366 * scale;
+  const axis = (paired ? (row - row % 2 + 1) : row + .5) / groups[current].length;
+  const pitch = groups.map((_, i) => 121 * scale * 2 ** Math.max(0, Math.min(2, i - base)));
+  const heights = groups.map((group, i) => group.length * pitch[i]);
+  const height = Math.max(size.height, ...heights);
+  const center = Math.max(size.height / 2, Math.min(height - size.height / 2, axis * height));
+  const bands = heights.map((h) => ({
+    height: h,
+    top: Math.max(0, Math.min(height - h, center - h * axis)),
+  }));
+  const cards: CardPosition[] = [];
+  const lines: { id: string; next: string; d: string }[] = [];
+  groups.forEach((group, i) => {
+    const x = pad + i * column + (column - cardWidth) / 2;
+    group.forEach((match, row) => {
+      const cy = bands[i].top + pitch[i] * (row + .5);
+      cards.push({ match, index: cards.length, x, y: cy - 50 * scale });
+      const sources = [match.homeSourceMatchId, match.awaySourceMatchId];
+      for (const id of sources) {
+        if (!id) continue;
+        const source = cards[(numbers.get(id) ?? 0) - 1];
+        if (!source) continue;
+        const edge = source.x + cardWidth;
+        const sibling = sources.find((key) => key && key !== id);
+        const other = sibling ? cards[(numbers.get(sibling) ?? 0) - 1] : null;
+        const mid = other ? (source.y + other.y) / 2 + 50 * scale : cy;
+        const shift = Math.abs(mid - cy) / (121 * scale);
+        const fork = edge + (x - edge) * (shift < .001 ? .5 : .31);
+        const turn = edge + (x - edge) * (.51 + .4 * shift / (1 + shift));
+        const start = `M${edge} ${source.y + 50 * scale}H${fork}V${mid}`;
+        lines.push({ id, next: match.id, d: start + (shift < .001 ? "" : `H${turn}V${cy}`) + `H${x}` });
       }
-      if (scheduleEditedRef.current) {
-        return current;
-      }
-      return serverSchedule;
     });
-  }, [match.id, match.scheduledAt]);
-
-  const scheduleBounds = matchScheduleBounds(bracket.matches, match);
-  const scheduleIso = scheduleDraftToIso(schedule);
-  const scheduleChanged = Boolean(
-    scheduleIso
-    && (!match.scheduledAt || Date.parse(scheduleIso) !== Date.parse(match.scheduledAt))
-  );
-  const scheduleValid = Boolean(
-    scheduleIso
-    && scheduleIso >= scheduleBounds.min
-    && (!scheduleBounds.max || scheduleIso <= scheduleBounds.max)
-  );
-
-  const saveSchedule = async () => {
-    if (!canScheduleMatches || !scheduleIso || !scheduleValid) {
-      return;
-    }
-    await mutate(`/tournaments/${slug}/matches/${match.id}/schedule`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        scheduled_at: scheduleIso,
-        expected_revision: bracket.revision,
-      }),
-    });
-  };
-
-  const selectedDate = schedule.date;
-  const minDraft = scheduleDraftFromIso(scheduleBounds.min);
-  const maxDraft = scheduleBounds.max ? scheduleDraftFromIso(scheduleBounds.max) : null;
-
-  return (
-    <div className="match-schedule-controls">
-      <input
-        aria-label={`${t("bracket.matchDate")} ${match.roundNumber}-${match.matchOrder}`}
-        disabled={busy}
-        max={maxDraft?.date}
-        min={minDraft.date}
-        onInput={(event) => {
-          const date = event.currentTarget.value;
-          scheduleEditedRef.current = true;
-          setSchedule((current) => ({ ...current, date }));
-        }}
-        type="date"
-        value={schedule.date}
-      />
-      <input
-        aria-label={`${t("bracket.matchTime")} ${match.roundNumber}-${match.matchOrder}`}
-        disabled={busy}
-        max={maxDraft && selectedDate === maxDraft.date ? maxDraft.time : undefined}
-        min={selectedDate === minDraft.date ? minDraft.time : undefined}
-        onInput={(event) => {
-          const time = event.currentTarget.value;
-          scheduleEditedRef.current = true;
-          setSchedule((current) => ({ ...current, time }));
-        }}
-        step="600"
-        type="time"
-        value={schedule.time}
-      />
-      <button
-        aria-label={t("bracket.saveSchedule")}
-        disabled={busy || !scheduleValid || !scheduleChanged}
-        onClick={() => void saveSchedule()}
-        type="button"
-      >
-        {t("common.ok")}
-      </button>
-    </div>
-  );
-}
-
-function MatchScoreControls({ bracket, busy, canReportMatches, match, mutate, slug, t }: MatchCardProps) {
-  const [score, setScore] = useState<ScoreDraft>({
-    home: match.scoreA === null ? "" : String(match.scoreA),
-    away: match.scoreB === null ? "" : String(match.scoreB),
   });
-
-  useEffect(() => {
-    setScore({
-      home: match.scoreA === null ? "" : String(match.scoreA),
-      away: match.scoreB === null ? "" : String(match.scoreB),
-    });
-  }, [match.scoreA, match.scoreB, match.id]);
-
-  const reportStatusAllowed = match.status === "scheduled" || match.status === "live";
-  const scoreValid = scoreMatchesFormat(score, match.matchFormat);
-
-  const report = async () => {
-    if (!canReportMatches || !scoreValid) {
-      return;
-    }
-    await mutate(`/tournaments/${slug}/matches/${match.id}/report?return_bracket=summary`, {
-      method: "POST",
-      body: JSON.stringify({
-        home_score: Number(score.home),
-        away_score: Number(score.away),
-        expected_revision: bracket.revision,
-      }),
-    }, match.id);
-  };
-
-  return (
-    <div className="match-controls">
-      <div className="match-score-controls">
-        <input
-          aria-label={t("tournament.homeScore")}
-          disabled={busy || !match.ready || !reportStatusAllowed}
-          max="99"
-          min="0"
-          onChange={(event) => setScore((current) => ({ ...current, home: event.target.value }))}
-          type="number"
-          value={score.home}
-        />
-        <span>:</span>
-        <input
-          aria-label={t("tournament.awayScore")}
-          disabled={busy || !match.ready || !reportStatusAllowed}
-          max="99"
-          min="0"
-          onChange={(event) => setScore((current) => ({ ...current, away: event.target.value }))}
-          type="number"
-          value={score.away}
-        />
-        <button
-          type="button"
-          disabled={
-            busy
-            || !match.ready
-            || !reportStatusAllowed
-            || !scoreValid
-          }
-          onClick={() => void report()}
-        >
-          {t("bracket.report")}
-        </button>
-      </div>
-    </div>
-  );
+  return { cards, lines, width, height, column, cardWidth, pad, groups, center, bands };
 }
 
-function formatMatchSchedule(value: string): string {
-  return `${moscowScheduleFormatter.format(new Date(value))} МСК`;
-}
-
-function scheduleDraftFromIso(value: string | null): ScheduleDraft {
-  if (!value) {
-    return { date: "", time: "" };
-  }
-  const parts = scheduleInputFormatter.formatToParts(new Date(value));
-  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
-  return {
-    date: `${part("year")}-${part("month")}-${part("day")}`,
-    time: `${part("hour")}:${part("minute")}`,
-  };
-}
-
-function scheduleDraftToIso(value: ScheduleDraft): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/u.test(value.date) || !/^\d{2}:\d{2}$/u.test(value.time)) {
-    return null;
-  }
-  const parsed = new Date(`${value.date}T${value.time}:00+03:00`);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
-}
-
-function matchScheduleBounds(matches: Match[], match: Match): ScheduleBounds {
-  const sourceIds = new Set(
-    [match.homeSourceMatchId, match.awaySourceMatchId].filter((value): value is string => Boolean(value))
-  );
-  const sourceTimes = matches
-    .filter((item) => sourceIds.has(item.id) && item.scheduledAt)
-    .map((item) => new Date(item.scheduledAt as string).toISOString());
-  const dependentTimes = matches
-    .filter((item) => (
-      (item.homeSourceMatchId === match.id || item.awaySourceMatchId === match.id)
-      && item.scheduledAt
-    ))
-    .map((item) => new Date(item.scheduledAt as string).toISOString());
-  const now = new Date(Date.now() + 60_000);
-  now.setUTCSeconds(0, 0);
-  const minimum = [now.toISOString(), ...sourceTimes].sort().at(-1) as string;
-  const maximum = dependentTimes.length ? dependentTimes.sort().at(0) ?? null : null;
-  return { min: minimum, max: maximum };
-}
-
-function TeamSlot({
-  isWinner,
-  label,
-  score,
-  team,
-}: {
-  isWinner: boolean;
-  label: string;
-  score: number | null;
-  team: Team | null;
-}) {
-  return (
-    <div
-      className={[
-        "team",
-        isWinner ? "winner" : "",
-      ].filter(Boolean).join(" ")}
-    >
-      <div className="team-slot-content">
-        <span className="seed"><span className="seed-value">{team?.seed ?? ""}</span></span>
-        <span className="team-name" data-testid="bracket-team-name">
-          <span className="team-name-copy">
-            <span className="team-name-label">{label}</span>
-            {team?.starterStrength !== null && team?.starterStrength !== undefined ? (
-              <small>{team.starterStrength.toFixed(1)}</small>
-            ) : null}
-          </span>
-        </span>
-        <span className="score"><span className="score-value">{team ? score ?? "-" : ""}</span></span>
-      </div>
-    </div>
-  );
-}
-
-function buildLayout(bracket: Bracket, matchHeight: number) {
-  const rounds = roundNumbers(bracket);
-  const firstRoundCount = Math.max(
-    1,
-    bracket.matches.filter((match) => match.roundNumber === rounds[0]).length,
-  );
-  const firstRoundStep = matchHeight + GAP_Y;
-  const height = firstRoundCount * matchHeight + (firstRoundCount - 1) * GAP_Y;
-  const width = rounds.length * MATCH_W + Math.max(0, rounds.length - 1) * GAP_X;
-  const positions = new Map<number, RoundPosition[]>();
-  const matches: LayoutMatch[] = [];
-  const paths: string[] = [];
-
-  rounds.forEach((roundNumber, roundIndex) => {
-    const roundMatches = bracket.matches
-      .filter((match) => match.roundNumber === roundNumber)
-      .sort((left, right) => left.matchOrder - right.matchOrder);
-    const x = roundIndex * (MATCH_W + GAP_X);
-    const step = firstRoundStep * Math.pow(2, roundIndex);
-    const top = ((Math.pow(2, roundIndex) - 1) * firstRoundStep) / 2;
-    const roundPositions: RoundPosition[] = [];
-    roundMatches.forEach((match, matchIndex) => {
-      const y = top + matchIndex * step;
-      roundPositions.push({
-        cxLeft: x,
-        cxRight: x + MATCH_W,
-        cy: y + MATCH_FRAME_CENTER_Y,
-      });
-      matches.push({ match, x, y });
-    });
-    positions.set(roundNumber, roundPositions);
-  });
-
-  for (let roundIndex = 0; roundIndex < rounds.length - 1; roundIndex += 1) {
-    const current = positions.get(rounds[roundIndex]) ?? [];
-    const next = positions.get(rounds[roundIndex + 1]) ?? [];
-    next.forEach((target, index) => {
-      const first = current[index * 2];
-      const second = current[index * 2 + 1];
-      if (!first || !second) {
-        return;
-      }
-      const joinX = first.cxRight + GAP_X / 2;
-      paths.push(`M${first.cxRight} ${first.cy} H${joinX}`);
-      paths.push(`M${second.cxRight} ${second.cy} H${joinX}`);
-      paths.push(`M${joinX} ${first.cy} V${second.cy}`);
-      paths.push(`M${joinX} ${target.cy} H${target.cxLeft}`);
-    });
-  }
-
-  return { width, height, matches, paths };
-}
-
-function bracketLayoutCss(
-  scope: string,
-  model: ReturnType<typeof buildLayout>,
-  scale: number,
-  matchHeight: number,
-): string {
-  const geometry = [
-    model.width,
-    model.height,
-    scale,
-    matchHeight,
-    ...model.matches.flatMap(({ x, y }) => [x, y]),
-  ];
-  if (geometry.some((value) => !Number.isFinite(value) || value < 0)) {
-    return "";
-  }
-
-  const cssNumber = (value: number) => String(Math.round(value * 1000) / 1000);
-  const scaledWidth = model.width * scale;
-  const scaledHeight = model.height * scale;
+function layoutCss(scope: string, model: ReturnType<typeof layout>, visible: CardPosition[], scale: number) {
+  const { width, height, cardWidth, column, pad } = model;
   const rules = [
-    `#${scope} .bracket-viewport{width:100%;min-width:${cssNumber(scaledWidth + 120)}px;height:${cssNumber(scaledHeight + 120)}px}`,
-    `#${scope} .bracket-canvas{width:${cssNumber(model.width)}px;height:${cssNumber(model.height)}px;transform:scale(${cssNumber(scale)});transform-origin:top left;margin-left:max(36px,calc((100% - ${cssNumber(scaledWidth)}px)/2));margin-top:56px}`,
+    `#${scope} .bracket-viewport{width:${width}px;height:${height + 43}px}`,
+    `#${scope} .bracket-canvas{height:${height}px;background-size:${24 * scale}px ${24 * scale}px}`,
+    `#${scope} .match-frame{width:${cardWidth / scale}px;transform:scale(${scale})}`,
   ];
-  model.matches.forEach(({ x, y }, index) => {
-    rules.push(
-      `#${scope} [data-bracket-match-index="${index}"]{left:${cssNumber(x)}px;top:${cssNumber(y)}px;height:${cssNumber(matchHeight)}px}`,
-    );
+  model.groups.forEach((group, index) => {
+    if (Number.isInteger(group[0].roundNumber)) {
+      rules.push(`#${scope} [data-round="${group[0].roundNumber}"]{left:${pad + index * column}px;width:${column}px}`);
+    }
   });
+  for (const { index, x, y } of visible) {
+    rules.push(`#${scope} [data-bracket-match-index="${index}"]{left:${x}px;top:${y}px}`);
+  }
   return rules.join("\n");
+}
+
+function BracketMap({ groups, title, number, column, origin, offset, viewport, jump, guide, disabled }: {
+  guide: () => void;
+  disabled: boolean;
+  groups: Match[][];
+  title: string;
+  number: number;
+  column: number;
+  origin: number;
+  offset: { x: number; y: number };
+  viewport: { width: number; height: number };
+  jump: (match: Match) => void;
+}) {
+  const { t } = useI18n();
+  const width = groups.length * 16;
+  return <section className="bracket-map">
+    <strong>{t("bracket.map")}<button type="button" onClick={guide} disabled={disabled}
+      aria-label={t("bracket.guide")} title={t("bracket.guide")}><Info size={15} /></button></strong>
+    <button type="button" aria-label={t("bracket.mapHelp")} onClick={(event) => {
+      const box = event.currentTarget.getBoundingClientRect();
+      if (!event.detail) return jump(groups[column][Math.floor(origin * groups[column].length)]);
+      const x = Math.floor(groups.length * (event.clientX - box.left) / box.width);
+      const group = groups[Math.max(0, Math.min(groups.length - 1, x))];
+      jump(group[Math.max(0, Math.min(group.length - 1, Math.floor(group.length * (event.clientY - box.top) / box.height)))]);
+    }}>
+      <svg viewBox={`0 0 ${width} 126`} preserveAspectRatio="none" aria-hidden="true">
+        {groups.map((group, i) => {
+          const count = Math.min(24, group.length);
+          const next = Math.min(24, groups[i + 1]?.length ?? 0);
+          const x = i * 16 + 8;
+          return Array.from({ length: count }, (_, j) => {
+            const y = 4 + (j + .5) * 118 / count;
+            const y2 = next ? 4 + (Math.floor((j + .5) * next / count) + .5) * 118 / next : 0;
+            return <g key={j}>
+              {next > 0 && <path d={`M${x} ${y}h8V${y2}h8`} stroke="#3a476b" strokeWidth=".85" fill="none" />}
+              <rect x={x - 4.5} y={y - 1.6} width="9" height="3.2"
+                fill={i === column ? "#49cdb2" : i < column ? "#7972c9" : "#566784"} />
+            </g>;
+          });
+        })}
+        <rect x={offset.x * width} y={Math.min(.9, offset.y) * 118 + 4}
+          width={Math.min(width, width * viewport.width)} height={Math.max(.1, viewport.height) * 118} />
+        <circle cx={column * 16 + 8} cy={4 + origin * 118} r="2.7" fill="white" />
+      </svg>
+    </button>
+    <small>{title} · {t("bracket.match", { number })}</small>
+  </section>;
 }
 
 function stableNumericId(value: string): number {
@@ -706,35 +754,4 @@ function stableNumericId(value: string): number {
     hash = Math.imul(hash, 16777619);
   }
   return hash >>> 0;
-}
-
-function roundNumbers(bracket: Bracket): number[] {
-  return [...new Set(bracket.matches.map((match) => match.roundNumber))]
-    .sort((left, right) => left - right);
-}
-
-function scoreMatchesFormat(score: ScoreDraft, matchFormat: string): boolean {
-  if (score.home === "" || score.away === "") {
-    return false;
-  }
-  const home = Number(score.home);
-  const away = Number(score.away);
-  const winsRequired = winsRequiredForFormat(matchFormat);
-  if (!Number.isInteger(home) || !Number.isInteger(away) || home < 0 || away < 0) {
-    return false;
-  }
-  if (home === away) {
-    return false;
-  }
-  return Math.max(home, away) === winsRequired && Math.min(home, away) < winsRequired;
-}
-
-function winsRequiredForFormat(matchFormat: string): number {
-  if (matchFormat === "bo5") {
-    return 3;
-  }
-  if (matchFormat === "bo3") {
-    return 2;
-  }
-  return 1;
 }

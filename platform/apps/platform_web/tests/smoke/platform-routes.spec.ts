@@ -502,7 +502,7 @@ test("document CSP uses one fresh nonce and leaves static responses unscoped", a
     ?? detailHeaders["content-security-policy-report-only"]
     ?? "";
   const documentNonce = detailPolicy.match(/'nonce-([A-Za-z0-9+/]+={0,2})'/)?.[1] ?? "";
-  await page.locator(".bracket-open-link").click();
+  await page.getByRole("tab", { name: "Сетка" }).click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5\/bracket$/);
   await expect.poll(() => bracketRscHeaders.length).toBeGreaterThan(0);
   for (const responseHeaders of await Promise.all(bracketRscHeaders)) {
@@ -571,71 +571,6 @@ test("document CSP uses one fresh nonce and leaves static responses unscoped", a
   expect(appleIcon.headers()["content-security-policy-report-only"]).toBeUndefined();
   expect(appleIcon.headers()["reporting-endpoints"]).toBeUndefined();
 });
-
-async function expectSharedBracketTeamTemplate(page: Page) {
-  const match = page.getByTestId("bracket-match").first();
-  await expect(match.locator(".team-slot-content")).toHaveCount(2);
-  const geometry = await match.evaluate((element) => {
-    const frame = element.querySelector<HTMLElement>(".match-frame")!;
-    const meta = element.querySelector<HTMLElement>(".match-meta")!;
-    const rows = Array.from(element.querySelectorAll<HTMLElement>(".team-slot-content"));
-    const firstScore = rows[0].querySelector<HTMLElement>(".score")!;
-    return {
-      frameRight: frame.getBoundingClientRect().right,
-      metaDividerColor: getComputedStyle(meta).borderBottomColor,
-      rowDividerColor: getComputedStyle(rows[1], "::before").backgroundColor,
-      rowHeights: rows.map((row) => Number.parseFloat(getComputedStyle(row).height)),
-      cells: rows.map((row) => {
-        const rowBox = row.getBoundingClientRect();
-        const seed = row.querySelector<HTMLElement>(".seed")!;
-        const seedValue = row.querySelector<HTMLElement>(".seed-value")!;
-        const name = row.querySelector<HTMLElement>(".team-name")!;
-        const nameCopy = row.querySelector<HTMLElement>(".team-name-copy")!;
-        const label = row.querySelector<HTMLElement>(".team-name-label")!;
-        const strength = row.querySelector<HTMLElement>(".team-name small");
-        const score = row.querySelector<HTMLElement>(".score")!;
-        const scoreValue = row.querySelector<HTMLElement>(".score-value")!;
-        const seedValueBox = seedValue.getBoundingClientRect();
-        const nameCopyBox = nameCopy.getBoundingClientRect();
-        const labelBox = label.getBoundingClientRect();
-        const strengthBox = strength?.getBoundingClientRect() ?? null;
-        const scoreBox = score.getBoundingClientRect();
-        const scoreValueBox = scoreValue.getBoundingClientRect();
-        const labelStyle = getComputedStyle(label);
-        return {
-          seedCenterDelta: Math.abs((seedValueBox.top + seedValueBox.height / 2) - (rowBox.top + rowBox.height / 2)),
-          seedJustify: getComputedStyle(seed).justifyContent,
-          nameCenterDelta: Math.abs((nameCopyBox.top + nameCopyBox.height / 2) - (rowBox.top + rowBox.height / 2)),
-          nameJustify: getComputedStyle(name).justifyContent,
-          labelFontSize: Number.parseFloat(labelStyle.fontSize),
-          labelLineHeight: Number.parseFloat(labelStyle.lineHeight),
-          strengthBottomDelta: strengthBox ? Math.abs(strengthBox.bottom - labelBox.bottom) : 0,
-          scoreCenterXDelta: Math.abs((scoreValueBox.left + scoreValueBox.width / 2) - (scoreBox.left + scoreBox.width / 2)),
-          scoreCenterYDelta: Math.abs((scoreValueBox.top + scoreValueBox.height / 2) - (rowBox.top + rowBox.height / 2)),
-          scoreJustify: getComputedStyle(score).justifyContent,
-        };
-      }),
-      scoreBorderColor: getComputedStyle(firstScore).borderLeftColor,
-      scoreBorderWidth: getComputedStyle(firstScore).borderLeftWidth,
-      scoreRightInset: frame.getBoundingClientRect().right - firstScore.getBoundingClientRect().right,
-    };
-  });
-
-  expect(geometry.rowHeights).toEqual([40, 40]);
-  expect(geometry.cells.every((cells) => cells.seedCenterDelta <= 0.5)).toBe(true);
-  expect(geometry.cells.every((cells) => cells.seedJustify === "flex-start")).toBe(true);
-  expect(geometry.cells.every((cells) => cells.nameCenterDelta <= 0.5)).toBe(true);
-  expect(geometry.cells.every((cells) => cells.nameJustify === "flex-start")).toBe(true);
-  expect(geometry.cells.every((cells) => cells.labelLineHeight >= cells.labelFontSize * 1.2)).toBe(true);
-  expect(geometry.cells.every((cells) => cells.strengthBottomDelta <= 0.5)).toBe(true);
-  expect(geometry.cells.every((cells) => cells.scoreCenterXDelta <= 0.1)).toBe(true);
-  expect(geometry.cells.every((cells) => cells.scoreCenterYDelta <= 0.5)).toBe(true);
-  expect(geometry.cells.every((cells) => cells.scoreJustify === "center")).toBe(true);
-  expect(geometry.scoreBorderWidth).toBe("1px");
-  expect(geometry.scoreBorderColor).toBe(geometry.metaDividerColor);
-  expect(geometry.rowDividerColor).toBe(geometry.metaDividerColor);
-  expect(geometry.scoreRightInset).toBeLessThanOrEqual(1.1);
-}
 
 async function expectTournamentCardMetadata(card: Locator) {
   const layout = await card.evaluate((element) => {
@@ -720,7 +655,7 @@ const routes = [
   { path: "/terms", name: "terms", title: "Условия использования | Old Sparky Arena", visibleText: "Назначение платформы" },
   { path: "/tournaments", name: "tournaments", title: "Турниры | Old Sparky Arena", visibleText: "Night Veil Open #5" },
   { path: "/tournaments/new", name: "create tournament", title: "Создать турнир | Old Sparky Arena", visibleText: "Создать турнир" },
-  { path: "/tournaments/night-veil-open-5", name: "tournament detail", title: "Турнир | Old Sparky Arena", visibleText: "Описание" },
+  { path: "/tournaments/night-veil-open-5", name: "tournament detail", title: "Турнир | Old Sparky Arena", visibleText: "О турнире" },
   { path: "/tournaments/night-veil-open-5/bracket", name: "bracket", title: "Сетка турнира | Old Sparky Arena", visibleText: "Night Veil Open #5" },
   { path: "/auth/login", name: "login", title: "Вход | Old Sparky Arena", visibleText: "Вход" },
   { path: "/auth/register", name: "register", title: "Создать аккаунт | Old Sparky Arena", visibleText: "Создать аккаунт" },
@@ -1199,6 +1134,13 @@ test("unknown tournament detail and bracket stay 404 while the API is delayed", 
   }
 });
 
+async function openOpponentCard(page: Page) {
+  await page.getByRole("tab", { name: "Команды" }).click();
+  await page.locator(".bracket-team-list").getByRole("button", { name: /Neon Revenants/ }).click();
+  await page.locator(".bracket-squad").getByRole("button", { name: /ShadowHawk/ }).click();
+  await expect(page.locator(".squad-identity a")).toHaveText("ShadowHawk");
+}
+
 test("robots metadata stays singular across hydrated public, private, and missing navigation", async ({ page }) => {
   await authenticateTestUser(page);
   const profileNavigation = await page.goto("/profile/lisalexy");
@@ -1213,23 +1155,23 @@ test("robots metadata stays singular across hydrated public, private, and missin
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5$/u);
   await expectRobotsTag(page, null);
 
-  await page.getByRole("button", { name: "Состав" }).first().click();
-  await page.getByRole("row").filter({ hasText: "ShadowHawk" }).getByRole("link", { name: "Профиль" }).click();
+  await openOpponentCard(page);
+  await page.locator(".squad-identity a").click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5\/profiles\/u_shadow$/u);
   await expect(page.getByRole("heading", { name: "ShadowHawk" })).toBeVisible();
   await expectRobotsTag(page, /noindex,? ?nofollow/u);
 
   await page.getByRole("link", { name: "Назад к турниру", exact: true }).click();
-  await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5$/u);
+  await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5(?:\?tab=teams)?$/u);
   await expectRobotsTag(page, null);
+  await openOpponentCard(page);
 
   await page.context().addCookies([{
     name: "private-profile-missing-smoke",
     value: "1",
     url: "http://127.0.0.1:3100"
   }]);
-  await page.getByRole("button", { name: "Состав" }).first().click();
-  await page.getByRole("row").filter({ hasText: "ShadowHawk" }).getByRole("link", { name: "Профиль" }).click();
+  await page.locator(".squad-identity a").click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5\/profiles\/u_shadow$/u);
   await expect(page.getByRole("banner")).toHaveCount(1);
   await expectRobotsTag(page, /^noindex$/u);
@@ -1254,6 +1196,14 @@ test("site pages keep the same space between hero and working area", async ({ pa
 
   for (const path of ["/tournaments", "/info", "/profile/me", "/tournaments/night-veil-open-5"]) {
     await page.goto(path);
+    if (path === "/tournaments/night-veil-open-5") {
+      const cup = page.getByRole("tablist", { name: "Разделы турнира" });
+      await expect(cup).toBeVisible();
+      const header = await page.getByRole("main").getByRole("heading", { level: 1 }).locator("../../..").boundingBox();
+      const tabs = await cup.boundingBox();
+      expect(tabs!.y - header!.y - header!.height).toBeCloseTo(24, 0);
+      continue;
+    }
     const hero = page.locator(".hero-wrap:visible").last();
     const main = page.locator("main.main:visible").last();
     await expect(hero).toBeVisible();
@@ -1425,9 +1375,9 @@ test("authenticated tournament hydrates from one SSR workspace request", async (
   expect(rawDocument).toContain('class="header-profile-avatar"');
   expect(rawDocument).toContain('aria-label="Night Veil Open #5"');
   expect(rawDocument).toContain("route-loading-shell");
-  expect(rawDocument).not.toContain('class="top-detail-grid"');
+  expect(rawDocument).not.toContain('data-testid="registration-steps"');
   await expect(page.getByRole("heading", { name: "Night Veil Open #5", level: 1 })).toBeVisible();
-  await expect(page.locator(".top-detail-grid")).toBeVisible();
+  await expect(page.getByTestId("registration-steps")).toBeVisible();
 
   const bootstrapCount = await readSsrRequestCount(page, countScope, "/api/v1/auth/bootstrap");
   const usersMeCount = await readSsrRequestCount(page, countScope, "/api/v1/users/me");
@@ -2759,150 +2709,6 @@ test("bracket route does not fabricate teams when the API returns an empty brack
   await expect(page.getByTestId("bracket-team-name")).toHaveCount(0);
 });
 
-test("bracket uses zoom and mouse panning without a technical toolbar", async ({ page }, testInfo) => {
-  if (testInfo.project.name === "desktop") {
-    await page.setViewportSize({ width: 1920, height: 1080 });
-  }
-  await page.goto("/tournaments/night-veil-open-5/bracket");
-
-  await expect(page.getByRole("link", { name: "Назад к турниру" })).toHaveAttribute(
-    "href",
-    "/tournaments/night-veil-open-5"
-  );
-  await expect(page.locator(".bracket-toolbar")).toHaveCount(0);
-  await expect(page.locator(".team-drag-handle")).toHaveCount(0);
-  await expect(page.getByText(/Ревизия \d+/)).toHaveCount(0);
-  await expect(page.getByText("Зажмите мышь и двигайте сетку.")).toHaveCount(0);
-  await expect(page.getByLabel("Управление масштабом сетки")).toBeVisible();
-  await expect(page.getByText("R1 M1")).toHaveCount(0);
-  await expect(page.getByText("Запланирован", { exact: true })).toHaveCount(0);
-  await expect(page.locator(".match-meta")).toHaveText("BO3");
-  await expect(page.locator(".match-schedule-controls")).toHaveCount(0);
-  await expectSharedBracketTeamTemplate(page);
-  if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("bracket-guest-1920-loaded.png")
-    });
-  }
-
-  const shell = page.getByTestId("bracket-shell");
-  for (let index = 0; index < 6; index += 1) {
-    await page.getByLabel("Приблизить").click();
-  }
-  await shell.evaluate((node) => node.scrollIntoView({ block: "start" }));
-  const box = await shell.boundingBox();
-  expect(box).not.toBeNull();
-  const viewport = page.viewportSize();
-  expect(viewport).not.toBeNull();
-  await expect.poll(() => shell.evaluate((node) => (
-    node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight
-  ))).toBe(true);
-  const startX = box!.x + box!.width / 2;
-  const startY = Math.min(box!.y + box!.height - 30, viewport!.height - 30);
-  await page.mouse.move(startX, startY);
-  await page.mouse.down();
-  await page.mouse.move(startX - 120, startY - 80, { steps: 12 });
-  await page.mouse.up();
-  await expect.poll(() => shell.evaluate((node) => node.scrollLeft + node.scrollTop)).toBeGreaterThan(0);
-});
-
-test("organizer schedules a match above its teams while score controls stay below", async ({ page }, testInfo) => {
-  if (testInfo.project.name === "desktop") {
-    await page.setViewportSize({ width: 1920, height: 1080 });
-  }
-  let schedulePayload: Record<string, unknown> | null = null;
-  await page.context().addCookies([{
-    name: "bracket-manager-smoke",
-    value: "1",
-    url: "http://127.0.0.1:3100"
-  }]);
-  await page.route("**/api/v1/tournaments/bracket-manager-smoke/matches/m_night_final/schedule", async (route) => {
-    schedulePayload = route.request().postDataJSON();
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({})
-    });
-  });
-
-  await page.goto("/tournaments/bracket-manager-smoke/bracket");
-  const dateInput = page.getByRole("main").getByLabel("Дата матча 1-1");
-  const timeInput = page.getByRole("main").getByLabel("Время матча 1-1");
-  await dateInput.fill("2099-07-26");
-  await timeInput.fill("18:00");
-  await expect(dateInput).toHaveValue("2099-07-26");
-  await expect(timeInput).toHaveValue("18:00");
-  await page.getByRole("button", { name: "Сохранить время матча" }).first().click();
-  await expect.poll(() => schedulePayload).toMatchObject({
-    scheduled_at: "2099-07-26T15:00:00.000Z",
-    expected_revision: 0
-  });
-
-  const scheduleBox = await page.locator(".match-schedule").first().boundingBox();
-  const frameBox = await page.locator(".match-frame").first().boundingBox();
-  const scoreBox = await page.locator(".match-controls").first().boundingBox();
-  expect((scheduleBox?.y ?? 0) + (scheduleBox?.height ?? 0)).toBeLessThanOrEqual(frameBox?.y ?? 0);
-  expect((frameBox?.y ?? 0) + (frameBox?.height ?? 0)).toBeLessThanOrEqual(scoreBox?.y ?? 0);
-  await expect(page.getByTestId("bracket-match")).toHaveCount(3);
-  await expect(page.getByText(/Победитель четвертьфинала/)).toHaveCount(0);
-  await expect(page.getByTestId("bracket-match").nth(2).getByTestId("bracket-team-name")).toHaveText(["", ""]);
-  await expect(page.getByTestId("bracket-match").nth(2).locator(".seed, .score")).toHaveText(["", "", "", ""]);
-  await expect(page.getByTestId("bracket-match").locator(".emblem")).toHaveCount(0);
-  await expectSharedBracketTeamTemplate(page);
-  const teamCellAlignment = await page.getByTestId("bracket-match").first().locator(".team-slot-content").first().evaluate((row) => {
-    const seed = row.querySelector<HTMLElement>(".seed")!;
-    const name = row.querySelector<HTMLElement>(".team-name")!;
-    const score = row.querySelector<HTMLElement>(".score")!;
-    return {
-      seedAlign: getComputedStyle(seed).alignItems,
-      seedSelf: getComputedStyle(seed).alignSelf,
-      seedJustify: getComputedStyle(seed).justifyContent,
-      seedText: getComputedStyle(seed).textAlign,
-      nameAlign: getComputedStyle(name).alignItems,
-      nameSelf: getComputedStyle(name).alignSelf,
-      nameJustify: getComputedStyle(name).justifyContent,
-      nameText: getComputedStyle(name).textAlign,
-      scoreAlign: getComputedStyle(score).alignItems,
-      scoreSelf: getComputedStyle(score).alignSelf,
-      scoreJustify: getComputedStyle(score).justifyContent,
-      scoreText: getComputedStyle(score).textAlign,
-    };
-  });
-  expect(teamCellAlignment).toMatchObject({
-    seedAlign: "center",
-    seedSelf: "stretch",
-    seedJustify: "flex-start",
-    seedText: "left",
-    nameAlign: "center",
-    nameSelf: "stretch",
-    nameJustify: "flex-start",
-    nameText: "left",
-    scoreAlign: "center",
-    scoreSelf: "stretch",
-    scoreJustify: "center",
-    scoreText: "center",
-  });
-  const connectorAlignment = await page.evaluate(() => {
-    const path = document.querySelector<SVGPathElement>(".bracket-lines path")!;
-    const frame = document.querySelector<HTMLElement>("[data-testid='bracket-match'] .match-frame")!;
-    const point = path.ownerSVGElement!.createSVGPoint();
-    const start = path.getPointAtLength(0);
-    point.x = start.x;
-    point.y = start.y;
-    const screenPoint = point.matrixTransform(path.getScreenCTM()!);
-    const frameBox = frame.getBoundingClientRect();
-    return Math.abs(screenPoint.y - (frameBox.top + frameBox.height / 2));
-  });
-  expect(connectorAlignment).toBeLessThanOrEqual(2);
-  if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("bracket-team-alignment-1920-loaded.png")
-    });
-  }
-});
-
 test("primary navigation links point to Next routes", async ({ page }) => {
   await page.context().addCookies([{
     name: "deadlock_platform_session",
@@ -2917,11 +2723,9 @@ test("primary navigation links point to Next routes", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Создать турнир" })).toBeVisible();
 
   await page.goto("/tournaments/night-veil-open-5", { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("link", { name: "Перейти к сетке" })).toHaveAttribute("href", "/tournaments/night-veil-open-5/bracket");
-  await expect(page.getByRole("main").locator(".bracket-icon path")).toHaveAttribute(
-    "d",
-    "M10 8h14v12H10zM10 26h14v12H10zM10 44h14v12H10zM24 14h10v18h8M24 32h18M24 50h10V32M42 26h12v12H42z"
-  );
+  const grid = page.getByRole("tab", { name: "Сетка" });
+  await expect(grid).toHaveAttribute("href", "/tournaments/night-veil-open-5/bracket");
+  await expect(grid.locator("svg")).toHaveCount(1);
   await expect(page.locator(".tournament-description-text")).toHaveCSS("white-space", "pre-line");
   expect(await page.locator(".tournament-description-text").textContent()).toContain("платформы.\nРегистрируйтесь");
 });
@@ -2947,21 +2751,17 @@ test("create tournament page distinguishes an unavailable session from anonymous
 test("registration action panel has balanced top and bottom spacing", async ({ page }) => {
   await page.goto("/tournaments/night-veil-open-5");
 
-  const spacing = await page.getByRole("main").locator(".steps-panel").evaluate((panel) => {
+  const spacing = await page.locator("#stage-detail").evaluate((panel) => {
     const style = getComputedStyle(panel);
     return {
       top: Number.parseFloat(style.paddingTop),
       bottom: Number.parseFloat(style.paddingBottom)
     };
   });
-  expect(spacing.top).toBeGreaterThanOrEqual(16);
+  expect(spacing.top).toBeGreaterThanOrEqual(12);
   expect(Math.abs(spacing.top - spacing.bottom)).toBeLessThanOrEqual(1);
-  await expect(page.getByRole("main").getByTestId("registration-steps")).toContainText("Подтверждение с");
-  await expect(page.getByRole("main").getByTestId("registration-steps")).not.toContainText("Подтверждение участия с");
-  const actionWeights = await page.getByRole("main").locator(".steps-panel .primary-action, .steps-panel .disabled-action, .steps-panel .status-action").evaluateAll(
-    (actions) => actions.map((action) => getComputedStyle(action).fontWeight)
-  );
-  expect(actionWeights.every((weight) => Number(weight) <= 500)).toBe(true);
+  await expect(page.getByTestId("stage-1")).toHaveAccessibleName(/Подтверждение · 7 июня/);
+  await page.getByTestId("stage-0").click();
   const registrationSteps = page.getByRole("main").getByTestId("registration-steps");
   await expect(registrationSteps.getByText("Авторизуйтесь", { exact: true })).toBeVisible();
   await expect(registrationSteps.getByText("Авторизуйтесь", { exact: true })).toHaveAttribute("aria-disabled", "true");
@@ -3094,7 +2894,8 @@ test("create tournament form posts to API and navigates to detail", async ({ pag
     invite_code: "SMOKE2026X",
     format_slug: "solo",
     match_format: "bo1",
-    final_format: "bo3",
+    semifinal_format: "bo3",
+    final_format: "bo5",
     allowed_ranks: expect.arrayContaining(["Initiate", "Eternus"])
   });
   expect(bannerUploadPath).toBe("/api/v1/tournaments/night-veil-open-5/banner");
@@ -3262,10 +3063,20 @@ test("create tournament form uses organizer defaults and tournament limits", asy
   await descriptionInput.fill("a\n\n" + "b\n".repeat(10));
   await expect(page.getByText(/10\/10/)).toBeVisible();
   await page.getByRole("tab", { name: "Формат матчей" }).click();
-  const match = page.getByRole("group", { name: "Матчи до финала" });
+  const match = page.getByRole("group", { name: "Матчи до полуфинала" });
+  const semifinal = page.getByRole("group", { name: "Формат полуфиналов" });
+  const final = page.getByRole("group", { name: "Формат финала" });
+  const summary = page.locator("#summary-format");
   await expect(match.getByRole("button", { name: "BO1" })).toHaveAttribute("aria-pressed", "true");
+  await expect(semifinal.getByRole("button", { name: "BO3" })).toHaveAttribute("aria-pressed", "true");
+  await expect(final.getByRole("button", { name: "BO5" })).toHaveAttribute("aria-pressed", "true");
+  await expect(summary).toHaveText("BO1 · Полуфинал BO3 · Финал BO5");
   await match.getByRole("button", { name: "BO5" }).click();
-  await expect(page.locator("#summary-format")).toHaveText("BO5 · Финал BO3");
+  await expect(summary).toHaveText("BO5 · Полуфинал BO3 · Финал BO5");
+  await semifinal.getByRole("button", { name: "BO1" }).click();
+  await expect(summary).toHaveText("BO5 · Полуфинал BO1 · Финал BO5");
+  await final.getByRole("button", { name: "BO3" }).click();
+  await expect(summary).toHaveText("BO5 · Полуфинал BO1 · Финал BO3");
   await page.getByRole("tab", { name: "Расписание" }).click();
   await expect(page.getByText("1. Закрытие регистрации")).toBeVisible();
   await expect(page.getByText("2. Подтверждение участия")).toBeVisible();
@@ -5202,34 +5013,29 @@ test("registration and check-in actions work before teams are formed", async ({ 
 
   await page.goto("/tournaments/night-veil-open-5");
   await expect(page.getByRole("button", { name: "Зарегистрироваться" })).toBeEnabled();
-  await expect(page.getByText("Не выполнено").first()).toBeVisible();
-  await expect(page.getByRole("main").getByTestId("registration-steps").getByText("Формирование команд", { exact: true })).toBeVisible();
-  await expect(page.getByRole("main").getByTestId("registration-steps").getByRole("button", { name: "Формирование команд" })).toHaveCount(0);
-  await expect(page.locator(".team-auto-text")).toContainText("~");
-  await expect(page.locator(".steps-panel .step-number")).toHaveCount(0);
-  await expect(page.locator(".steps-panel .step-title")).toHaveCount(0);
-  const firstStepButtonBox = await page.getByRole("button", { name: "Зарегистрироваться" }).boundingBox();
-  const firstStepNoteBox = await page.locator(".steps-panel .step-note").first().boundingBox();
-  const firstStepGap = (firstStepNoteBox?.y ?? 0) - ((firstStepButtonBox?.y ?? 0) + (firstStepButtonBox?.height ?? 0));
-  expect(firstStepGap).toBeGreaterThanOrEqual(0);
-  expect(firstStepGap).toBeLessThanOrEqual(6);
-  if ((page.viewportSize()?.width ?? 0) > 1250) {
-    const arrowBox = await page.locator(".steps-panel .arrow").first().boundingBox();
-    const buttonBox = await page.getByRole("button", { name: "Зарегистрироваться" }).boundingBox();
-    expect(arrowBox).not.toBeNull();
-    expect(buttonBox).not.toBeNull();
-    const arrowCenterY = arrowBox!.y + arrowBox!.height / 2;
-    const buttonCenterY = buttonBox!.y + buttonBox!.height / 2;
-    expect(Math.abs(arrowCenterY - buttonCenterY)).toBeLessThanOrEqual(4);
-  }
+  const stages = page.getByRole("group", { name: "Этапы турнира" });
+  await expect(stages.getByRole("button")).toHaveCount(4);
+  await expect(page.getByTestId("stage-0").locator("svg")).toHaveAttribute("data-result", "idle");
+  await page.getByTestId("stage-2").click();
+  await expect(page.locator("#stage-detail")).toContainText("автоматически распределяются");
+  await expect(page.locator("#stage-detail button")).toHaveCount(0);
+  await page.getByTestId("stage-0").click();
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await expect(page.getByRole("heading", { name: "Регистрация на турнир" })).toBeVisible();
+  expect(registered).toBe(false);
+  await page.getByRole("button", { name: "Назад", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Подтвердить регистрацию" })).toHaveCount(0);
+  expect(registered).toBe(false);
+  await page.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await page.getByRole("button", { name: "Подтвердить регистрацию" }).click();
   await expect(page.getByRole("button", { name: "Отменить регистрацию" })).toBeEnabled();
+  await page.getByTestId("stage-1").click();
   expect(leaveCount).toBe(0);
   await page.getByRole("button", { name: "Подтвердить участие" }).click();
   const cancelConfirmationButton = page.getByRole("button", { name: "Отменить подтверждение" });
   await expect(cancelConfirmationButton).toBeVisible();
   await expect(cancelConfirmationButton).toBeEnabled();
-  await expect(cancelConfirmationButton.locator("..")).toHaveClass(/done/);
+  await expect(page.getByTestId("stage-1").locator("svg")).toHaveAttribute("data-result", "done");
   await cancelConfirmationButton.click();
   await expect(page.getByRole("button", { name: "Подтвердить участие" })).toBeEnabled();
   expect(checkedIn).toBe(false);
@@ -5239,7 +5045,8 @@ test("registration and check-in actions work before teams are formed", async ({ 
   await page.clock.fastForward(25 * 60 * 1000 + 100);
   await expect(page.getByRole("main").getByTestId("registration-steps").getByText("Участие подтверждено", { exact: true })).toBeVisible();
   await expect(page.getByRole("main").getByTestId("registration-steps").getByRole("button", { name: "Участие подтверждено" })).toHaveCount(0);
-  await expect(page.getByRole("main").getByTestId("registration-steps").getByText("Зарегистрирован", { exact: true })).toBeVisible();
+  await page.getByTestId("stage-0").click();
+  await expect(page.getByRole("heading", { name: "Вы зарегистрированы" })).toBeVisible();
   await expect(page.getByRole("main").getByTestId("registration-steps").getByRole("button", { name: "Зарегистрирован" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Отменить регистрацию" })).toHaveCount(0);
   expect(registered).toBe(true);
@@ -5254,6 +5061,7 @@ test("formed teams replace registration control with a status", async ({ page })
 
   await page.goto("/tournaments/night-veil-open-5");
   const steps = page.getByRole("main").getByTestId("registration-steps");
+  await page.getByTestId("stage-0").click();
   await expect(steps.getByText("Регистрация закрыта", { exact: true })).toBeVisible();
   await expect(steps.getByRole("button", { name: "Зарегистрироваться" })).toHaveCount(0);
   await expect(steps.getByRole("button", { name: "Регистрация закрыта" })).toHaveCount(0);
@@ -5265,59 +5073,35 @@ test("tournament detail aligns its sections and keeps match formats with the bra
   }
   await page.goto("/tournaments/night-veil-open-5");
 
-  const description = page.locator(".description-panel");
-  const bracket = page.getByRole("main").locator(".bracket-panel");
-  await expect(description.getByText("Формат матчей", { exact: true })).toHaveCount(0);
-  await expect(description.getByText("Формат финала", { exact: true })).toHaveCount(0);
-  await expect(bracket).toContainText("Матчи");
-  await expect(bracket).toContainText("Финал");
-  await expect(bracket.locator(".bracket-format-summary")).toHaveText(["МатчиBO3", "ФиналBO3"]);
-  await expect(bracket.getByText("Сетка откроется после формирования команд и посева первого раунда.")).toHaveCount(0);
-  await expect(bracket.getByRole("link", { name: "Перейти к сетке" })).toBeVisible();
-  await expect(bracket.locator(".bracket-format-summary").first()).toHaveCSS("border-left-width", "0px");
-  const bracketItemGeometry = await bracket.locator(".bracket-panel-title, .bracket-format-group, .outline-button").evaluateAll(
-    (items) => items.map((item) => {
-      const box = item.getBoundingClientRect();
-      return { left: box.left, right: box.right };
-    })
-  );
-  if ((page.viewportSize()?.width ?? 0) > 820) {
-    const availableCenter = (bracketItemGeometry[0].right + bracketItemGeometry[2].left) / 2;
-    const formatsCenter = (bracketItemGeometry[1].left + bracketItemGeometry[1].right) / 2;
-    expect(Math.abs(availableCenter - formatsCenter)).toBeLessThanOrEqual(1);
-    const bracketBox = await bracket.boundingBox();
-    expect(bracketBox).not.toBeNull();
-    expect(Math.abs(bracketBox!.x + bracketBox!.width - 22 - bracketItemGeometry.at(-1)!.right)).toBeLessThanOrEqual(1);
+  const tabs = page.getByRole("tablist", { name: "Разделы турнира" });
+  const panel = page.getByRole("tabpanel");
+  const vertical = page.viewportSize()!.width >= 1080;
+  await expect(tabs).toHaveAttribute("aria-orientation", vertical ? "vertical" : "horizontal");
+  await expect(tabs.getByRole("tab")).toHaveCount(4);
+  await expect(panel).toHaveAccessibleName("Обзор");
+  await expect(panel.locator("dl dt")).toHaveText(["Команды", "До полуфинала", "Полуфинал", "Финал"]);
+  await expect(panel.locator("dl dd")).toHaveText(["2", "BO3", "BO3", "BO3"]);
+  const nav = await tabs.boundingBox();
+  const content = await panel.boundingBox();
+  if (vertical) {
+    expect(nav!.x + nav!.width).toBeLessThan(content!.x);
+    expect(Math.abs(nav!.y - content!.y)).toBeLessThanOrEqual(1);
+  } else {
+    expect(nav!.y + nav!.height).toBeLessThan(content!.y);
   }
-  const detailButtonStyles = await bracket.getByRole("link", { name: "Перейти к сетке" }).evaluate((element) => ({
-    backdrop: getComputedStyle(element).backdropFilter,
-    highlight: getComputedStyle(element, "::before").backgroundImage,
-  }));
-  expect(detailButtonStyles.backdrop).toBe("none");
-  expect(detailButtonStyles.highlight).toBe("none");
-
-  await expectTournamentCardMetadata(page.locator(".top-detail-grid > .tournament-card"));
-  const geometry = await page.locator("main.main").evaluate((main) => {
-    const card = main.querySelector(".top-detail-grid > .tournament-card")!.getBoundingClientRect();
-    const descriptionBox = main.querySelector(".description-panel")!.getBoundingClientRect();
-    const top = main.querySelector(".top-detail-grid")!.getBoundingClientRect();
-    const steps = main.querySelector(".steps-panel")!.getBoundingClientRect();
-    const info = main.querySelector(".info-grid")!.getBoundingClientRect();
-    return {
-      horizontalGap: descriptionBox.left - card.right,
-      topToSteps: steps.top - top.bottom,
-      stepsToInfo: info.top - steps.bottom
-    };
-  });
-  expect(geometry.horizontalGap).toBeLessThanOrEqual(16);
-  expect(Math.abs(geometry.topToSteps - geometry.stepsToInfo)).toBeLessThanOrEqual(1);
-
-  if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("tournament-detail-1920-loaded.png")
-    });
-  }
+  expect(content!.x + content!.width).toBeLessThan(page.viewportSize()!.width);
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("tournament-detail.png") });
+  await tabs.getByRole("tab", { name: "Обзор" }).press("End");
+  await expect(panel).toHaveAccessibleName("Правила");
+  await expect(panel.getByRole("heading", { level: 3 })).toHaveCount(4);
+  await expect(panel).toContainText("До полуфинала — BO3, полуфинал — BO3, финал — BO3");
+  await page.goBack();
+  await expect(panel).toHaveAccessibleName("Обзор");
+  await tabs.getByRole("tab", { name: "Обзор" }).press(vertical ? "ArrowDown" : "ArrowRight");
+  await expect(panel).toHaveAccessibleName("Команды");
+  await tabs.getByRole("tab", { name: "Сетка" }).click();
+  await expect(page.getByRole("tab", { name: "Сетка" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("bracket-shell")).toBeVisible();
 });
 
 test("participation confirmation closes immediately at the deadline when not confirmed", async ({ page }) => {
@@ -5355,6 +5139,8 @@ test("participation confirmation closes immediately at the deadline when not con
 
   await page.goto("/tournaments/night-veil-open-5");
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await page.getByRole("button", { name: "Подтвердить регистрацию" }).click();
+  await page.getByTestId("stage-1").click();
   await expect(page.getByRole("button", { name: "Подтвердить участие" })).toBeEnabled();
   await page.clock.fastForward(10_100);
   await expect(page.getByRole("button", { name: "Подтверждение закрыто" })).toBeDisabled();
@@ -5365,7 +5151,9 @@ test("registration button is unavailable outside registration_open state", async
   await page.goto("/tournaments/citadel-clash-3");
 
   await expect(page.getByRole("button", { name: "Зарегистрироваться" })).toHaveCount(0);
-  await expect(page.getByRole("main").getByTestId("registration-steps").locator(".status-action").first()).toHaveText("Регистрация закрыта");
+  await page.getByTestId("stage-0").click();
+  await expect(page.locator("#stage-detail h2")).toHaveText("Регистрация закрыта");
+  await page.getByTestId("stage-2").click();
   await expect(page.getByRole("main").getByTestId("registration-steps").getByText("Команды сформированы", { exact: true })).toBeVisible();
   await expect(page.getByRole("main").getByTestId("registration-steps").getByRole("button", { name: "Команды сформированы" })).toHaveCount(0);
 });
@@ -5416,15 +5204,15 @@ test("overlap warns before registration and permits joining and confirming", asy
   await page.goto("/tournaments/night-veil-open-5");
   const warning = page.getByTestId("tournament-commitment-blocked");
   await expect(warning).toContainText("Даты турниров пересекаются");
-  const dateRows = page.locator(".card-date > span");
-  await expect(dateRows).toHaveText(["07.06 – 09.06.2026", "Старт в 20:30 МСК"]);
-  await expect(dateRows.first().locator("svg.lucide-calendar")).toBeVisible();
-  await expect(dateRows.last().locator("svg.lucide-clock")).toBeVisible();
+  await expect(page.getByTestId("cup-date")).toHaveText("07.06 – 09.06.2026 · Старт в 20:30 МСК");
+  await expect(page.getByTestId("cup-date").locator("svg")).toBeVisible();
   const readyStep = page.getByTestId("ready-check-step");
   const confirm = readyStep.getByRole("button", { name: "Подтвердить участие" });
   await expect(readyStep).toHaveAttribute("data-ready-check-timer-mounted", "true");
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await page.getByRole("button", { name: "Подтвердить регистрацию" }).click();
   await expect(page.getByRole("button", { name: "Отменить регистрацию" })).toBeEnabled();
+  await page.getByTestId("stage-1").click();
   await expect(readyStep).toHaveAttribute("data-ready-check-phase", "waiting");
   await expect(confirm).toBeDisabled();
   await page.clock.runFor(60_000);
@@ -5433,7 +5221,7 @@ test("overlap warns before registration and permits joining and confirming", asy
   await confirm.click();
   await expect(page.getByRole("button", { name: "Отменить подтверждение" })).toBeEnabled();
   await expect(warning).toBeVisible();
-  await expect(page.locator(".step-note").first()).toContainText("Приём заявок завершён 7 июня в 18:30 МСК");
+  await expect(page.getByTestId("stage-0")).toHaveAccessibleName(/до 7 июня 18:30 МСК/);
   await page.context().clearCookies({ name: /^(registration|ready-check-timer-before)-smoke$/ });
   await page.context().addCookies([{ name: "registered-closed-smoke", value: "1", url: page.url() }]);
   await page.reload();
@@ -5495,105 +5283,36 @@ test("tournament detail switches opponent roster panel and returns to team list"
     url: "http://127.0.0.1:3100"
   }]);
   await page.goto("/tournaments/night-veil-open-5");
-  const myTeamPanel = page.getByText("Моя команда", { exact: true }).locator("../..");
-  const myIdentity = myTeamPanel.locator(".team-player-identity").filter({ hasText: "lisalexy" });
-  await expect(myIdentity).toBeVisible();
-  await expect(myIdentity.locator("img")).toHaveAttribute("src", /Abrams\.png/);
-  const myRank = myTeamPanel.locator(".team-player-rank").first();
-  await expect(myRank.locator("img")).toHaveAttribute("src", /Phantom\.webp/);
-  await expect(myRank).toContainText("VI");
-  const firstTeamRowBox = await myTeamPanel.getByRole("row").first().boundingBox();
-  const myRankImageBox = await myRank.locator("img").boundingBox();
-  const mySubrankBox = await myRank.locator("span").boundingBox();
-  expect(Math.abs(
-    (firstTeamRowBox!.x + firstTeamRowBox!.width / 2)
-    - (myRankImageBox!.x + myRankImageBox!.width / 2)
-  )).toBeLessThanOrEqual(1);
-  expect(mySubrankBox!.x).toBeGreaterThan(myRankImageBox!.x + myRankImageBox!.width);
-  await expect(myTeamPanel.getByText("Carry", { exact: true })).toHaveCount(0);
-  await expect(myTeamPanel.locator('.team-player-role-icon[aria-label="Капитан"]')).toHaveCount(1);
-  await expect(myTeamPanel.locator('.team-player-role-icon[aria-label="Капитан"]')).toBeVisible();
-  await expect(myTeamPanel.locator('.team-player-role-icon[aria-label="Замена"]')).toHaveCount(1);
-  await expect(myTeamPanel.locator('.team-player-role-icon[aria-label="Замена"]')).toBeVisible();
-  await expect(myTeamPanel.getByText("Капитан", { exact: true })).toHaveCount(0);
-  await expect(myTeamPanel.getByText("Игрок", { exact: true })).toHaveCount(0);
-  await expect(myTeamPanel.getByText("Замена", { exact: true })).toHaveCount(0);
-  await expect(myTeamPanel.getByText(/\/7 игроков$/)).toHaveCount(0);
-  await expect(myIdentity.locator("a")).toHaveCount(0);
-  await expect(myTeamPanel.getByRole("link", { name: "Профиль" }).first()).toHaveAttribute("href", "/tournaments/night-veil-open-5/profiles/u_lisalexy");
-  await expect(page.getByTestId("team-limit-value")).toHaveText("2");
-  const identityAlignment = await myIdentity.evaluate((node) => getComputedStyle(node).alignItems);
-  expect(identityAlignment).toBe("center");
-  await expect(page.getByText("Кол-во: 1", { exact: true })).toBeVisible();
-  if ((page.viewportSize()?.width ?? 0) <= 520) {
-    await expect(page.getByText("Соперники", { exact: true })).toBeVisible();
-    await expect(page.getByText("Команды соперников", { exact: true })).toBeHidden();
-  }
-  const opponentPanel = page.locator(".opponent-team-panel");
-  const profileControl = myTeamPanel.getByRole("link", { name: "Профиль" }).first();
-  const countControl = opponentPanel.getByText("Кол-во: 1", { exact: true });
-  const rosterControl = opponentPanel.getByRole("button", { name: "Состав" }).first();
-  for (const control of [profileControl, countControl, rosterControl]) {
-    const box = await control.boundingBox();
-    expect(box?.width).toBeCloseTo(104, 0);
-    expect(box?.height).toBeCloseTo(32, 0);
-    const alignment = await control.evaluate((node) => {
-      const style = getComputedStyle(node);
-      return { alignItems: style.alignItems, justifyContent: style.justifyContent };
-    });
-    expect(alignment).toEqual({ alignItems: "center", justifyContent: "center" });
-  }
-  const countBox = await countControl.boundingBox();
-  const rosterBox = await rosterControl.boundingBox();
-  expect(Math.abs((countBox?.x ?? 0) - (rosterBox?.x ?? 0))).toBeLessThanOrEqual(1);
-  const teamMemberRows = myTeamPanel.getByRole("row");
-  await expect(teamMemberRows).toHaveCount(7);
-  const firstRowBox = await teamMemberRows.nth(0).boundingBox();
-  const secondRowBox = await teamMemberRows.nth(1).boundingBox();
-  expect(firstRowBox?.height).toBeCloseTo(56, 0);
-  expect(secondRowBox?.height).toBeCloseTo(56, 0);
-  const modernSeparator = await teamMemberRows.nth(1).locator("td").first().evaluate((node) => getComputedStyle(node).borderTopColor);
-  expect(modernSeparator).toBe("rgba(167, 139, 250, 0.13)");
-  if (testInfo.project.name === "desktop") {
-    await page.screenshot({
-      fullPage: true,
-      path: testInfo.outputPath("tournament-team-ranks-1920.png")
-    });
-  }
-  const opponentScroll = page.locator(".opponents-scroll");
-  const opponentScrollHeight = await opponentScroll.evaluate((node) => node.clientHeight);
-  expect(opponentScrollHeight).toBeGreaterThan(300);
-  await page.getByRole("button", { name: "Состав" }).first().click();
-  const shadowHawkRow = page.getByRole("row").filter({ hasText: "ShadowHawk" });
-  const opponentRoster = page.locator(".team-panel").filter({ has: shadowHawkRow });
-  await expect(opponentRoster.getByRole("row")).toHaveCount(7);
-  await expect(opponentRoster.locator('.team-player-role-icon[aria-label="Замена"]')).toHaveCount(1);
-  const overlapRows = await page.locator(".team-grid tr").evaluateAll((rows) => rows.filter((row) => {
-    const name = row.querySelector(".team-player-identity > span:last-child")!.getBoundingClientRect();
-    const rank = row.querySelector(".team-player-rank")!.getBoundingClientRect();
-    const subrank = row.querySelector(".team-player-rank > span")!.getBoundingClientRect();
-    const action = row.querySelector(".team-control")!.getBoundingClientRect();
-    const avatar = row.querySelector(".team-player-avatar")!.getBoundingClientRect();
-    const photo = row.querySelector(".team-player-avatar img")?.getBoundingClientRect();
-    return (name.bottom > rank.top && name.right > rank.left) || subrank.right > action.left
-      || avatar.width !== 32 || avatar.height !== 32
-      || (photo && (photo.width !== photo.height || photo.top < avatar.top || photo.bottom > avatar.bottom));
-  }).length);
-  expect(overlapRows).toBe(0);
-  await expect(shadowHawkRow).toBeVisible();
-  const shadowProfileLink = shadowHawkRow.getByRole("link", { name: "Профиль" });
+  await page.getByRole("button", { name: "Состав команды" }).click();
+  const lineup = page.locator(".bracket-squad");
+  const players = lineup.locator("button[aria-expanded]");
+  await expect(players).toHaveCount(7);
+  const own = players.filter({ hasText: "lisalexy" });
+  await expect(own.locator("img").first()).toHaveAttribute("src", /Abrams\.png/);
+  await expect(own.locator("small img")).toHaveAttribute("src", /Phantom\.webp/);
+  await expect(own.locator("small")).toContainText("VI");
+  await expect(own.getByLabel("Капитан")).toBeVisible();
+  await expect(lineup.getByRole("heading", { name: "Замена" })).toBeVisible();
+  await expect(players.last()).toContainText("VoidRider");
+  const rowSizes = await players.evaluateAll((items) => items.map((item) => {
+    const row = item.getBoundingClientRect();
+    const name = item.querySelector("span")!.getBoundingClientRect();
+    const rank = item.querySelector("small")!.getBoundingClientRect();
+    return { height: row.height, fits: name.right <= rank.left && rank.right <= row.right };
+  }));
+  expect(rowSizes.every(({ height, fits }) => height >= 44 && height === rowSizes[0].height && fits)).toBe(true);
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("tournament-team-ranks.png") });
+  expect(await readSsrRequestCount(page, countScope, "/api/v1/tournaments/night-veil-open-5/profiles/u_shadow")).toBe(0);
+  await openOpponentCard(page);
+  await expect(players).toHaveCount(7);
+  await expect(players.last()).toContainText("Comet");
+  await expect(page.locator(".squad-stats")).toContainText("Oracle V");
+  await expect(page.getByText(/hidden-(account|contact)@example.test/)).toHaveCount(0);
+  const shadowProfileLink = page.locator(".squad-identity a");
   await expect(shadowProfileLink).toHaveAttribute("href", "/tournaments/night-veil-open-5/profiles/u_shadow");
   expect(privateProfilePrefetchRequests).toBe(0);
   expect(privateProfileNavigationRequests).toBe(0);
-  expect(await readSsrRequestCount(
-    page,
-    countScope,
-    "/api/v1/tournaments/night-veil-open-5/profiles/u_shadow",
-  )).toBe(0);
-  const opponentProfileControlBox = await shadowProfileLink.boundingBox();
-  expect(opponentProfileControlBox?.width).toBeCloseTo(104, 0);
-  expect(opponentProfileControlBox?.height).toBeCloseTo(32, 0);
-  expect(Math.abs((opponentProfileControlBox?.x ?? 0) - (rosterBox?.x ?? 0))).toBeLessThanOrEqual(1);
+  expect(await readSsrRequestCount(page, countScope, "/api/v1/tournaments/night-veil-open-5/profiles/u_shadow")).toBe(1);
   await shadowProfileLink.click();
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5\/profiles\/u_shadow$/);
   await expect(page.getByRole("heading", { name: "ShadowHawk" })).toBeVisible();
@@ -5607,7 +5326,7 @@ test("tournament detail switches opponent roster panel and returns to team list"
     page,
     countScope,
     "/api/v1/tournaments/night-veil-open-5/profiles/u_shadow",
-  )).toBe(1);
+  )).toBe(2);
   await expect(page.locator(".public-profile-rank img")).toHaveAttribute("src", /Oracle\.webp/);
   await expect(page.locator(".public-profile-rank")).toContainText("Oracle V");
   await expect(page.locator(".public-profile-view")).toBeVisible();
@@ -5656,22 +5375,18 @@ test("tournament detail switches opponent roster panel and returns to team list"
     - ((profileMainBox?.x ?? 0) + (profileMainBox?.width ?? 0) - profileMainPaddingRight)
   )).toBeLessThanOrEqual(1);
   await profileBackLink.click();
-  await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5$/);
-  const restoredRosterControl = page.getByRole("button", { name: "Состав" }).first();
-  await expect(restoredRosterControl).toBeVisible();
-  const backControl = page.getByRole("button", { name: "Назад" });
-  await page.getByRole("button", { name: "Состав" }).first().click();
-  await expect(backControl).toBeVisible();
-  const backControlBox = await backControl.boundingBox();
-  expect(backControlBox?.width).toBeCloseTo(104, 0);
-  expect(backControlBox?.height).toBeCloseTo(32, 0);
-  expect(Math.abs((backControlBox?.x ?? 0) - (rosterBox?.x ?? 0))).toBeLessThanOrEqual(1);
+  await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5(?:\?tab=teams)?$/);
+  await page.getByRole("tab", { name: "Команды" }).click();
+  await expect(page.locator(".bracket-team-list button")).toHaveCount(2);
+  await expect(page.locator(".bracket-team-list button").first()).toBeVisible();
 });
 
 test("own roster link shows frozen gameplay while ordinary profiles stay live", async ({ page }) => {
   await authenticateTestUser(page);
   await page.goto("/tournaments/night-veil-open-5");
-  await page.getByRole("row").filter({ hasText: "lisalexy" }).getByRole("link", { name: "Профиль" }).click();
+  await page.getByRole("button", { name: "Состав команды" }).click();
+  await page.locator(".bracket-squad").getByRole("button", { name: /lisalexy/ }).click();
+  await page.locator(".squad-identity a").click();
   await expect(page.getByTestId("gameplay-frozen")).toBeVisible();
   await expect(page.locator(".public-profile-rank")).toContainText("Phantom VI");
   await expect(page.locator(".public-profile-contacts")).toContainText("lisalexy#4821");

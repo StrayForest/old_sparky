@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import NamedTuple
 
 from sqlalchemy import bindparam, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from python_packages.platform_domain.tournaments import format_final_round
 from python_packages.platform_infra.models import (
     PlayerProfile,
     TournamentMatch,
@@ -33,6 +35,12 @@ class BracketSummaryMatch(NamedTuple):
     away_source_match_id: str | None
     status: str
     scheduled_at: datetime | None
+    round_scheduled_at: datetime | None
+    schedule_override: bool
+
+
+def final_round_number(matches: Sequence[TournamentMatch | BracketSummaryMatch]) -> int | None:
+    return format_final_round([match.round_number for match in matches[-3:]])
 
 
 class BracketSummaryTeam(NamedTuple):

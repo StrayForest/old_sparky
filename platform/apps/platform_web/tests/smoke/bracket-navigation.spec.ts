@@ -1,5 +1,16 @@
 import { expect, test } from "@playwright/test";
 
+for (const role of ["admin", "owner", "organizer", "player", "guest"]) {
+  test(`bracket follows server capabilities for ${role}`, async ({ page }) => {
+    await page.context().addCookies([{ name: "bracket-viewer", value: role, url: "http://127.0.0.1:3100" }]);
+    await page.goto("/tournaments/bracket-manager-smoke/bracket");
+    const count = role === "admin" || role === "owner" ? 1 : 0;
+    await expect(page.getByTestId("bracket-score-mode")).toHaveCount(count);
+    await expect(page.getByTestId("bracket-schedule-mode")).toHaveCount(count);
+    await expect(page.locator(".bracket-pencil")).toHaveCount(0);
+  });
+}
+
 test.describe("server-rendered manager bracket", () => {
   test.use({ javaScriptEnabled: false });
 
@@ -7,8 +18,9 @@ test.describe("server-rendered manager bracket", () => {
     await page.goto("/tournaments/bracket-manager-smoke/bracket");
     const cards = page.getByTestId("bracket-match");
     await expect(cards).toHaveCount(3);
-    await expect(cards.locator("input")).toHaveCount(12);
-    await expect(cards.locator("input:enabled, button:enabled")).toHaveCount(0);
+    await expect(cards.locator("input, .bracket-pencil")).toHaveCount(0);
+    await expect(page.getByTestId("bracket-score-mode")).toBeDisabled();
+    await expect(page.getByTestId("bracket-schedule-mode")).toBeDisabled();
   });
 });
 
@@ -30,6 +42,7 @@ test("scores apply the manager graph, keep drafts on conflict and read once for 
     const awayWins = board.revision === 1;
     expect(payload).toEqual({
       expected_revision: board.revision,
+      series_score: true,
       home_score: awayWins ? 1 : 2,
       away_score: awayWins ? 2 : 0,
     });
@@ -62,28 +75,32 @@ test("scores apply the manager graph, keep drafts on conflict and read once for 
   });
   await page.goto(`/tournaments/${slug}/bracket`);
   const cards = page.getByTestId("bracket-match");
-  const submit = (index: number) => cards.nth(index).locator(".match-score-controls button").click();
-  for (const index of [0, 1]) {
-    await cards.nth(index).getByRole("spinbutton").first().fill(index === 1 ? "1" : "2");
-    await cards.nth(index).getByRole("spinbutton").last().fill(index === 1 ? "2" : "0");
-  }
+  await page.getByTestId("bracket-score-mode").click();
+  const submit = (index: number) => cards.nth(index).locator(".bracket-accept").click();
+  await expect(cards.last().locator(".bracket-pencil")).toBeDisabled();
+  await cards.first().locator(".bracket-pencil").click();
+  await cards.first().getByRole("spinbutton").first().fill("2");
+  await cards.first().getByRole("spinbutton").last().fill("0");
   await submit(0);
   await expect(page.locator(".bracket-error")).toBeVisible();
   await expect(cards.first().getByRole("spinbutton").first()).toHaveValue("2");
   await submit(0);
   await expect(cards.last().locator(".team-name-label").first()).toHaveText("Aqua Wardens");
-  await expect(cards.nth(1).getByRole("spinbutton").first()).toHaveValue("1");
-  await expect(cards.nth(1).getByRole("spinbutton").last()).toHaveValue("2");
   expect(validators).toEqual([null]);
+  await cards.nth(1).locator(".bracket-pencil").click();
+  await cards.nth(1).getByRole("spinbutton").first().fill("1");
+  await cards.nth(1).getByRole("spinbutton").last().fill("2");
   await submit(1);
+  await cards.last().locator(".bracket-pencil").click();
   await expect(cards.last().getByRole("spinbutton").first()).toBeEnabled();
-  await expect(cards.last().locator(".team-name-label")).toHaveText(["Aqua Wardens", "Neon Revenants"]);
+  await expect(cards.last().locator(".team-name-label")).toHaveText(["Aqua Wardens", "Solaris"]);
   expect(validators).toEqual([null, null]); // No validator from the pre-score graph.
   await cards.last().getByRole("spinbutton").first().fill("2");
   await cards.last().getByRole("spinbutton").last().fill("0");
   await submit(2);
   await expect(cards.last().locator(".score-value")).toHaveText(["2", "0"]);
-  await expect(cards.locator("input, button")).toHaveCount(0);
+  await expect(cards.locator("input, .bracket-pencil")).toHaveCount(0);
+  await expect(page.getByTestId("bracket-score-mode")).toHaveCount(0);
   expect(revisions).toEqual([0, 0, 1, 2]);
   expect(validators).toHaveLength(2);
 });
@@ -108,8 +125,10 @@ test("an older or incomplete score graph triggers a read and cannot replace a ne
   });
   await page.goto("/tournaments/bracket-manager-smoke/bracket");
   const first = page.getByTestId("bracket-match").first();
+  await page.getByTestId("bracket-score-mode").click();
+  await first.locator(".bracket-pencil").click();
   await first.getByRole("spinbutton").first().fill("2");
-  const submit = first.locator(".match-score-controls button");
+  const submit = first.locator(".bracket-accept");
   await submit.click();
   await expect(submit).toBeEnabled();
   await submit.click();
@@ -119,39 +138,293 @@ test("an older or incomplete score graph triggers a read and cannot replace a ne
   expect(reads).toBe(2);
 });
 
-test("organizer drafts survive a board refresh and terminal status removes both editors", async ({ page }) => {
+test("a conflict with revoked privileges drops the draft and both manager modes", async ({ page }) => {
+  const path = "/api/v1/tournaments/bracket-manager-smoke";
+  await page.route(`**${path}/matches/*/report?*`, (route) => route.fulfill({ status: 409, json: {} }));
+  await page.route(`**${path}/bracket?*`, async (route) => {
+    const board = await (await route.fetch()).json();
+    board.can_manage = false;
+    board.capabilities = { can_manage: false, can_report_matches: false, can_schedule_matches: false };
+    await route.fulfill({ json: board });
+  });
+  await page.goto("/tournaments/bracket-manager-smoke/bracket");
+  const first = page.getByTestId("bracket-match").first();
+  await page.getByTestId("bracket-score-mode").click();
+  await first.locator(".bracket-pencil").click();
+  await first.getByRole("spinbutton").first().fill("1");
+  await first.locator(".bracket-accept").click();
+  await expect(page.locator(".bracket-error")).toBeVisible();
+  await expect(page.locator(".grid-manage, .bracket-pencil, .bracket-workline, .series-input")).toHaveCount(0);
+  await expect(first.locator(".score-value")).toHaveText(["0", "1"]);
+});
+
+test("organizer schedule drafts survive conflicts and terminal status removes both editors", async ({ page }) => {
   const slug = "bracket-manager-smoke";
-  await page.context().addCookies([{ name: slug, value: "1", url: "http://127.0.0.1:3100" }]);
-  await page.route(`**/api/v1/tournaments/${slug}/matches/*/schedule`, (route) => route.fulfill({ json: {} }));
   let revision = 0;
+  await page.route(`**/api/v1/tournaments/${slug}/matches/*/schedule?*`, (route) =>
+    route.fulfill({ status: revision === 0 ? 409 : 200, json: {} }));
   await page.route(`**/api/v1/tournaments/${slug}/bracket?*`, async (route) => {
     const board = await (await route.fetch()).json();
     board.revision = ++revision;
     board.matches[0].scheduled_at = "2099-07-26T15:00:00.000Z";
-    board.matches[1].scheduled_at = "2099-07-27T15:00:00.000Z";
-    // Even stale organizer capabilities must not keep editors on a terminal board.
     if (revision === 2) board.tournament_status = "completed";
     await route.fulfill({ json: board });
   });
   await page.goto(`/tournaments/${slug}/bracket`);
   const cards = page.getByTestId("bracket-match");
-  const first = cards.first();
   const second = cards.nth(1);
-  const home = second.getByRole("spinbutton").first();
+  await page.getByTestId("bracket-schedule-mode").click();
+  await second.locator(".bracket-pencil").click();
   const date = second.locator('input[type="date"]');
-  await home.fill("2");
   await date.fill("2099-07-28");
   await second.locator('input[type="time"]').fill("19:00");
-  await first.locator('input[type="date"]').fill("2099-07-26");
-  await first.locator('input[type="time"]').fill("18:00");
-  await first.locator(".match-schedule-controls button").click();
-  await expect(first.locator(".match-schedule-controls button")).toBeDisabled();
-  await expect(home).toBeEnabled();
-  await expect(home).toHaveValue("2");
+  await second.locator(".bracket-accept").click();
+  await expect(page.locator(".bracket-error")).toBeVisible();
   await expect(date).toHaveValue("2099-07-28");
-  await second.locator(".match-schedule-controls button").click();
-  await expect(first.locator("time")).toHaveAttribute("datetime", "2099-07-26T15:00:00.000Z");
-  await expect(cards.locator("input, button")).toHaveCount(0);
+  await expect(cards.first().locator("time")).toHaveAttribute("datetime", "2099-07-26T15:00:00.000Z");
+  await second.locator(".bracket-accept").click();
+  await expect(cards.locator("input, .bracket-pencil")).toHaveCount(0);
+  await expect(page.getByTestId("bracket-schedule-mode")).toHaveCount(0);
+  await expect(page.getByTestId("bracket-score-mode")).toHaveCount(0);
+});
+
+test("inline editors apply a round, a match override and intermediate series points", async ({ page }, testInfo) => {
+  const path = "/api/v1/tournaments/bracket-manager-smoke";
+  const board = await (await page.request.get(`${path}/bracket?teams_view=summary`)).json();
+  for (const team of board.teams) team.members = [];
+  const stamp = "2099-07-26T15:00:00.000Z";
+  const first = board.matches[0];
+  let reads = 0;
+  await page.route(`**${path}/bracket?*`, async (route) => { reads++; await route.continue(); });
+  await page.route(`**${path}/rounds/1/schedule`, async (route) => {
+    expect(route.request().method()).toBe("PATCH");
+    expect(route.request().postDataJSON()).toEqual({ expected_revision: 0, keep_overrides: true, scheduled_at: stamp });
+    board.revision++;
+    for (const match of board.matches.slice(0, 2)) {
+      Object.assign(match, { scheduled_at: stamp, round_scheduled_at: stamp, schedule_override: false });
+    }
+    await route.fulfill({ json: board });
+  });
+  await page.route(`**${path}/matches/${first.id}/schedule?*`, async (route) => {
+    const inherit = board.revision === 2;
+    expect(route.request().postDataJSON()).toEqual({
+      expected_revision: board.revision, scheduled_at: null, ...(inherit ? { inherit_round: true } : {}),
+    });
+    first.scheduled_at = inherit ? stamp : null;
+    first.schedule_override = !inherit;
+    board.revision++;
+    await route.fulfill({ json: board });
+  });
+  await page.route(`**${path}/matches/${first.id}/report?*`, async (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      expected_revision: 3, series_score: true, home_score: 1, away_score: 1,
+    });
+    Object.assign(first, {
+      status: "live", score_a: 1, home_score: 1, winner_team_id: null, winner_side: null,
+    });
+    board.revision++;
+    await route.fulfill({ json: board });
+  });
+  await page.goto("/tournaments/bracket-manager-smoke/bracket");
+  const cards = page.getByTestId("bracket-match");
+  const card = cards.first();
+  const schedule = page.getByTestId("bracket-schedule-mode");
+  await schedule.click();
+  await expect(page.locator(".bracket-round .bracket-pencil")).toHaveCount(2);
+  await page.locator(".bracket-round .bracket-pencil").first().click();
+  await page.getByLabel("Дата раунда 1").fill("2099-07-26");
+  await page.getByLabel("Время раунда 1").fill("18:00");
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-round.png") });
+  await page.locator(".bracket-round .bracket-accept").click();
+  await expect(cards.locator("time")).toHaveCount(2);
+  await card.locator(".bracket-pencil").click();
+  await page.getByText("Снять время").click();
+  await card.locator(".bracket-accept").click();
+  await expect(card.locator("time")).toHaveCount(0);
+  await card.locator(".bracket-pencil").click();
+  await page.getByText("Время раунда", { exact: true }).click();
+  await card.locator(".bracket-accept").click();
+  await expect(card.locator("time")).toHaveAttribute("datetime", stamp);
+  await schedule.click();
+  await expect(page.locator(".bracket-pencil")).toHaveCount(0);
+  const score = page.getByTestId("bracket-score-mode");
+  await score.click();
+  await card.locator(".bracket-pencil").click();
+  await card.getByRole("spinbutton").first().fill("3");
+  await expect(card.locator(".bracket-accept")).toBeDisabled();
+  await card.getByRole("spinbutton").first().fill("1");
+  await expect(page.locator(".bracket-wrap")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-score.png") });
+  await card.locator(".bracket-accept").click();
+  await expect(card.locator(".score-value")).toHaveText(["1", "1"]);
+  await expect(card.locator(".bracket-pencil")).toBeEnabled();
+  await score.click();
+  await expect(card.locator(".match-state")).toHaveAttribute("title", "Идёт");
+  await card.locator(".team-name-label").first().click();
+  await expect(page.locator(".match-heading time")).toHaveAttribute("datetime", stamp);
+  await expect(page.locator(".match-heading time")).toContainText("18:00 МСК");
+  await expect(page.locator(".match-points")).toContainText("Идёт");
+  expect(reads).toBe(0);
+});
+
+test("match is read-only and emblems navigate to a searchable roster", async ({ page }, testInfo) => {
+  await page.goto("/tournaments/bracket-manager-smoke/bracket");
+  const open = page.getByRole("button", { name: "Матч #1", exact: true });
+  await expect(open).toBeEnabled();
+  await open.press("Enter");
+  await expect(page.getByRole("heading", { name: "Матч #1" })).toBeVisible();
+  await expect(page.getByTestId("bracket-score-mode")).toHaveCount(0);
+  await expect(page.getByTestId("bracket-schedule-mode")).toHaveCount(0);
+  const spotlight = page.locator(".bracket-versus");
+  await expect(spotlight.getByRole("button")).toHaveCount(2);
+  await expect(spotlight).toContainText("Идёт");
+  await expect(page.locator(".bracket-detail")).not.toContainText("проходит");
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-match.png") });
+  await spotlight.getByRole("button", { name: "Состав команды Aqua Wardens" }).click();
+  await expect(page.getByText("Замена", { exact: true })).toBeVisible();
+  if (await page.locator(".all-teams").isVisible()) await page.locator(".all-teams").click();
+  await page.getByLabel("Название команды").fill("Neon");
+  await page.locator(".bracket-team-list button").click();
+  await page.locator(".bracket-squad").getByRole("button", { name: /ShadowHawk/ }).click();
+  await expect(page.getByText("Карточка игрока недоступна.")).toBeVisible();
+  await page.getByRole("button", { name: "К матчу #1" }).click();
+  await page.getByRole("button", { name: "К сетке" }).click();
+  await expect(page.getByTestId("bracket-score-mode")).toBeVisible();
+});
+
+test("authorized player card stays scoped and contains no account email", async ({ page }, testInfo) => {
+  await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
+  await page.goto("/tournaments/night-veil-open-5/bracket");
+  await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
+  await page.locator(".bracket-squad").getByRole("button", { name: /ShadowHawk/ }).click();
+  await expect(page.getByTestId("gameplay-frozen")).toBeVisible();
+  await expect(page.locator(".squad-profile")).not.toContainText("@example.test");
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-player.png") });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("team filtering clears the player card and cannot retain a filtered-out roster", async ({ page }) => {
+  await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
+  await page.goto("/tournaments/night-veil-open-5/bracket");
+  await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
+  const roster = page.locator(".bracket-squad");
+  await roster.getByRole("button", { name: /ShadowHawk/ }).click();
+  await expect(page.locator(".squad-identity a")).toHaveText("ShadowHawk");
+  const allTeams = page.locator(".all-teams");
+  if (await allTeams.isVisible()) await allTeams.click();
+  const search = page.getByLabel("Название команды");
+  await search.fill("Aqua");
+  await expect(page.locator(".squad-profile")).toHaveCount(0);
+  await expect(page.locator(".bracket-team-layout h3")).toHaveText("Aqua Wardens");
+  await expect(roster).toContainText("lisalexy");
+  await expect(roster).not.toContainText("ShadowHawk");
+  await search.fill("NO-MATCH");
+  await expect(page.getByText("Ничего не найдено")).toBeVisible();
+  await expect(page.locator(".bracket-team-layout h3, .bracket-squad, .squad-profile")).toHaveCount(0);
+  await search.fill("Neon");
+  await page.locator(".bracket-team-list button").click();
+  await expect(roster).toContainText("ShadowHawk");
+  await expect(page.locator(".squad-profile")).toHaveCount(0);
+});
+
+test("match back restores an expanded panned grid and find targets the opened match", async ({ page }) => {
+  await page.goto("/tournaments/large-board-smoke/bracket");
+  const shell = page.getByTestId("bracket-shell");
+  const wrap = page.locator(".bracket-wrap");
+  await page.getByRole("button", { name: "Развернуть сетку" }).click();
+  await expect(wrap).toHaveAttribute("data-expanded", "true");
+  await page.locator(".board-search input").fill("#16");
+  await page.locator(".bracket-results button").click();
+  await expect(page.locator('[data-highlight="selected"]')).toHaveAttribute("aria-label", "Матч #16");
+  const zoom = page.locator(".grid-zoom button").nth(1);
+  const start = await zoom.textContent();
+  await page.getByRole("button", { name: "Приблизить" }).click();
+  await expect(zoom).not.toHaveText(start!);
+  const scale = await zoom.textContent();
+  const open = page.getByRole("button", { name: "Матч #17", exact: true });
+  await expect(open).toBeInViewport();
+  await shell.evaluate((el) => el.scrollTo(18, el.scrollTop + 40));
+  const position = () => shell.evaluate((el) => [el.scrollLeft, el.scrollTop]);
+  const saved = await position();
+  expect(saved[0]).toBeGreaterThan(0);
+  expect(saved[1]).toBeGreaterThan(0);
+  await open.press("Enter");
+  await page.getByRole("button", { name: "К сетке" }).click();
+  await expect(wrap).toHaveAttribute("data-expanded", "true");
+  await expect(zoom).toHaveText(scale!);
+  await expect.poll(position).toEqual(saved);
+  await expect(open).toBeInViewport();
+  await open.press("Enter");
+  await page.getByRole("button", { name: "В сетке" }).click();
+  await expect(wrap).toHaveAttribute("data-expanded", "true");
+  const target = page.locator('[data-highlight="selected"]');
+  await expect(target).toHaveAttribute("aria-label", "Матч #17");
+  await expect(target).toBeInViewport();
+  await expect.poll(() => target.evaluate((card) => {
+    const box = card.getBoundingClientRect();
+    const area = card.closest(".bracket-shell")!;
+    const head = area.querySelector(".bracket-heads")!.getBoundingClientRect();
+    return Math.abs(box.top + box.height / 2 - (head.bottom + area.getBoundingClientRect().bottom) / 2);
+  })).toBeLessThan(8);
+});
+
+test("bracket connectors, jumps and mouse panning remain aligned", async ({ page }, testInfo) => {
+  await page.goto("/tournaments/large-board-smoke/bracket");
+  const shell = page.getByTestId("bracket-shell");
+  await expect(shell).toBeVisible();
+  await page.getByRole("button", { name: "Вернуться к выбранному матчу" }).click();
+  await expect(page.locator('[data-highlight="selected"] .pair-line')).toHaveCount(2);
+  await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-board.png") });
+  await page.getByLabel("Перейти к раунду").selectOption("0");
+  const difference = await shell.evaluate((root) => {
+    const path = root.querySelector<SVGPathElement>(".bracket-lines path")!;
+    const frame = root.querySelector<HTMLElement>(".match-frame")!.getBoundingClientRect();
+    const start = path.getPointAtLength(0).matrixTransform(path.getScreenCTM()!);
+    return Math.hypot(start.y - (frame.top + frame.height / 2), start.x - frame.right);
+  });
+  expect(difference).toBeLessThan(2);
+  await shell.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  const box = (await shell.boundingBox())!;
+  const before = await shell.evaluate((node) => node.scrollTop);
+  await page.mouse.move(box.x + 5, box.y + 250);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 5, box.y + 140, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(() => shell.evaluate((node) => node.scrollTop)).toBeGreaterThan(before);
+  await page.getByLabel("Перейти к раунду").selectOption("5");
+  await expect(page.locator('[data-highlight="selected"]')).toHaveAttribute("aria-label", "Матч #63");
+  await page.getByRole("button", { name: "Развернуть сетку" }).click();
+  await expect(page.locator(".bracket-wrap")).toHaveAttribute("data-expanded", "true");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".bracket-wrap")).toHaveAttribute("data-expanded", "false");
+  await shell.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  const zoom = page.locator(".grid-zoom button").nth(1);
+  const oldScale = parseInt((await zoom.textContent())!);
+  await shell.hover();
+  await page.mouse.wheel(0, -120);
+  await expect.poll(async () => parseInt((await zoom.textContent())!)).toBeGreaterThan(oldScale);
+  await zoom.click();
+  const map = page.locator(".map-toggle");
+  if (await map.isVisible()) await map.click();
+  await page.getByRole("button", { name: "Как смотреть сетку" }).click();
+  await expect(page.getByRole("heading", { name: "Как смотреть сетку" })).toBeVisible();
+  await page.getByRole("button", { name: "К сетке" }).click();
+  await expect(page.locator('[data-highlight="selected"]')).toHaveAttribute("aria-label", "Матч #63");
+});
+
+test("an 8192-team bracket renders a bounded viewport and can jump to an offscreen match", async ({ page }) => {
+  await page.context().addCookies([{ name: "full-size-bracket", value: "1", url: "http://127.0.0.1:3100" }]);
+  await page.goto("/tournaments/large-board-smoke/bracket");
+  const selected = page.locator('[data-highlight="selected"]');
+  await expect(selected).toHaveAttribute("aria-label", "Матч #8191");
+  await expect(selected).toBeInViewport();
+  await page.locator(".board-search input").fill("#3032");
+  await page.locator(".bracket-results button").click();
+  await expect(selected).toHaveAttribute("aria-label", "Матч #3032");
+  await expect(selected).toBeInViewport();
+  await expect(selected).toBeFocused();
+  expect(await page.getByTestId("bracket-match").count()).toBeLessThan(128);
 });
 
 test("a 64-team bracket opens from detail and responds to zoom", async ({ page }, testInfo) => {
@@ -159,7 +432,7 @@ test("a 64-team bracket opens from detail and responds to zoom", async ({ page }
   await page.goto(detail);
   for (const visit of ["first", "return"]) {
     await expect(page.getByTestId("tournament-detail-lifecycle")).toHaveAttribute("data-settled", "true");
-    const link = page.locator(".bracket-open-link");
+    const link = page.getByRole("tab", { name: "Сетка" });
     await expect(link).toHaveAttribute("href", `${detail}/bracket`);
     await link.evaluate((node) => {
       performance.clearResourceTimings();
@@ -170,7 +443,7 @@ test("a 64-team bracket opens from detail and responds to zoom", async ({ page }
         // Keep Playwright actionability checks and protocol round trips out of the paint estimate.
         function observeBoard() {
           const matches = document.querySelectorAll('[data-testid="bracket-match"]');
-          const label = matches[0]?.querySelector(".team-name-label");
+          const label = document.querySelector('[data-highlight="selected"] .team-name-label');
           const rect = label?.getBoundingClientRect();
           if (matches.length === 63 && label?.textContent === "Команда 1" && rect
             && label.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))) {
@@ -189,7 +462,7 @@ test("a 64-team bracket opens from detail and responds to zoom", async ({ page }
 
     const canvas = page.locator(".bracket-canvas");
     const before = await canvas.evaluate((node) => node.getBoundingClientRect().width);
-    await page.locator(".floating-zoom-button").first().click();
+    await page.getByRole("button", { name: "Приблизить" }).click();
     await expect.poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width)).toBeGreaterThan(before);
 
     const timing = await page.evaluate(() => {
@@ -209,7 +482,7 @@ test("a 64-team bracket opens from detail and responds to zoom", async ({ page }
     });
     console.log("BRACKET_METRIC", JSON.stringify({ project: testInfo.project.name, visit, ...timing }));
     if (visit === "first") {
-      await page.locator(".tournament-profile-back").click();
+      await page.getByRole("tab", { name: "Обзор" }).click();
       await expect(page).toHaveURL(detail);
     }
   }

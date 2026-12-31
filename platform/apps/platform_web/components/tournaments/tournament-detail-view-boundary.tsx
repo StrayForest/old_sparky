@@ -6,6 +6,7 @@ import type { TournamentDetail } from "@/lib/types";
 
 type TournamentDetailViewBoundaryProps = {
   tournament: TournamentDetail;
+  boardEntry: boolean;
   actorUserId: string | null;
 };
 
@@ -17,9 +18,11 @@ const ClientTournamentDetailView = dynamic(
   }
 );
 
-export function TournamentDetailViewBoundary({
-  tournament,
-  actorUserId
-}: TournamentDetailViewBoundaryProps) {
-  return <ClientTournamentDetailView tournament={tournament} actorUserId={actorUserId} />;
+const BoardTournamentDetailView = dynamic(
+  () => import("@/components/tournaments/tournament-detail-view").then((module) => module.TournamentDetailView)
+);
+
+export function TournamentDetailViewBoundary(props: TournamentDetailViewBoundaryProps) {
+  if (props.boardEntry) return <BoardTournamentDetailView {...props} />;
+  return <ClientTournamentDetailView {...props} />;
 }

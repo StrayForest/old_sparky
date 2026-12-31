@@ -54,6 +54,8 @@ export type TournamentSummary = {
   teamsCount: number;
   formedTeamsCount?: number;
   currentUserParticipantStatus?: string | null;
+  currentUserTeamId?: string | null;
+  currentUserIsSubstitute?: boolean;
   stateVersion?: number | null;
 };
 
@@ -135,6 +137,8 @@ export type Match = {
   matchFormat: string;
   ready: boolean;
   scheduledAt: string | null;
+  roundScheduledAt: string | null;
+  scheduleOverride: boolean;
 };
 
 export type BracketStatus = "pending" | "teams_ready" | "ready";
@@ -177,6 +181,7 @@ export type TournamentDetail = TournamentSummary & {
   visibility: "public" | "private" | string;
   bracketType: TournamentFormat;
   matchFormat: string;
+  semifinalFormat: string;
   finalFormat: string;
   participantMode: string;
   schedule: TournamentSchedule | null;

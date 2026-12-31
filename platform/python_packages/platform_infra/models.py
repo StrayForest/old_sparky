@@ -614,6 +614,10 @@ class Tournament(TimestampMixin, Base):
         ),
         CheckConstraint("bracket_revision >= 0", name="bracket_revision_nonnegative"),
         CheckConstraint(
+            "semifinal_format IN ('bo1', 'bo3', 'bo5')",
+            name="semifinal_format_allowed",
+        ),
+        CheckConstraint(
             "profile_access_generation >= 0",
             name="profile_access_generation_nonnegative",
         ),
@@ -675,6 +679,7 @@ class Tournament(TimestampMixin, Base):
         deferred=True,
     )
     match_format: Mapped[str] = mapped_column(String(20), default="bo1")
+    semifinal_format: Mapped[str | None] = mapped_column(String(20))
     final_format: Mapped[str] = mapped_column(String(20), default="bo3")
     bracket_revision: Mapped[int] = mapped_column(Integer, default=0)
     admin_test_fixture: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
@@ -1003,6 +1008,8 @@ class TournamentMatch(TimestampMixin, Base):
     scheduled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    round_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    schedule_override: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     status: Mapped[str] = mapped_column(String(20), default="scheduled")
     home_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     away_score: Mapped[int | None] = mapped_column(Integer, nullable=True)

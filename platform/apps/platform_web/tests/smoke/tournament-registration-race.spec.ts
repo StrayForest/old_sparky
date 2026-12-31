@@ -81,6 +81,7 @@ test("a delayed A client refetch cannot replace the B tournament", async ({ page
   const steps = page.getByTestId("registration-steps");
   await expect(steps.getByRole("button", { name: "Зарегистрироваться" })).toBeVisible();
   await steps.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await steps.getByRole("button", { name: "Подтвердить регистрацию" }).click();
   await expect.poll(() => joinAttempted).toBe(true);
   // SSR supplied the initial detail; this is the genuine client refetch after
   // the 401 invalidates the session identity.
@@ -130,8 +131,9 @@ test("a delayed A registration response cannot alter B controls", async ({ page 
   const steps = page.getByTestId("registration-steps");
   await expect(steps.getByRole("button", { name: "Зарегистрироваться" })).toBeEnabled();
   await steps.getByRole("button", { name: "Зарегистрироваться" }).click();
+  await steps.getByRole("button", { name: "Подтвердить регистрацию" }).click();
   await aStarted.promise;
-  const pendingButton = steps.getByRole("button").first();
+  const pendingButton = steps.getByRole("button", { name: "Регистрация...", exact: true });
   await expect(pendingButton).toBeDisabled();
   await expect(pendingButton).toHaveAttribute("aria-busy", "true");
 
@@ -141,6 +143,7 @@ test("a delayed A registration response cannot alter B controls", async ({ page 
 
   const bSteps = page.getByTestId("registration-steps");
   await expect(page.getByRole("heading", { level: 1, name: "Citadel Clash #3", exact: true })).toBeVisible();
+  await page.getByTestId("stage-0").click();
   await expect(bSteps).toContainText("Регистрация закрыта");
   await expect(bSteps.getByRole("button", { name: "Отменить регистрацию" })).toHaveCount(0);
 });

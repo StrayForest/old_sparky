@@ -1547,7 +1547,7 @@ test("private registration is gated by the invite code carried by the room URL",
   expect(actions).toContain("const hasRegistrationAccess = Boolean(");
   expect(actions).toContain("tournament.inviteCode");
   expect(actions).toContain("&& hasRegistrationAccess");
-  expect(actions).toContain("data-testid=\"tournament-read-only-workflow\"");
+  expect(source("components/tournaments/tournament-stages.tsx")).toContain("data-testid=\"tournament-read-only-workflow\"");
 });
 
 test("registration actions ignore stale tournament and session responses", () => {
@@ -1662,11 +1662,9 @@ test("live UserQA keeps authenticated source pages and uses visible Next navigat
   expect(journey).toMatch(
     /navigatePageAfterPendingPostFetches\(\s*playerPage,\s*\(timeout\) => openBracketLink\.click\(\{ timeout \}\),/u,
   );
-  const bracketLinkStart = detailView.indexOf('<Link\n            aria-disabled={!bracketReady}');
-  const bracketLinkEnd = detailView.indexOf('>\n            {t("tournament.openBracket")}', bracketLinkStart);
-  expect(bracketLinkStart).toBeGreaterThanOrEqual(0);
-  expect(bracketLinkEnd).toBeGreaterThan(bracketLinkStart);
-  expect(detailView.slice(bracketLinkStart, bracketLinkEnd)).toContain("prefetch={false}");
+  expect(detailView).toContain('href={href(name)} prefetch={false}');
+  expect(detailView).toContain('if (detail.inviteCode) query.set("invite_code", detail.inviteCode)');
+  expect(detailView).toContain('next === "bracket"');
   expect(journey).toContain("const refreshedOrganizerPage = await organizerContext.newPage();");
   expect(journey).not.toContain("organizerPage.reload(");
   expect(journey.match(/playerPage\.reload\(/gu)).toHaveLength(1);

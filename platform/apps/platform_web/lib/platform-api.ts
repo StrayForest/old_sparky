@@ -67,6 +67,8 @@ type ApiTournamentListItem = {
   teams_count?: number | null;
   format_slug: string;
   current_user_participant_status?: string | null;
+  current_user_team_id?: string | null;
+  current_user_is_substitute?: boolean;
   state_version?: number | null;
   created_at: string;
 };
@@ -76,6 +78,7 @@ type ApiTournamentDetail = ApiTournamentListItem & {
   invite_code?: string | null;
   ready_check_ends_at?: string | null;
   match_format?: string | null;
+  semifinal_format?: string | null;
   final_format?: string | null;
   state_version?: number | null;
 };
@@ -160,6 +163,8 @@ type ApiMatch = {
   match_format?: string | null;
   ready?: boolean | null;
   scheduled_at?: string | null;
+  round_scheduled_at?: string | null;
+  schedule_override?: boolean;
 };
 
 type ApiBracket = {
@@ -273,6 +278,7 @@ export type TournamentCreatePayload = {
   status: "registration_open" | "registration_closed";
   bracket_type: string;
   match_format: string;
+  semifinal_format: string;
   final_format: string;
   participant_mode: string;
   allowed_rank_codes: string[];
@@ -791,6 +797,11 @@ function finiteNonNegativeNumber(value: unknown): number | null {
 }
 
 const tournamentConflictKeys = new Map([
+  ["The dependent match has already started. Reopen it before changing this result.", "bracket.scoreLocked"],
+  ["Bracket changed in another session. Refresh it and retry.", "bracket.stale"],
+  ["Match start time must be in the future.", "bracket.invalidSchedule"],
+  ["A later-round match cannot start before its source matches.", "bracket.invalidSchedule"],
+  ["A source match cannot start after a dependent match.", "bracket.invalidSchedule"],
   ["The new dates overlap another active team commitment.", "admin.new.datesConflict"],
   ["The tournament dates overlap another active team commitment.", "admin.new.datesConflict"],
   ["The tournament cannot be reopened because of an overlapping team commitment.", "admin.new.reopenConflict"],
@@ -1139,13 +1150,15 @@ export async function getPublicPlayerProfile(handle: string): Promise<PlayerProf
 export async function getTournamentPlayerProfile(
   slug: string,
   userId: string,
-  requestHeaders: HeadersInit = {}
+  requestHeaders: HeadersInit = {},
+  signal?: AbortSignal
 ): Promise<PlayerProfile | null> {
   const headers = new Headers(requestHeaders);
   headers.set("accept", "application/json");
   const response = await platformFetch(
     `${apiBaseUrl}/tournaments/${encodeURIComponent(slug)}/profiles/${encodeURIComponent(userId)}`,
     {
+      signal,
       headers,
       credentials: "include",
       cache: "no-store"
@@ -1550,6 +1563,8 @@ function mapTournamentSummary(item: ApiTournamentListItem): TournamentSummary {
     maxParticipants: item.max_participants ?? null,
     teamsCount: item.teams_count ?? 128,
     currentUserParticipantStatus: item.current_user_participant_status ?? null,
+    currentUserTeamId: item.current_user_team_id ?? null,
+    currentUserIsSubstitute: item.current_user_is_substitute === true,
     stateVersion: item.state_version ?? null
   };
 }
@@ -1578,6 +1593,7 @@ function mapTournamentDetail(
     visibility: normalizeVisibility(item.visibility),
     bracketType: "single_elimination",
     matchFormat: item.match_format ?? "bo1",
+    semifinalFormat: item.semifinal_format ?? item.match_format ?? "bo1",
     finalFormat: item.final_format ?? "bo3",
     participantMode: item.format_slug,
     schedule: mapSchedule(item),
@@ -1845,7 +1861,9 @@ function mapMatch(item: ApiMatch): Match {
     status: item.status ?? "scheduled",
     matchFormat: item.match_format ?? "bo1",
     ready: Boolean(item.ready ?? (teamAId && teamBId)),
-    scheduledAt: item.scheduled_at ?? null
+    scheduledAt: item.scheduled_at ?? null,
+    roundScheduledAt: item.round_scheduled_at ?? null,
+    scheduleOverride: item.schedule_override ?? Boolean(item.scheduled_at)
   };
 }
 
@@ -1858,9 +1876,17 @@ function teamIdFromMatchLabel(label: string | null | undefined): string | null {
   return teamId || null;
 }
 
-// A legacy server ignores return_bracket and sends only the scored match.
+export function winsRequired(format: string): number {
+  return format === "bo5" ? 3 : format === "bo3" ? 2 : format === "bo1" ? 1 : 0;
+}
+
+// A legacy server ignores return_bracket and sends only the changed match.
 // Only consume the complete manager projection for this exact transition.
-export function reportedBracket(value: unknown, current: Bracket, matchId: string): Bracket | null {
+export function updatedBracket(value: unknown, current: Bracket, score?: {
+  matchId: string;
+  home: number;
+  away: number;
+}): Bracket | null {
   const item = value as ApiBracket | null;
   if (!item || item.tournament_id !== current.tournamentId
     || item.revision !== current.revision + 1 || item.status !== "ready"
@@ -1889,14 +1915,26 @@ export function reportedBracket(value: unknown, current: Bracket, matchId: strin
       && (match.score_b === null || Number.isInteger(match.score_b))
       && (match.scheduled_at === null || (typeof match.scheduled_at === "string"
         && Number.isFinite(Date.parse(match.scheduled_at))))
+      && (match.round_scheduled_at == null || (typeof match.round_scheduled_at === "string"
+        && Number.isFinite(Date.parse(match.round_scheduled_at))))
+      && (match.schedule_override === undefined || typeof match.schedule_override === "boolean")
       && typeof match.ready === "boolean")) {
     return null;
   }
-  const scored = item.matches.find((match) => match.id === matchId);
-  if (scored?.status !== "completed" || !scored.winner_team_id
-    || ![scored.team_a_id, scored.team_b_id].includes(scored.winner_team_id)
-    || !Number.isInteger(scored.score_a) || !Number.isInteger(scored.score_b)) {
-    return null;
+  if (score) {
+    const scored = item.matches.find((match) => match.id === score.matchId);
+    if (!scored) return null;
+    const reset = !score.home && !score.away;
+    const wins = winsRequired(scored.match_format ?? "");
+    const complete = Math.max(score.home, score.away) === wins;
+    const winner = score.home > score.away ? scored.team_a_id : scored.team_b_id;
+    if (!wins || !scored.team_a_id || !scored.team_b_id
+      || scored.status !== (reset ? "scheduled" : complete ? "completed" : "live")
+      || scored.score_a !== (reset ? null : score.home)
+      || scored.score_b !== (reset ? null : score.away)
+      || scored.winner_team_id !== (complete ? winner : null)) {
+      return null;
+    }
   }
   return mapBracket(item);
 }
@@ -2016,6 +2054,7 @@ function mapCreatePayload(payload: TournamentCreatePayload) {
     starts_at: payload.starts_at || null,
     ends_on: payload.ends_on,
     match_format: payload.match_format || "bo1",
+    semifinal_format: payload.semifinal_format,
     final_format: payload.final_format || "bo3",
     captain_response_deadline_minutes: 10,
     teams_count: payload.teams_count

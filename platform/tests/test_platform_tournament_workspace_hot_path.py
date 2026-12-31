@@ -95,16 +95,17 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
     async def _check_manager_summary_projection(self) -> None:
         tournament = SimpleNamespace(
             id="cup", status="in_progress", visibility="invite_only", organizer_user_id="owner",
-            updated_at=datetime.now(timezone.utc), bracket_revision=2, match_format="bo3", final_format="bo5",
+            updated_at=datetime.now(timezone.utc), bracket_revision=2,
+            match_format="bo1", semifinal_format="bo3", final_format="bo5",
         )
         viewer = SimpleNamespace(user=SimpleNamespace(id="owner"), role_slugs=())
         session = AsyncMock()
         session.scalar.return_value = tournament
         matches = [
             ("m1", 1, 1, "1", "2", "Team 1", "Team 2", None, "home", 2, 0,
-             None, None, "completed", None),
+             None, None, "completed", None, None, False),
             ("m3", 2, 1, "1", None, "Team 1", "Winner R1M2", None, None, None, None,
-             "m1", "m2", "scheduled", None),
+             "m1", "m2", "scheduled", None, None, False),
         ]
         teams = [(str(i), f"Team {i}", f"captain-{i}", i, i / 6) for i in range(1, 33)]
         session.execute.side_effect = [matches, teams, matches, teams]
@@ -132,6 +133,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             self.assertEqual(identity.teams[0].id, "32")
             self.assertTrue(all(not team.members for team in identity.teams))
             self.assertEqual(identity.matches[0].winner_team_id, "1")
+            self.assertEqual(identity.matches[0].match_format, "bo3")
             self.assertEqual(identity.matches[0].score_a, identity.matches[0].home_score)
             self.assertEqual(identity.matches[1].match_format, "bo5")
             self.assertEqual(identity.matches[1].home_source_match_id, "m1")
@@ -248,14 +250,21 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         with self.subTest("first-lock checks and activation share one roster"):
             self._check_assignment_activation_sql()
 
-        session.execute.return_value = SimpleNamespace(first=lambda: ("match", None))
-        match = await tournament_routes.match_and_latest_other_round_or_404(
-            session, tournament_id="scope", match_id="match",
-        )
-        self.assertEqual(match, ("match", 0))
+        for rounds, expected in (
+            ((1,), 1), ((2, 1), 2), ((2, 2), 3), ((2, 2, 1), 3),
+            ((2, 2, 2), None), ((3, 2, 2), 3),
+        ):
+            session.execute.return_value = SimpleNamespace(all=lambda slots=rounds: [("match", n) for n in slots])
+            match = await tournament_routes.match_and_rounds_or_404(
+                session, tournament_id="scope", match_id="match",
+            )
+            self.assertEqual(match, ("match", max(rounds), expected))
+            ordered = [SimpleNamespace(round_number=n) for n in sorted(rounds)]
+            self.assertEqual(tournament_routes.final_round_number(ordered), expected)
         query = session.execute.await_args.args[0]
         sql = " ".join(str(query.compile(dialect=postgresql.dialect())).split())
         self.assertIn("round_number DESC LIMIT", sql)
+        self.assertIn(3, query.compile().params.values())
         self.assertNotIn("count(", sql)
 
     def _check_assignment_activation_sql(self) -> None:
@@ -413,6 +422,13 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             tournament_routes._workspace_etag_from_values(**common, active_commitment_id="busy"),
             tournament_routes._workspace_etag_from_values(**common, active_commitment_id=None),
         )
+        team_etags = {
+            tournament_routes._workspace_etag_from_values(
+                **common, current_user_team_id=team, current_user_is_substitute=reserve,
+            )
+            for team, reserve in ((None, False), ("1", False), ("1", True), ("2", False))
+        }
+        self.assertEqual(len(team_etags), 4)
         self.assertNotEqual(
             tournament_routes._workspace_etag_from_values(
                 **common,
@@ -476,7 +492,11 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         # Count SQL keywords and scalar-subquery forms separately so a column
         # such as captain_selection_starts_at cannot affect the query shape.
         self.assertTrue(sql.lstrip().upper().startswith("SELECT "))
-        self.assertEqual(sql.upper().count("(SELECT"), 7)
+        # A unique participant join also scopes the viewer's roster lookup.
+        self.assertEqual(sql.upper().count("(SELECT"), 6)
+        self.assertIn("LEFT OUTER JOIN platform.tournament_participants", sql)
+        self.assertIn("workspace_team_id", sql)
+        self.assertIn("workspace_is_substitute", sql)
         self.assertIn("active_commitment_id", sql)
         self.assertIn("commitment_period && platform.tournaments.commitment_period", sql)
         self.assertIn("platform.tournaments.visibility", sql)
@@ -600,6 +620,11 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertIn("workspace_base_user_id", board.compile().params)
         self.assertIn("workspace_base_slug", board.compile().params)
         self.assertNotIn("tournament_deadlock_ready_", board_sql)
+        for projection in (sql, board_sql):
+            self.assertIn("tournament_team_members.user_id = platform.tournament_participants.user_id", projection)
+            self.assertIn("tournament_team_members.tournament_id = platform.tournament_participants.tournament_id", projection)
+            self.assertIn("tournament_teams.team_key AS workspace_team_id", projection)
+            self.assertIn("workspace_is_substitute", projection)
 
     async def test_authenticated_workspace_reuses_base_preflight_access(self) -> None:
         created_at = datetime(2026, 9, 2, tzinfo=timezone.utc)
@@ -614,7 +639,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             created_at=created_at,
             bracket_revision=0,
         )
-        participant = SimpleNamespace(status="registered")
+        participant = SimpleNamespace(status="registered", team_id="7", is_substitute=True)
         base_snapshot = tournament_routes.WorkspaceBasePreflight(
             tournament=tournament,
             organizer_display_name="Organizer",
@@ -704,7 +729,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                 tournament_routes,
                 "_serialized_model_response",
                 return_value=Response(status_code=200),
-            ),
+            ) as serialized,
         ):
             result = await tournament_routes.get_tournament_workspace(
                 slug="night-cup",
@@ -720,6 +745,10 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result.status_code, 200)
+        workspace = serialized.call_args.args[0]
+        self.assertEqual(workspace.tournament.current_user_team_id, "7")
+        self.assertTrue(workspace.tournament.current_user_is_substitute)
+        self.assertNotIn("current_user_team_id", workspace.bracket.model_dump())
         base_lookup.assert_awaited_once()
         self.assertEqual(
             base_lookup.await_args.kwargs,
@@ -873,7 +902,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             params.update(auth_session=auth_session, participants_limit=10, use_read_model_cache=False)
             with (
                 patch.object(tournament_routes, "workspace_access_for_user",
-                             return_value=(SimpleNamespace(status="confirmed"), None)),
+                             return_value=(SimpleNamespace(status="confirmed", team_id="5", is_substitute=False), None)),
                 patch.object(tournament_routes, "load_tournament_team_state", return_value=([], [])),
                 patch.object(tournament_routes, "_get_participant_page_cache") as get_page,
                 patch.object(tournament_routes, "_set_participant_page_cache") as set_page,
@@ -884,6 +913,9 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             ):
                 result = await tournament_routes._render_tournament_workspace(**params)
             self.assertEqual(json.loads(result.body)["bracket"]["revision"], 3)
+            viewer = json.loads(result.body)["tournament"]
+            self.assertEqual(viewer["current_user_team_id"], "5")
+            self.assertFalse(viewer["current_user_is_substitute"])
             shared.assert_awaited_once()
             ready.assert_awaited_once()
             for cache in (get_page, set_page, get_ready, set_ready):
@@ -957,7 +989,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             organizer_avatar_asset_id=None,
             participant_count=500,
             locked_roster_count=0,
-            participant_record=SimpleNamespace(status="registered"),
+            participant_record=SimpleNamespace(status="registered", team_id=None, is_substitute=False),
             active_commitment=None,
             ready_check=tournament_routes.WorkspaceReadyCheckPreflight(
                 round=ready_round,
@@ -1087,6 +1119,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
                             "created_at": tournament.created_at,
                             "bracket_revision": tournament.bracket_revision,
                             "participant_status": "registered",
+                            "workspace_team_id": "5",
+                            "workspace_is_substitute": True,
                             "active_commitment_id": "busy",
                             "participant_count": 500,
                             "ready_round_id": 11,
@@ -1118,6 +1152,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             ready_round_id=11,
             ready_check_current_user_choice=None,
             active_commitment_id="busy",
+            current_user_team_id="5",
+            current_user_is_substitute=True,
         )
         request = Request(
             {
@@ -1321,6 +1357,8 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         payload = json.loads(response.body)
         self.assertEqual(payload["tournament"]["participant_count"], 0)
+        self.assertIsNone(payload["tournament"]["current_user_team_id"])
+        self.assertFalse(payload["tournament"]["current_user_is_substitute"])
         server_time = datetime.fromisoformat(payload["server_time"].replace("Z", "+00:00"))
         self.assertGreaterEqual(server_time, server_time_before)
         self.assertLessEqual(server_time, server_time_after)

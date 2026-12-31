@@ -17,6 +17,7 @@ type TournamentDetailClientPageProps = {
   slug: string;
   inviteCode?: string;
   initialTournament?: TournamentDetailSeed;
+  boardEntry?: boolean;
 };
 
 type DetailState =
@@ -96,6 +97,7 @@ function TournamentDetailLifecycleMarker({
 export function TournamentDetailClientPage({
   slug,
   inviteCode,
+  boardEntry = false,
   initialTournament
 }: TournamentDetailClientPageProps) {
   const ssrWorkspaceReady = initialTournament !== undefined && !("denied" in initialTournament);
@@ -218,7 +220,7 @@ export function TournamentDetailClientPage({
 
     void getTournamentWorkspace(requestSlug, {}, {
       participantsLimit: 0,
-      workspaceView: "detail",
+      workspaceView: boardEntry ? "bracket_board" : "detail",
       includeCurrentUser: false,
       inviteCode: normalizedInviteCode ?? undefined,
       signal: controller.signal
@@ -274,6 +276,7 @@ export function TournamentDetailClientPage({
   }, [
     actorUserId,
     authStatus,
+    boardEntry,
     initialTournament,
     normalizedInviteCode,
     retryGeneration,
@@ -357,13 +360,9 @@ export function TournamentDetailClientPage({
         ssrWorkspaceReady={ssrWorkspaceReady}
       />
       <div className="page-noise" aria-hidden="true" />
-      <Hero
-        eyebrow={`Турниры / ${displayState.tournament.title}`}
-        title={displayState.tournament.title}
-        subtitle="Проверьте параметры турнира, расписание и текущий этап."
-      />
-      <main className="main">
+      <main aria-label={displayState.tournament.title}>
         <TournamentDetailViewBoundary
+          boardEntry={boardEntry}
           key={serverSeedVersion}
           tournament={displayState.tournament}
           actorUserId={actorUserId}
@@ -382,10 +381,11 @@ function DetailErrorShell({
   copy: string;
   action?: ReactNode;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <div className="page-noise" aria-hidden="true" />
-      <Hero eyebrow="Турниры" title={title} subtitle={copy} />
+      <Hero eyebrow={t("tournament.scopeAll")} title={title} subtitle={copy} />
       <main className="main">
         <section className="panel panel-pad auth-panel" role="alert">
           <h2 className="panel-title">{title}</h2>

@@ -240,8 +240,10 @@ test("live player completes the accelerated tournament journey through visible c
       tournamentDetailUrl,
     );
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
+    await playerPage.getByRole("button", { name: "Подтвердить регистрацию" }).click();
+    await playerPage.getByTestId("stage-0").click();
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
-    await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
+    await expect(playerPage.getByRole("heading", { name: "Вы зарегистрированы" })).toBeVisible();
     await screenshot(playerPage, testInfo, "03-registered");
 
     browserGateCapture.checkpoint = "ready_check";
@@ -301,7 +303,7 @@ test("live player completes the accelerated tournament journey through visible c
     // Keep the Ready Check page alive under the same context gate while this
     // page reads the server-updated bracket state.
     playerPage = bracketReadPage;
-    await expect(playerPage.getByText("Моя команда", { exact: true })).toBeVisible();
+    await expect(playerPage.getByRole("button", { name: "Состав команды" })).toBeVisible();
     const bracketPath = `/tournaments/${encodeURIComponent(tournamentSlug)}/bracket`;
     const bracketRoute = `${origin}${bracketPath}`;
     // The active player has membership; the workspace intentionally omits the
@@ -358,6 +360,8 @@ test("live player completes the accelerated tournament journey through visible c
         away_score?: number | null;
       }>;
     }>(organizerContext, "bracket_read", `/tournaments/${tournamentSlug}/bracket?teams_view=summary`, undefined);
+    await organizerPage.getByTestId("bracket-score-mode").click();
+    await organizerPage.getByRole("button", { name: "Изменить счёт · Матч #1" }).click();
     const editableMatch = organizerPage.getByTestId("bracket-match")
       .filter({ has: organizerPage.getByRole("button", { name: "ОК" }) })
       .first();
@@ -416,8 +420,10 @@ test("live player completes the accelerated tournament journey through visible c
       away_score: 0,
     });
     await expect(stableMatch).toHaveCount(1);
-    await expect(stableMatch.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
+    await expect(stableMatch.locator(".score-value")).toHaveText(["1", "0"]);
     await expect(stableMatch.locator(".match-controls")).toHaveCount(0);
+    await expect(organizerPage.getByTestId("bracket-score-mode")).toHaveCount(0);
+    await expect(organizerPage.getByTestId("bracket-schedule-mode")).toHaveCount(0);
     await expect(stableMatch.locator(".match-schedule-controls")).toHaveCount(0);
     await screenshot(organizerPage, testInfo, "06-final-score");
   } finally {

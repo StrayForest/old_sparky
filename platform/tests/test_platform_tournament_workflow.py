@@ -45,6 +45,7 @@ from python_packages.platform_domain.tournaments import (
     next_participant_statuses,
     next_tournament_statuses,
     resolve_match_report,
+    match_format_for_round,
     transition_participant_status,
     transition_match_status,
     transition_tournament_status,
@@ -864,7 +865,46 @@ class PlatformTournamentWorkflowTests(unittest.TestCase):
         self.assertEqual(next_match_statuses("cancelled"), ("scheduled",))
         self.assertEqual(transition_match_status("cancelled", "scheduled"), "scheduled")
 
+    def _check_round_formats_follow_actual_bracket_depth(self):
+        def formats(rounds, semifinal):
+            return [
+                match_format_for_round(
+                    round_number=number, final_round=rounds,
+                    match_format="bo1", semifinal_format=semifinal, final_format="bo5",
+                )
+                for number in range(1, rounds + 1)
+            ]
+
+        self.assertEqual(formats(4, "bo3"), ["bo1", "bo1", "bo3", "bo5"])
+        self.assertEqual(formats(2, None), ["bo1", "bo5"])
+        self.assertEqual(formats(1, "bo3"), ["bo5"])
+
+    def _check_series_score_partial_completion_reset_and_legacy_validation(self):
+        def score(home, away, *, series=True, current="scheduled"):
+            return resolve_match_report(
+                current_status=current, home_score=home, away_score=away, note=None,
+                match_format="bo5", series_score=series,
+            )
+
+        partial = score(2, 2)
+        self.assertEqual((partial.status, partial.winner_side), ("live", None))
+        completed = score(2, 3, current="live")
+        self.assertEqual((completed.status, completed.winner_side), ("completed", "away"))
+        reset = score(0, 0, current="completed")
+        self.assertEqual((reset.status, reset.home_score, reset.away_score), ("scheduled", None, None))
+        for home, away in ((-1, 0), (3, 3), (4, 1)):
+            with self.assertRaises(TournamentWorkflowError):
+                score(home, away)
+        with self.assertRaises(TournamentWorkflowError):
+            score(1, 0, series=False)
+        with self.assertRaises(TournamentWorkflowError):
+            score(2, 1, current="cancelled")
+
     def test_match_report_picks_winner_and_marks_completed(self):
+        with self.subTest("stage formats"):
+            self._check_round_formats_follow_actual_bracket_depth()
+        with self.subTest("series scoring and exact result compatibility"):
+            self._check_series_score_partial_completion_reset_and_legacy_validation()
         report = resolve_match_report(
             current_status="live",
             home_score=2,

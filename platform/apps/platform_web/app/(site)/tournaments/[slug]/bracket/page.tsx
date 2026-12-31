@@ -1,15 +1,13 @@
 import type { Metadata } from "next";
 import { notFound, redirect } from "next/navigation";
 import { cookies } from "next/headers";
-import { ArrowLeft } from "lucide-react";
-import { BracketBoard } from "@/components/bracket/bracket-board";
-import { Hero } from "@/components/layout/hero";
-import { HistoryBackLink } from "@/components/layout/history-back-link";
+import { TournamentDetailClientPage } from "@/components/tournaments/tournament-detail-client-page";
+import { translate } from "@/lib/i18n";
 import { normalizeTournamentInviteCode, PlatformApiError } from "@/lib/platform-api";
 import { getServerTournamentWorkspace } from "@/lib/server-tournament-workspace";
 
 export const metadata: Metadata = {
-  title: "Сетка турнира"
+  title: translate("cup.bracketTitle")
 };
 
 export default async function TournamentBracketPage({
@@ -43,19 +41,12 @@ export default async function TournamentBracketPage({
   if (!workspace) {
     notFound();
   }
-  const { tournament } = workspace;
-
   return (
-    <>
-      <div className="page-noise" aria-hidden="true" />
-      <Hero title={tournament.title} subtitle="Следите за командами и результатами по ходу турнира." />
-      <main className="main">
-        <HistoryBackLink className="outline-button tournament-profile-back" fallbackHref={`/tournaments/${encodeURIComponent(slug)}`}>
-          <ArrowLeft aria-hidden="true" size={18} />
-          Назад к турниру
-        </HistoryBackLink>
-        <BracketBoard initialBracket={tournament.bracket} inviteCode={inviteCode} slug={slug} />
-      </main>
-    </>
+    <TournamentDetailClientPage
+      slug={slug}
+      inviteCode={inviteCode}
+      initialTournament={workspace.tournament}
+      boardEntry
+    />
   );
 }

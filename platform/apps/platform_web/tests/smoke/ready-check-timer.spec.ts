@@ -13,8 +13,21 @@ function isReadyCheckRequest(pathname: string) {
 
 async function preparePage(page: Page, time: string, mode: string) {
   await page.clock.install({ time: new Date(time) });
+  // Capture the scheduled boundary so time spent hydrating and selecting the
+  // stage does not count twice when advancing the browser clock.
+  await page.addInitScript(() => {
+    window.setTimeout = new Proxy(window.setTimeout, {
+      apply(target, context, args) {
+        if (args[1] > 59_000 && args[1] <= 60_000) {
+          document.documentElement.dataset.voteBoundary = String(Date.now() + args[1]);
+        }
+        return Reflect.apply(target, context, args);
+      }
+    });
+  });
   await page.context().addCookies([
     sessionCookie,
+    { name: "teams-pending-smoke", value: "1", url: sessionCookie.url },
     {
       name: mode,
       value: "1",
@@ -37,10 +50,17 @@ function readyButton(page: Page) {
   return page.getByRole("main").getByRole("button", { name: "Подтвердить участие" });
 }
 
+async function pauseBeforeVoteBoundary(page: Page) {
+  const deadline = await page.locator("html").getAttribute("data-vote-boundary");
+  expect(deadline).not.toBeNull();
+  await page.clock.pauseAt(new Date(Number(deadline) - 1000));
+}
+
 async function waitForReadyCheckTimer(page: Page, phase: string) {
   const step = page.getByTestId("ready-check-step");
   await expect(step).toHaveAttribute("data-ready-check-timer-mounted", "true");
   await expect(step).toHaveAttribute("data-ready-check-phase", phase);
+  await page.getByTestId("stage-1").click();
 }
 
 test("distant Ready Check uses bounded timers and rechecks at the next boundary", async ({ page }) => {
@@ -84,7 +104,7 @@ test("crosses the exact starts_at boundary locally", async ({ page }) => {
   await page.goto("/tournaments/night-veil-open-5");
   await waitForReadyCheckTimer(page, "waiting");
   await expect(readyButton(page)).toBeDisabled();
-  await page.clock.runFor(59_000);
+  await pauseBeforeVoteBoundary(page);
   await expect(readyButton(page)).toBeDisabled();
   await page.clock.runFor(1_000);
   await expect(readyButton(page)).toBeEnabled();
@@ -118,9 +138,10 @@ test("expires locally at ends_at without a request", async ({ page }) => {
   await page.goto("/tournaments/night-veil-open-5");
   await waitForReadyCheckTimer(page, "active");
   await expect(readyButton(page)).toBeEnabled();
-  await page.clock.runFor(59_000);
+  await pauseBeforeVoteBoundary(page);
   await expect(readyButton(page)).toBeEnabled();
   await page.clock.runFor(1_000);
+  await page.getByTestId("stage-1").click();
   await expect(page.getByRole("main").getByRole("button", { name: "Подтверждение закрыто" })).toBeDisabled();
   expect(requests).toHaveLength(0);
 });

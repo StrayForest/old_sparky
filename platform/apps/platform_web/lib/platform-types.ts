@@ -502,6 +502,8 @@ export type PlatformTournament = {
   allowed_ranks: string[];
   has_locked_deadlock_roster: boolean;
   current_user_participant_status?: string | null;
+  current_user_team_id?: string | null;
+  current_user_is_substitute?: boolean;
   registration_starts_at?: string | null;
   registration_closes_at?: string | null;
   ready_check_starts_at?: string | null;
@@ -510,6 +512,7 @@ export type PlatformTournament = {
   starts_at?: string | null;
   ends_on?: string | null;
   match_format?: string;
+  semifinal_format?: string;
   final_format?: string;
   captain_response_deadline_minutes?: number | null;
   teams_count?: number | null;

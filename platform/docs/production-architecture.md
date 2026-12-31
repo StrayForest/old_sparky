@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-29
+- Last reviewed: 2026-12-31
 
 ## Invariants
 
@@ -186,32 +186,32 @@ and timestamp guard. The Alembic backfill and bounded repair service can
 restore the projection after an interrupted refresh.
 
 Match writers check manager access before taking the tournament row lock,
-refresh the ORM state under that lock and recheck access. An indexed lookup
-of the highest round among the other matches identifies a sole final without
-counting every match in its round. Scoring, winner propagation, commitment
-release, audit and the bracket revision advance commit together. The default
-response uses the committed match fields and round context from that transaction.
+refresh the ORM state and recheck access. The last three indexed bracket slots
+distinguish a [sole final, two semifinals or an earlier round](product-reference.md#tournament-contract).
+Winner propagation, commitments, audit and revision commit together.
+The default response returns the committed match and round context.
 
-The organizer board opts into
-`POST /api/v1/tournaments/{slug}/matches/{match_id}/report?return_bracket=summary`.
-After checking manager access, revision, lifecycle and score, the API negotiates
-the summary encoding. It flushes the changes and runs two ordered selects for
-matches and teams under the same tournament lock. It validates and encodes the
-manager graph before commit and returns it only after commit succeeds. This
-adds projection and encoding time to the lock and saves the separate browser
-read. The response uses `Cache-Control: private, no-store`, bypasses shared
-caches and has no ETag. Terminal capabilities reflect the completed tournament.
+Migration `20261231_0062` adds a nullable semifinal format and stores the round
+default beside each effective match time. A differing time or explicit override
+preserves individual settings, including legacy schedules. Under the tournament
+lock, the round schedule PATCH locks slots in sequence order, checks affected
+neighbors and updates the round in one revision.
 
-The server renders score and schedule controls disabled until React can retain
-edits. The board replaces its graph and clears its GET validator only for a complete
-summary of the same tournament at the next revision. A legacy match response,
-an unusable summary or a conflict triggers one summary GET. The board keeps a
-newer revision if that read is stale. It never resubmits a score to recover
-a missing graph.
+The board requests `?return_bracket=summary` on match schedule PATCH and
+report POST. Round schedule PATCH always returns the summary. After validating
+the edit, the API negotiates encoding, flushes changes and runs two ordered selects
+for matches and teams under the same lock. It encodes the graph before commit,
+then returns it with `Cache-Control: private, no-store` and no ETag. Terminal
+capabilities reflect completion. Shared caches never store manager responses.
 
-Workspace base queries for `bracket_summary` and `bracket_board` omit the
-Ready Check round, vote counter shards and viewer choice. The `detail` and
-`bracket` views retain those fields. Each view keeps its access checks.
+The board replaces the graph and clears its GET validator only at the next revision for the same tournament.
+A legacy response, invalid graph or conflict triggers one summary GET. The board ignores stale reads and never resubmits an edit.
+
+
+Only `detail` and `bracket` workspace queries include Ready Check data.
+Authenticated workspace and conditional reads join the active viewer's unique
+roster slot. The team key and substitute flag belong to the viewer's response
+and ETag. The shared bracket contains neither viewer field.
 
 After a match mutation the API refreshes the catalog card. The next
 authorized viewer read builds only the requested bracket summary, full

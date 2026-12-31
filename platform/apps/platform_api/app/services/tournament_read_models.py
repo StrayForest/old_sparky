@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.platform_api.app.api.schemas import TournamentBracketResponse, TournamentBracketTeamResponse
 from apps.platform_api.app.services.bracket_projection import (
+    final_round_number,
     load_bracket_matches,
     load_bracket_roster_rows,
     load_bracket_summary_rows,
@@ -49,7 +50,7 @@ _viewer_reads: dict[
     asyncio.Future[bytes | None],
 ] = {}
 
-READ_MODEL_KEY_PREFIX = "platform:tournament:read-model:v1"
+READ_MODEL_KEY_PREFIX = "platform:tournament:read-model:v2"
 # This is a safety bound only. Consistency is controlled by the revision in
 # the envelope and by the CAS write, never by TTL expiry.
 READ_MODEL_SAFETY_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -461,7 +462,7 @@ async def _build_selected_read_models_from_authoritative_db(
         if needs_summary_teams
         else []
     )
-    total_rounds = max((match.round_number for match in match_rows), default=1)
+    total_rounds = final_round_number(match_rows)
     bracket_status = "ready" if match_rows else "teams_ready" if team_rows else "pending"
     capabilities = tournament_routes.bracket_capabilities(
         tournament_status=tournament.status,

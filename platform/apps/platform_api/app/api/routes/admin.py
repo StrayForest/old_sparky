@@ -746,6 +746,7 @@ def serialize_tournament(
         starts_at=tournament.starts_at,
         ends_on=tournament.ends_on,
         match_format=tournament.match_format,
+        semifinal_format=tournament.semifinal_format or tournament.match_format,
         final_format=tournament.final_format,
         captain_response_deadline_minutes=tournament.captain_response_deadline_minutes,
         teams_count=tournament.teams_count,

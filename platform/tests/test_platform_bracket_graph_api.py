@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from python_packages.platform_infra.models import (
     TournamentDeadlockAssignmentRun,
     TournamentDeadlockCaptainRound,
     TournamentDeadlockReadyRound,
+    TournamentParticipant,
     User,
     UserRole,
 )
@@ -121,6 +123,7 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
         *,
         organizer_user_id: str,
         slug: str,
+        reserve_user_id: str | None = None,
     ) -> None:
         now = datetime.now(UTC)
         strengths = (800, 700, 600, 500, 400, 300, 200, 100)
@@ -173,6 +176,13 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
                 candidate_pool_user_ids=[],
                 leftover_user_ids=[],
             )
+            if reserve_user_id is not None:
+                db_session.add(TournamentParticipant(
+                    tournament_id=tournament.id, user_id=reserve_user_id, status="confirmed",
+                ))
+                assignment_run.result_snapshot["teams"][0]["reserve_slot"] = {
+                    "assigned_player": {"user_id": reserve_user_id},
+                }
             db_session.add(assignment_run)
             await db_session.flush()
             await materialize_assignment_run_teams(
@@ -225,6 +235,7 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
         await self._lock_eight_team_roster(
             organizer_user_id=str(organizer["user_id"]),
             slug=slug,
+            reserve_user_id=str(spectator["user_id"]),
         )
 
         opening = self._payload(
@@ -442,6 +453,25 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
             headers=same_origin_request_headers(admin["client"]),
         )
         self.assertEqual(blocked_recovery.status_code, 409, blocked_recovery.text)
+        # Team 1 lost to team 8. Its reserve still has a roster shortcut,
+        # even though there is no active date commitment for this user.
+        guest = await self._client()
+        for view in ("detail", "bracket_summary", "bracket_board"):
+            path = (
+                f"/api/v1/tournaments/{slug}/workspace?workspace_view={view}"
+                "&include_current_user=false&participants_limit=0"
+            )
+            member = await spectator["client"].get(path)
+            workspace = self._payload(member, 200)
+            self.assertIsNone(workspace["current_user_active_commitment"])
+            self.assertEqual(workspace["tournament"]["current_user_team_id"], "1")
+            self.assertTrue(workspace["tournament"]["current_user_is_substitute"])
+            self.assertNotIn("current_user_team_id", workspace["bracket"])
+            validator = {"If-None-Match": member.headers["etag"]}
+            self._payload(await spectator["client"].get(path, headers=validator), 304)
+            anonymous = self._payload(await guest.get(path, headers=validator), 200)
+            self.assertIsNone(anonymous["tournament"]["current_user_team_id"])
+            self.assertFalse(anonymous["tournament"]["current_user_is_substitute"])
 
     async def test_score_report_advances_bracket_without_starting_match_or_tournament(self) -> None:
         organizer = await self._register("simple-organizer")
@@ -456,7 +486,8 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
                     "visibility": "public",
                     "format_slug": "solo",
                     "match_format": "bo3",
-                    "final_format": "bo5",
+                    "semifinal_format": "bo5",
+                    "final_format": "bo1",
                 },
                 headers=same_origin_request_headers(organizer["client"]),
             ),
@@ -552,6 +583,130 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
             if match["round_number"] == 2 and match["match_order"] == 1
         )
         self.assertEqual(semifinal["team_a_id"], opening[0]["home_team_id"])
+        self.assertEqual(tournament["semifinal_format"], "bo5")
+        self.assertEqual([m["match_format"] for m in bracket["matches"]], ["bo3"] * 4 + ["bo5"] * 2 + ["bo1"])
+        await self._exercise_inline_edits(slug, organizer["client"], bracket)
+
+    async def _exercise_inline_edits(self, slug, owner, bracket):
+        admin = await self._register("score-admin")
+        await self._grant_role(str(admin["user_id"]), "admin")
+        other = await self._register("other-org")
+        await self._grant_role(str(other["user_id"]), "organizer")
+        player = await self._register("player")
+        guest = await self._client()
+        base = f"/api/v1/tournaments/{slug}"
+        ids = [m["id"] for m in bracket["matches"]]
+        paths = [f"/matches/{match_id}/report?return_bracket=summary" for match_id in ids]
+        schedule = f"/matches/{ids[1]}/schedule?return_bracket=summary"
+        round_path = "/rounds/1/schedule"
+        start = datetime.now(UTC) + timedelta(days=1)
+        first = start.isoformat()
+        second = (start + timedelta(hours=1)).isoformat()
+        final = (start + timedelta(hours=2)).isoformat()
+        revision = bracket["revision"]
+
+        def write(client, path, body):
+            return client.request(
+                "POST" if "/report?" in path else "PATCH",
+                base + path,
+                json={**body, "expected_revision": revision},
+                headers=same_origin_request_headers(client),
+            )
+
+        def series(home, away):
+            return {"home_score": home, "away_score": away, "series_score": True}
+
+        async def change(path, body, expected=200):
+            nonlocal revision
+            response = await write(owner, path, body)
+            graph = self._payload(response, expected)
+            if expected != 200:
+                return
+            revision += 1
+            self.assertEqual(graph["revision"], revision)
+            self.assertIn("no-store", response.headers["cache-control"])
+            return graph["matches"]
+
+        viewer_url = base + "/bracket?teams_view=summary"
+        initial = await guest.get(viewer_url)
+        self.assertFalse(self._payload(initial, 200)["can_manage"])
+        for client, expected in ((guest, 401), (other["client"], 403), (player["client"], 403)):
+            for path, body in (
+                (round_path, {"scheduled_at": first}),
+                (schedule, {"scheduled_at": first}),
+                (paths[1], series(1, 0)),
+            ):
+                self._payload(await write(client, path, body), expected)
+
+        # Two independent sessions race for one revision. Only one batch commits.
+        raced = await asyncio.gather(
+            write(owner, round_path, {"scheduled_at": first}),
+            write(admin["client"], round_path, {"scheduled_at": second}),
+        )
+        self.assertEqual(sorted(r.status_code for r in raced), [200, 409])
+        revision += 1
+        fresh = await guest.get(viewer_url, headers={"If-None-Match": initial.headers["etag"]})
+        refreshed = self._payload(fresh, 200)
+        self.assertEqual(refreshed["revision"], revision)
+        self.assertEqual(refreshed["matches"], next(r.json()["matches"] for r in raced if r.status_code == 200))
+        opening = refreshed["matches"][:4]
+        self.assertTrue(opening[0]["schedule_override"])
+        self.assertEqual(opening[0]["scheduled_at"], bracket["matches"][0]["scheduled_at"])
+        committed_time = first if raced[0].status_code == 200 else second
+        for index, match in enumerate(opening):
+            self.assertEqual(datetime.fromisoformat(match["round_scheduled_at"]), datetime.fromisoformat(committed_time))
+            if index:
+                self.assertFalse(match["schedule_override"])
+                self.assertEqual(match["scheduled_at"], match["round_scheduled_at"])
+
+        matches = await change(round_path, {"scheduled_at": first, "keep_overrides": False})
+        for match in matches[:4]:
+            self.assertFalse(match["schedule_override"])
+            self.assertEqual(match["scheduled_at"], match["round_scheduled_at"])
+            self.assertEqual(datetime.fromisoformat(match["scheduled_at"]), start)
+        await change(schedule, {"scheduled_at": None})
+        matches = await change(round_path, {"scheduled_at": second, "keep_overrides": True})
+        self.assertTrue(matches[1]["schedule_override"])
+        self.assertIsNone(matches[1]["scheduled_at"])
+        self.assertEqual(matches[0]["scheduled_at"], matches[1]["round_scheduled_at"])
+        matches = await change(schedule, {"inherit_round": True})
+        self.assertFalse(matches[1]["schedule_override"])
+        self.assertEqual(matches[1]["scheduled_at"], matches[0]["scheduled_at"])
+        await change("/rounds/2/schedule", {"scheduled_at": first}, 422)
+        await change("/rounds/2/schedule", {"scheduled_at": final})
+        await change(round_path, {"scheduled_at": (start + timedelta(days=1)).isoformat()}, 422)
+        await change(round_path, {"scheduled_at": (start - timedelta(days=2)).isoformat()}, 422)
+        await change(schedule, {"scheduled_at": first})
+        matches = await change(round_path, {"scheduled_at": None, "keep_overrides": False})
+        self.assertTrue(all(m["scheduled_at"] is None and not m["schedule_override"] for m in matches[:4]))
+
+        await change(paths[4], series(1, 1), 409)
+        await change(paths[1], series(2, 2), 422)
+        await change(paths[1], series(3, 0), 422)
+        matches = await change(paths[1], series(1, 1))
+        self.assertEqual(matches[1]["status"], "live")
+        self.assertIsNone(matches[1]["winner_team_id"])
+        self.assertIsNone(matches[4]["team_b_id"])
+        matches = await change(paths[1], series(0, 0))
+        self.assertEqual(matches[1]["status"], "scheduled")
+        self.assertIsNone(matches[1]["score_a"])
+        matches = await change(paths[0], series(0, 2))
+        self.assertEqual(matches[4]["team_a_id"], matches[0]["team_b_id"])
+        matches = await change(paths[0], series(1, 0))
+        self.assertIsNone(matches[4]["team_a_id"])
+        for path in paths[:4]:
+            await change(path, series(2, 0))
+        matches = await change(paths[4], series(2, 2))
+        self.assertEqual(matches[4]["status"], "live")
+        await change(paths[0], series(0, 2), 409)
+        matches = await change(paths[0], series(2, 1))
+        self.assertEqual((matches[4]["score_a"], matches[4]["score_b"]), (2, 2))
+        for path in paths[4:6]:
+            await change(path, series(3, 2))
+        matches = await change(paths[6], series(0, 1))
+        self.assertEqual(matches[6]["status"], "completed")
+        await change(paths[6], series(1, 0), 409)
+        await change(round_path, {"scheduled_at": first}, 409)
 
     async def test_bracket_contract_exposes_terminal_lifecycle_and_capabilities(self) -> None:
         organizer = await self._register("capability-organizer")
@@ -625,6 +780,10 @@ class PlatformBracketGraphApiTests(PlatformIsolatedAsyncioTestCase):
         })
 
         for path, payload in (
+            (
+                f"/api/v1/tournaments/{slug}/rounds/1/schedule",
+                {"scheduled_at": None, "expected_revision": terminal_bracket["revision"]},
+            ),
             (
                 f"/api/v1/tournaments/{slug}/matches/{opening[0]['id']}/schedule",
                 {"scheduled_at": None, "expected_revision": terminal_bracket["revision"]},

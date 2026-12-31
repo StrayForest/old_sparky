@@ -58,6 +58,7 @@ type CreateFormValues = {
   maxTeams: string;
   allowedRankCodes: string[];
   matchFormat: "bo1" | "bo3" | "bo5";
+  semifinalFormat: "bo1" | "bo3" | "bo5";
   finalFormat: "bo1" | "bo3" | "bo5";
 };
 
@@ -501,7 +502,7 @@ export function CreateTournamentForm({
       summary: !rankCount ? t("create.pickRanks") : rankCount === ranks.length ? t("organizer.allRanks")
         : t("create.rankCount", { count: rankCount, total: ranks.length }) },
     { id: "format", Icon: Gamepad2, label: t("create.format"),
-      summary: t("create.summary", { match: values.matchFormat.toUpperCase(), final: values.finalFormat.toUpperCase() }) }
+      summary: t("create.summary", { match: values.matchFormat.toUpperCase(), semi: values.semifinalFormat.toUpperCase(), final: values.finalFormat.toUpperCase() }) }
   ];
 
   return (
@@ -640,8 +641,8 @@ export function CreateTournamentForm({
                   </div>
                   {!rankCount && <span role="alert">{t("create.pickRanks")}</span>}
                 </>}
-                {section === "format" && (["matchFormat", "finalFormat"] as const).map((field) => {
-                  const label = t(field === "matchFormat" ? "create.match" : "organizer.finalFormat");
+                {section === "format" && (["matchFormat", "semifinalFormat", "finalFormat"] as const).map((field) => {
+                  const label = t(field === "matchFormat" ? "create.match" : field === "semifinalFormat" ? "create.semi" : "organizer.finalFormat");
                   return (
                     <div key={field}>
                       <div className="creation-caption">{label}<small>{t(`create.${values[field]}`)}</small></div>
@@ -1043,6 +1044,7 @@ function buildPayload(values: CreateFormValues, coverUrl: string | null): Tourna
     status: "registration_open",
     bracket_type: "single_elimination",
     match_format: values.matchFormat,
+    semifinal_format: values.semifinalFormat,
     final_format: values.finalFormat,
     participant_mode: "solo",
     allowed_rank_codes: values.allowedRankCodes,
@@ -1082,7 +1084,8 @@ function buildDefaultValues(serverNowMs: number): CreateFormValues {
     maxTeams: "8192",
     allowedRankCodes: ranks.map((rank) => rank.code),
     matchFormat: "bo1",
-    finalFormat: "bo3"
+    semifinalFormat: "bo3",
+    finalFormat: "bo5"
   };
 }
 

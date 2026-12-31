@@ -161,6 +161,38 @@ def match_title_for_round(
     return f"Round of {remaining_teams} Match {sequence_number}"
 
 
+def format_final_round(last_slots: Sequence[int]) -> int | None:
+    """Use up to three highest round numbers to identify the format boundary.
+
+    Two matches in the latest round are semifinals even when the organizer
+    has yet to seed their final. Three or more cannot be the semifinals.
+    """
+    if not last_slots:
+        return None
+    latest = max(last_slots)
+    matches = last_slots.count(latest)
+    if matches == 1:
+        return latest
+    if matches == 2:
+        return latest + 1
+    return None
+
+
+def match_format_for_round(
+    *,
+    round_number: int,
+    final_round: int | None,
+    match_format: str,
+    semifinal_format: str | None,
+    final_format: str,
+) -> str:
+    if round_number == final_round:
+        return final_format
+    if final_round is not None and round_number == final_round - 1:
+        return semifinal_format or match_format
+    return match_format
+
+
 def wins_required_for_format(match_format: str) -> int:
     wins_by_format = {"bo1": 1, "bo3": 2, "bo5": 3}
     try:
@@ -771,9 +803,9 @@ def transition_match_status(current_status: str, next_status: str) -> str:
 @dataclass(frozen=True, slots=True)
 class MatchReportResult:
     status: str
-    home_score: int
-    away_score: int
-    winner_side: str
+    home_score: int | None
+    away_score: int | None
+    winner_side: str | None
     note: str | None
 
 
@@ -784,11 +816,21 @@ def resolve_match_report(
     away_score: int,
     note: str | None,
     match_format: str | None = None,
+    series_score: bool = False,
 ) -> MatchReportResult:
-    if current_status not in {"scheduled", "live"}:
+    if current_status not in {"scheduled", "live"} and not (series_score and current_status == "completed"):
         raise TournamentWorkflowError(
             f"Cannot report a result while the match is {current_status}."
         )
+    if min(home_score, away_score) < 0:
+        raise TournamentWorkflowError("Match scores cannot be negative.")
+    if series_score:
+        if match_format is None:
+            raise TournamentWorkflowError("A series score requires a match format.")
+        if home_score == away_score == 0:
+            return MatchReportResult("scheduled", None, None, None, None)
+        if max(home_score, away_score) < wins_required_for_format(match_format):
+            return MatchReportResult("live", home_score, away_score, None, note)
     if home_score == away_score:
         raise TournamentWorkflowError("Draws are not supported for bracket-style match reports.")
     if match_format is not None:

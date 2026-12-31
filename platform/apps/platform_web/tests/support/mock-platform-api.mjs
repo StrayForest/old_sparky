@@ -83,7 +83,7 @@ const bracketManagerTournament = {
   id: "t_bracket_manager_smoke",
   slug: "bracket-manager-smoke",
   name: "Bracket Manager Smoke",
-  status: "registration_closed"
+  status: "in_progress"
 };
 
 const largeTournament = {
@@ -97,9 +97,9 @@ const largeTournament = {
   max_participants: 448
 };
 
-function largeBracket(view) {
+function largeBracket(view, count = largeTournament.teams_count) {
   const detail = view === "detail";
-  const teams = Array.from({ length: largeTournament.teams_count }, (_, index) => {
+  const teams = Array.from({ length: count }, (_, index) => {
     const seed = index + 1;
     return {
       id: `board-team-${seed}`,
@@ -349,7 +349,21 @@ function tournamentPage(url) {
   return { items: pageItems, limit, hasMore: nextCursor !== null, nextCursor };
 }
 
-function bracketPayload(slug, canManage = false, includeTeams = true) {
+function canManageBracket(request, slug) {
+  const role = (request.headers.cookie ?? "").match(/bracket-viewer=(admin|owner|organizer|player|guest)\b/)?.[1];
+  if (role) return role === "admin" || role === "owner";
+  return slug === bracketManagerTournament.slug || (request.headers.cookie ?? "").includes("bracket-manager-smoke=1");
+}
+
+const managerTeams = [...teams, ...["Night Owls", "Solaris"].map((name, index) => {
+  const members = additionalStarters(name.replace(" ", ""), 7);
+  members[0].is_captain = true;
+  members[6].is_substitute = true;
+  return { ...teams[index], id: String(index + 3), seed: index + 3, name, captain_id: members[0].user_id, members };
+})];
+
+function bracketPayload(slug, canManage = false, includeTeams = true, summary = false) {
+  const assigned = slug === bracketManagerTournament.slug ? managerTeams : teams;
   const tournamentStatus = tournaments.find((item) => item.slug === slug)?.status
     ?? bracketManagerTournament.status;
   const terminal = tournamentStatus === "completed" || tournamentStatus === "cancelled";
@@ -366,11 +380,11 @@ function bracketPayload(slug, canManage = false, includeTeams = true) {
     score_b: 1,
     home_score: 0,
     away_score: 1,
-    winner_team_id: "2",
-    winner_side: "away",
+    winner_team_id: null,
+    winner_side: null,
     home_source_match_id: null,
     away_source_match_id: null,
-    status: "scheduled",
+    status: "live",
     match_format: "bo3",
     ready: true,
     scheduled_at: null
@@ -380,12 +394,20 @@ function bracketPayload(slug, canManage = false, includeTeams = true) {
       {
         ...matches[0],
         id: "m_night_second",
+        team_a_id: "3",
+        team_b_id: "4",
+        home_label: assigned[2].name,
+        away_label: assigned[3].name,
+        status: "scheduled",
+        score_a: null, score_b: null, home_score: null, away_score: null,
         match_order: 2,
         sequence_number: 2
       },
       {
         ...matches[0],
         id: "m_night_grand_final",
+        status: "scheduled",
+        score_a: null, score_b: null, home_score: null, away_score: null,
         round_number: 2,
         match_order: 1,
         sequence_number: 3,
@@ -413,7 +435,7 @@ function bracketPayload(slug, canManage = false, includeTeams = true) {
       can_report_matches: canManage && !terminal
         && (tournamentStatus === "registration_closed" || tournamentStatus === "in_progress")
     },
-    teams: includeTeams ? teams : [],
+    teams: !includeTeams ? [] : summary ? assigned.map((team) => ({ ...team, members: [] })) : assigned,
     matches
   };
 }
@@ -785,11 +807,12 @@ const server = createServer((request, response) => {
         participants_has_more: false,
         participants_available: true,
         server_time: serverTimeForRequest(request),
-        bracket: tournament === largeTournament ? largeBracket(workspaceView) : bracketPayload(
+        bracket: tournament === largeTournament ? largeBracket(workspaceView,
+          (request.headers.cookie ?? "").includes("full-size-bracket=1") ? 8192 : 64) : bracketPayload(
           tournament.slug,
-          tournament.slug === bracketManagerTournament.slug
-            || (request.headers.cookie ?? "").includes("bracket-manager-smoke=1"),
-          !(request.headers.cookie ?? "").includes("teams-pending-smoke=1")
+          canManageBracket(request, tournament.slug),
+          !(request.headers.cookie ?? "").includes("teams-pending-smoke=1"),
+          workspaceView === "bracket_board"
         ),
         ready_check: largeBoard || (request.headers.cookie ?? "").includes("ready-check-timer-missing-state-smoke=1")
           ? null
@@ -828,8 +851,7 @@ const server = createServer((request, response) => {
       200,
       bracketPayload(
         slug,
-        slug === bracketManagerTournament.slug
-          || (request.headers.cookie ?? "").includes("bracket-manager-smoke=1")
+        canManageBracket(request, slug)
       ),
       {
         etag,

@@ -30,7 +30,7 @@ type TournamentRegistrationActionsProps = {
   onReadyChoiceChange?: (choice: string | null) => void;
 };
 
-export function TournamentRegistrationActions({
+export function useTournamentRegistration({
   tournament,
   actorUserId,
   onRegistrationChange,
@@ -156,7 +156,8 @@ export function TournamentRegistrationActions({
     )
   );
   const checkedIn = state.readyCheckChoice === "yes";
-  const teamsFormed = tournament.teams.length > 0;
+  const teamsFormed = Boolean(tournament.formedTeamsCount || tournament.teams.length);
+  const terminal = tournament.status === "cancelled" || tournament.status === "completed";
   const inactiveParticipant = Boolean(
     actorUserId
     && tournament.currentUserParticipantStatus
@@ -187,7 +188,7 @@ export function TournamentRegistrationActions({
     && !teamsFormed
     && (tournament.status === "registration_open" || tournament.status === "registration_closed")
   );
-  const canToggleReady = Boolean(actorUserId && registered && readyCheckActive && !readyCheckClosed);
+  const canToggleReady = Boolean(actorUserId && registered && readyCheckActive && !readyCheckClosed && !teamsFormed && !terminal);
   const warmReadyToken = canToggleReady && !state.saving && !readyRetryCooldown
     ? prewarmPlatformCsrfToken
     : undefined;
@@ -279,7 +280,7 @@ export function TournamentRegistrationActions({
   }
 
   async function handleLeave() {
-    if (state.saving || !actorUserId || !registered || checkedIn) {
+    if (state.saving || !canCancelRegistration) {
       return;
     }
 
@@ -416,98 +417,23 @@ export function TournamentRegistrationActions({
     }
   }
 
-  return (
-    <section className="panel steps-panel" data-testid="registration-steps">
-      <div className={`step ${registered ? "done" : canRegister ? "active" : ""}`}>
-        {readOnlyBearer ? (
-          <div aria-disabled="true" className="disabled-action" data-testid="tournament-read-only-registration">{t("tournament.stepInactiveParticipantAction")}</div>
-        ) : !actorUserId ? (
-          <div aria-disabled="true" className="disabled-action">{t("tournament.stepSignInAction")}</div>
-        ) : inactiveParticipant ? (
-          <div aria-disabled="true" className="disabled-action" data-testid="tournament-read-only-registration">{t("tournament.stepInactiveParticipantAction")}</div>
-        ) : inviteAccessRequired ? (
-          <div aria-disabled="true" className="disabled-action">{t("tournament.visibilityInvite")}</div>
-        ) : registrationIsStatus ? (
-          <div className="status-action">{registrationActionLabel({ registered, canCancelRegistration, teamsFormed, saving: state.saving, t })}</div>
-        ) : (
-          <button
-            className="primary-action"
-            type="button"
-            onClick={registered ? handleLeave : handleRegister}
-            disabled={state.saving !== null || (registered ? !canCancelRegistration : !canRegister)}
-            aria-busy={state.saving === "registration" || state.saving === "leave"}
-          >
-            {registrationActionLabel({ registered, canCancelRegistration, teamsFormed, saving: state.saving, t })}
-          </button>
-        )}
-        <div className="step-note">
-          {state.errorStep === "registration" && state.error
-            ? state.error
-            : readOnlyBearer
-              ? t("tournament.stepInactiveParticipantNote")
-              : inviteAccessRequired
-              ? t("info.faq.private.answer")
-              : tournament.status !== "registration_open" || (registered && (readyCheckActive || readyCheckClosed))
-                ? t("tournament.stepRegistrationEnded", { time: scheduleLabel(tournament, "registrationClosesAt") })
-                : t("tournament.stepRegistrationOpenUntil", { time: scheduleLabel(tournament, "registrationClosesAt") })}
-        </div>
-      </div>
-      <div className="arrow" />
-      <div
-        className={`step ${checkedIn ? "done" : canToggleReady ? "active" : ""}`}
-        data-testid="ready-check-step"
-        data-ready-check-phase={readyCheckPhase}
-        data-ready-check-timer-mounted={readyCheckTimerMounted ? "true" : undefined}
-      >
-        {readOnlyBearer ? (
-          <div aria-disabled="true" className="disabled-action" data-testid="tournament-read-only-workflow">{t("tournament.stepInactiveParticipantAction")}</div>
-        ) : readyIsStatus ? (
-          <div className="status-action">{readyActionLabel({
-            checkedIn,
-            canToggleReady,
-            readyCheckClosed,
-            busy: readyRetryCooldown,
-            saving: state.saving === "ready",
-            t
-          })}</div>
-        ) : (
-          <button
-            className={checkedIn || canToggleReady ? "primary-action" : "disabled-action"}
-            type="button"
-            onFocus={warmReadyToken}
-            onPointerEnter={warmReadyToken}
-            onClick={handleReadyToggle}
-            disabled={!canToggleReady || state.saving === "ready" || readyRetryCooldown}
-            aria-busy={state.saving === "ready"}
-          >
-            {readyActionLabel({
-              checkedIn,
-              canToggleReady,
-              readyCheckClosed,
-              busy: readyRetryCooldown,
-              saving: state.saving === "ready",
-              t
-            })}
-          </button>
-        )}
-        <div className="step-note">
-          {state.errorStep === "ready" && state.error
-            ? state.error
-            : t("tournament.stepReadyWindow", {
-                start: scheduleLabel(tournament, "checkInStartsAt"),
-                end: scheduleLabel(tournament, "checkInEndsAt")
-              })}
-        </div>
-      </div>
-      <div className="arrow" />
-      <div className={`step ${teamsFormed ? "done" : ""}`}>
-        <div className="status-action">
-          {teamsFormed ? t("tournament.stepFormedAction") : t("tournament.stepWaitingTeamsAction")}
-        </div>
-        <div className="step-note team-auto-text">{t("tournament.stepTeamsFormAt", { time: approximateScheduleLabel(tournament, "teamsFormAt") })}</div>
-      </div>
-    </section>
-  );
+  return {
+    registered, checkedIn, readOnlyBearer, inactiveParticipant, inviteAccessRequired,
+    readyCheckPhase, readyCheckClosed, readyCheckTimerMounted, teamsFormed, terminal,
+    canRegister, canCancelRegistration, canToggleReady, registrationIsStatus, readyIsStatus,
+    saving: state.saving,
+    error: state.error,
+    errorStep: state.errorStep,
+    register: registered ? handleLeave : handleRegister,
+    toggleReady: handleReadyToggle,
+    warmReadyToken,
+    readyDisabled: !canToggleReady || Boolean(state.saving) || readyRetryCooldown,
+    registrationLabel: registrationActionLabel({ registered, canCancelRegistration, teamsFormed, saving: state.saving, t }),
+    readyLabel: readyActionLabel({
+      checkedIn, canToggleReady, readyCheckClosed,
+      busy: readyRetryCooldown, saving: state.saving === "ready", t
+    })
+  };
 }
 
 function currentUserRegistration(
@@ -612,23 +538,4 @@ function readyActionLabel({
     return t("tournament.stepReadyClosedAction");
   }
   return t("tournament.stepReadyAction");
-}
-
-function scheduleLabel(tournament: TournamentDetail, field: "registrationClosesAt" | "checkInStartsAt" | "checkInEndsAt" | "teamsFormAt"): string {
-  const value = tournament.schedule?.[field];
-  if (!value) {
-    return "по расписанию";
-  }
-
-  return `${new Intl.DateTimeFormat("ru-RU", {
-    day: "numeric",
-    month: "long",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZone: tournament.schedule?.timezone || "Europe/Moscow"
-  }).format(new Date(value))}\u00a0${tournament.schedule?.timezone === "Europe/Moscow" ? "МСК" : tournament.schedule?.timezone ?? ""}`;
-}
-
-function approximateScheduleLabel(tournament: TournamentDetail, field: "teamsFormAt"): string {
-  return scheduleLabel(tournament, field).replace(" в ", " в ~");
 }

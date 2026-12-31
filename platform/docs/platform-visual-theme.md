@@ -48,6 +48,41 @@ ranks on one line per card. Expose lifecycle status in the catalog filter.
 Public tournament card covers show the art without a status badge. Keep the
 registration and start countdowns in the card body.
 
+## Tournament bracket
+
+Keep the tournament title, date, organizer and participant status above
+Overview, Teams, Bracket and Rules. Show the tabs and mini-map in the left
+rail from 1080 px. On narrower screens, use horizontal tabs and open the
+map from the zoom toolbar. Keep the four stage choices, selected stage
+details and tournament conditions together on Overview.
+
+Use the [board](../apps/platform_web/components/bracket/bracket-board.tsx)
+in the Bracket tab for both viewing and management. Align the round labels
+and format badges with their columns. Center the selected branch and connect
+the match frames at each zoom level. Keep search and manager actions above
+the canvas, zoom and round navigation below. Limit scrolling to the canvas
+or the relevant list and preserve the controls in expanded view.
+
+Show a pencil immediately after the round name or match time (after the match
+number when unscheduled) in scheduling mode. In scoring mode use the status
+corner and edit the points in the team rows. Keep confirmation and cancellation
+beside the fields. Pressing the active mode button exits editing. The separate
+match view is read-only. “К сетке” restores the previous pan, zoom and
+expanded state. “В сетке” centers the opened match in the same display
+mode. Keep the score between the two team crests. Link each crest
+directly to its roster, show the reserve separately and offer a
+return to the originating match. Show an authorized player card beside the
+lineup. Filtering the directory closes the player card and shows only a
+matching roster. An empty result clears both. On phones, switch between
+the searchable team list and the selected roster to leave room for
+the card. See the
+[tournament contract](product-reference.md#tournament-contract) for capabilities
+and data access.
+
+Show three independent format choices in creation and the corresponding
+values on tournament detail. New tournaments start with BO1 before the
+semifinals, BO3 in the semifinals and BO5 in the final.
+
 ## Player profile and tournament creation
 
 Keep the signed-in player's circular avatar at the right edge of the

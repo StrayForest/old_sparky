@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from python_packages.platform_domain.deadlock.constants import RANKS
 from python_packages.platform_domain.tournament_dates import tournament_dates
@@ -716,6 +716,7 @@ class TournamentCreateRequest(_TournamentDatesRequest):
     ready_check_ends_at: datetime | None = None
     captain_selection_starts_at: datetime | None = None
     match_format: str = Field(default="bo1", pattern="^(bo1|bo3|bo5)$")
+    semifinal_format: Literal["bo1", "bo3", "bo5"] | None = None
     final_format: str = Field(default="bo3", pattern="^(bo1|bo3|bo5)$")
     captain_response_deadline_minutes: int | None = Field(default=None, ge=1, le=1440)
     teams_count: int | None = Field(default=None, ge=2, le=8192)
@@ -830,6 +831,8 @@ class TournamentResponse(BaseModel):
     max_participants: int | None = None
     has_locked_deadlock_roster: bool = False
     current_user_participant_status: str | None = None
+    current_user_team_id: str | None = None
+    current_user_is_substitute: bool = False
     registration_starts_at: datetime | None = None
     registration_closes_at: datetime | None = None
     ready_check_starts_at: datetime | None = None
@@ -838,6 +841,7 @@ class TournamentResponse(BaseModel):
     starts_at: datetime | None = None
     ends_on: date | None = None
     match_format: str = "bo1"
+    semifinal_format: str | None = None
     final_format: str = "bo3"
     captain_response_deadline_minutes: int | None = None
     teams_count: int | None = None
@@ -1290,15 +1294,35 @@ class TournamentMatchStatusUpdateRequest(BaseModel):
 
 
 class TournamentMatchScheduleUpdateRequest(BaseModel):
-    scheduled_at: datetime | None = None
+    scheduled_at: AwareDatetime | None = None
+    inherit_round: bool = Field(default=False, strict=True)
     expected_revision: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def require_inheritance_revision(self) -> "TournamentMatchScheduleUpdateRequest":
+        if self.inherit_round and self.expected_revision is None:
+            raise ValueError("Inheriting a round schedule requires the bracket revision.")
+        return self
+
+
+class TournamentRoundScheduleUpdateRequest(BaseModel):
+    scheduled_at: AwareDatetime | None
+    keep_overrides: bool = Field(default=True, strict=True)
+    expected_revision: int = Field(ge=0, strict=True)
 
 
 class TournamentMatchReportRequest(BaseModel):
-    home_score: int = Field(ge=0, le=99)
-    away_score: int = Field(ge=0, le=99)
+    home_score: int = Field(ge=0, le=99, strict=True)
+    away_score: int = Field(ge=0, le=99, strict=True)
+    series_score: bool = Field(default=False, strict=True)
     note: str | None = Field(default=None, max_length=1000)
     expected_revision: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def require_series_revision(self) -> "TournamentMatchReportRequest":
+        if self.series_score and self.expected_revision is None:
+            raise ValueError("Series scores require the bracket revision.")
+        return self
 
 
 class TournamentMatchResponse(BaseModel):
@@ -1369,6 +1393,8 @@ class TournamentBracketMatchResponse(BaseModel):
     match_format: str
     ready: bool
     scheduled_at: datetime | None = None
+    round_scheduled_at: datetime | None = None
+    schedule_override: bool = False
 
 
 class TournamentBracketCapabilitiesResponse(BaseModel):

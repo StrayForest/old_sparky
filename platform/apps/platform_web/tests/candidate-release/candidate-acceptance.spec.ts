@@ -3892,11 +3892,10 @@ test("candidate:anonymous-public-routes", async ({ browser }, testInfo) => {
   const href = await card.getAttribute("href");
   expect(href).toBe(`/tournaments/${publicTournamentSlug}`);
   await withCandidatePublicPageNavigation(page, "tournament_detail_navigation", () => page.goto(href!), () => settleCandidatePendingRscFetchesBeforeNavigation(page, true, "tournament_detail_navigation"));
-  await expect(page.getByText("Описание", { exact: true })).toBeVisible();
-  const bracketLink = page.getByRole("link", { name: "Перейти к сетке" });
+  await expect(page.getByRole("heading", { name: "О турнире" })).toBeVisible();
+  const bracketLink = page.getByRole("tab", { name: "Сетка" });
   const bracketHref = await bracketLink.getAttribute("href");
   expect(bracketHref).toBe(`/tournaments/${publicTournamentSlug}/bracket`);
-  // This fresh fixture intentionally has a pending bracket, so its UI link is disabled.
   // Load the public route in a second page without cancelling detail-page image requests.
   const bracketPage = await anonymous.newPage();
   await bracketPage.setViewportSize({ width: 1920, height: 1080 });
@@ -4669,8 +4668,10 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       inviteFlightWaiter.cancel();
     }
     await playerPage.getByRole("button", { name: "Зарегистрироваться" }).click();
+    await playerPage.getByRole("button", { name: "Подтвердить регистрацию" }).click();
+    await playerPage.getByTestId("stage-0").click();
     await expect(playerPage.getByRole("button", { name: "Отменить регистрацию" })).toBeVisible();
-    await expect(playerPage.getByText("Регистрация завершена", { exact: true })).toBeVisible();
+    await expect(playerPage.getByRole("heading", { name: "Вы зарегистрированы" })).toBeVisible();
 
     workflowCheckpoint = "ready_check";
     await apiJson(organizer, "PATCH", `/tournaments/${slug}/status`, { status: "registration_closed" }, 200, "registration_close");
@@ -4743,6 +4744,8 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     const organizerMatchCards = organizerPage.getByTestId("bracket-match");
     await expect(organizerMatchCards).toHaveCount(1);
     const organizerMatchCard = organizerMatchCards.first();
+    await organizerPage.getByTestId("bracket-schedule-mode").click();
+    await organizerMatchCard.getByRole("button", { name: "Назначить время · Матч #1" }).click();
     await expect(organizerMatchCard.getByRole("button", { name: "ОК" })).toBeVisible();
     const moscowParts = new Intl.DateTimeFormat("en-CA", {
       day: "2-digit",
@@ -4764,6 +4767,8 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       .toEqual([expectedOrganizerDate, expectedOrganizerTime]);
     workflowCheckpoint = "bracket_match_card_lookup";
     const matchCard = organizerMatchCard;
+    await organizerPage.getByTestId("bracket-score-mode").click();
+    await matchCard.getByRole("button", { name: "Изменить счёт · Матч #1" }).click();
     workflowCheckpoint = "bracket_home_score_fill";
     await matchCard.getByLabel("Счет хозяев").fill("1");
     workflowCheckpoint = "bracket_away_score_fill";
@@ -4784,8 +4789,10 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
     expect(scoreResponse.status()).toBe(200);
     clearCandidateWorkflowApiTrace(workflowApiTrace);
     workflowCheckpoint = "match_report_ui";
-    await expect(matchCard.locator(".match-frame .score-value")).toHaveText(["1", "0"]);
+    await expect(matchCard.locator(".score-value")).toHaveText(["1", "0"]);
     await expect(matchCard.locator(".match-controls")).toHaveCount(0);
+    await expect(organizerPage.getByTestId("bracket-score-mode")).toHaveCount(0);
+    await expect(organizerPage.getByTestId("bracket-schedule-mode")).toHaveCount(0);
     await expect(matchCard.locator(".match-schedule-controls")).toHaveCount(0);
     workflowCheckpoint = "final_state";
     const finalTournament = await apiJson<{ status: string }>(organizer, "GET", `/tournaments/${slug}`, undefined, 200, "final_tournament_read");
