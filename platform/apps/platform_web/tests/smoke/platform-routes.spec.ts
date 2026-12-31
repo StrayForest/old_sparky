@@ -2039,14 +2039,20 @@ test("tournament card points to a detail route that renders", async ({ page }) =
   const detailsLink = page.getByRole("link", { name: "Открыть турнир: Night Veil Open #5" });
   await expect(detailsLink).toBeVisible();
   await expect(detailsLink).toHaveAttribute("href", "/tournaments/night-veil-open-5");
+  await expect(detailsLink.locator(".card-banner")).toHaveText("");
+  await expect(detailsLink.locator(".card-timers")).toBeVisible();
   await detailsLink.focus();
   await expect(detailsLink).toHaveCSS("outline-style", "solid");
-  await page.goto("/tournaments/night-veil-open-5");
+  await detailsLink.press("Enter");
   await expect(page).toHaveURL(/\/tournaments\/night-veil-open-5$/, { timeout: 20_000 });
-  await expect(page.getByRole("heading", { level: 1, name: "Night Veil Open #5" })).toBeVisible();
-  const detailCard = page.locator(".top-detail-grid").getByTestId("tournament-card");
-  await expect(detailCard.locator(".card-banner")).toHaveText("");
-  await expect(detailCard.locator(".card-timers")).toBeVisible();
+  const detail = page.getByRole("main", { name: "Night Veil Open #5" });
+  await expect(detail.getByRole("heading", { level: 1, name: "Night Veil Open #5" })).toBeVisible();
+  await expect(detail.getByTestId("tournament-card")).toHaveCount(0);
+  await expect(detail.getByTestId("cup-date")).toHaveText("07.06 – 09.06.2026 · Старт в 20:30 МСК");
+  await expect(detail.getByText("Night Veil Esports", { exact: true })).toBeVisible();
+  await expect(detail.locator(".participants-value")).toHaveText("32 / 64");
+  await expect(detail.getByRole("tab", { name: "Обзор", selected: true })).toBeVisible();
+  await expect(detail.getByTestId("stage-0")).toHaveAccessibleName("Регистрация · до 7 июня 18:30 МСК");
 });
 
 test("catalog filters every tournament status without adding text to covers", async ({ page }) => {

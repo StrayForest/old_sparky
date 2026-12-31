@@ -402,10 +402,7 @@ test("active private members use the exact query-free bracket route", async ({ p
   await expect(bracketLink).not.toHaveAttribute("aria-disabled", "true");
   await bracketLink.click();
   await expect(page).toHaveURL(`${webBaseUrl}${memberBracketPath}`);
-  await expect(page.getByTestId("bracket-match")).toHaveCount(1);
-  await expect(page.getByTestId("bracket-team-name")).toHaveText(["Alpha", "Beta"]);
-  await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
-  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
+  const match = await expectSingleReadOnlyMatch(page);
   await expect.poll(() => safeBearerWorkspaceSnapshot()).toEqual([
     {
       slug: privateBearerSlug,
@@ -422,7 +419,7 @@ test("active private members use the exact query-free bracket route", async ({ p
     { inviteCodePresented: true, status: 200 },
     { inviteCodePresented: false, status: 200 }
   ]);
-  await waitForWorkspaceQuiescence(page, page.getByTestId("bracket-match"), { lifecycle: false });
+  await waitForWorkspaceQuiescence(page, match);
   expect(apiRequests.join("\n")).not.toContain(privateBearerCode);
   expect(inviteClaimRequests).toBe(0);
   await expectNoHorizontalOverflow(page);
@@ -477,7 +474,7 @@ test("bracket page uses the initial workspace and has no background refresh", as
     participantsOffset: 0,
     workspaceView: "bracket_board",
     includeCurrentUser: false
-  }], page.locator("main").first(), { lifecycle: false });
+  }], page.getByTestId("bracket-empty"));
   await expect.poll(() => authBootstrapRequests).toBe(1);
   expect(bracketRequests).toBe(0);
   expect(participantRequests).toEqual([]);
@@ -517,9 +514,7 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
 
   await bracketLink.click();
   await expect(page).toHaveURL(`${webBaseUrl}${bracketPath}`);
-  await expect(page.getByTestId("bracket-match")).toHaveCount(1);
-  await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
-  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
+  const match = await expectSingleReadOnlyMatch(page);
   await expect(page.locator("main a[href^='/profile']")).toHaveCount(0);
   await expectBearerWorkspaceRequests(page, [
     {
@@ -532,11 +527,11 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
       inviteCode: privateBearerCode,
       workspaceView: "bracket_board"
     }
-  ], page.getByTestId("bracket-match"), { lifecycle: false });
+  ], match);
 
   await page.reload();
   await expect(page).toHaveURL(`${webBaseUrl}${bracketPath}`);
-  await expect(page.getByTestId("bracket-match")).toHaveCount(1);
+  const reloadedMatch = await expectSingleReadOnlyMatch(page);
   await expectBearerWorkspaceRequests(page, [
     {
       slug: privateBearerSlug,
@@ -553,7 +548,7 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
       inviteCode: privateBearerCode,
       workspaceView: "bracket_board"
     }
-  ], page.getByTestId("bracket-match"), { lifecycle: false });
+  ], reloadedMatch);
   expect(inviteClaimRequests).toBe(0);
   expect(apiRequests.join("\n")).not.toContain(privateBearerCode);
 
@@ -656,9 +651,7 @@ test("inactive retained bearer is visibly read-only without join, profile, or wo
 
   await page.getByRole("tab", { name: "Сетка" }).click();
   await expect(page).toHaveURL(`${webBaseUrl}/tournaments/${privateBearerSlug}/bracket?invite_code=${privateBearerCode}`);
-  await expect(page.getByTestId("bracket-match")).toHaveCount(1);
-  await expect(page.locator("[data-testid='bracket-match'] input")).toHaveCount(0);
-  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
+  await expectSingleReadOnlyMatch(page);
   await expect(page.locator("main a[href^='/profile']")).toHaveCount(0);
   expect(inviteClaimRequests).toBe(0);
   expect(apiRequests.join("\n")).not.toContain(privateBearerCode);
@@ -721,8 +714,19 @@ test("duplicate or malformed bearer query values fail closed before the workspac
   expect(inviteClaimRequests).toBe(0);
 });
 
+async function expectSingleReadOnlyMatch(page: import("@playwright/test").Page) {
+  const match = page.getByTestId("bracket-match");
+  // The server-rendered card exists before Grid enables its team buttons on mount.
+  await expect(match.locator("button[data-testid='bracket-team-name']:enabled")).toHaveCount(2);
+  await expect(match).toHaveCount(1);
+  await expect(match).toBeVisible();
+  await expect(page.getByTestId("bracket-team-name")).toHaveText(["Alpha", "Beta"]);
+  await expect(match.locator("input")).toHaveCount(0);
+  await expect(page.locator(".bracket-pencil, [data-testid='bracket-score-mode'], [data-testid='bracket-schedule-mode']")).toHaveCount(0);
+  return match;
+}
+
 type WorkspaceQuiescenceOptions = {
-  lifecycle?: boolean;
   previousGeneration?: number;
 };
 
@@ -737,15 +741,13 @@ async function waitForWorkspaceQuiescence(
   ready: import("@playwright/test").Locator,
   options: WorkspaceQuiescenceOptions = {}
 ) {
-  await expect(ready).toBeVisible();
-  if (options.lifecycle !== false) {
-    const lifecycleMarker = page.getByTestId("tournament-detail-lifecycle");
-    if (options.previousGeneration !== undefined) {
-      await expect.poll(async () => Number(await lifecycleMarker.getAttribute("data-generation")))
-        .toBeGreaterThan(options.previousGeneration);
-    }
-    await expect(lifecycleMarker).toHaveAttribute("data-settled", "true");
+  const lifecycleMarker = page.getByTestId("tournament-detail-lifecycle");
+  if (options.previousGeneration !== undefined) {
+    await expect.poll(async () => Number(await lifecycleMarker.getAttribute("data-generation")))
+      .toBeGreaterThan(options.previousGeneration);
   }
+  await expect(lifecycleMarker).toHaveAttribute("data-settled", "true");
+  await expect(ready).toBeVisible();
   await expect.poll(() => workspaceInFlight).toBe(0);
 }
 
