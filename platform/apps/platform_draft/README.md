@@ -36,10 +36,11 @@ Standalone public Deadlock picks/bans tool for `https://old-sparky.com/draft`.
 
 ## Hero media
 
-The Frost and Rain cityscapes are same-origin static assets. Keep
-`public/frost.webp` and `public/rain.webp` in the file list in
-`build-assets.mjs` so both are included in the Draft release bundle
-under `dist/draft/`. They are separate from the hero roster and R2 prefix.
+The header logo and team illustrations are same-origin static assets.
+Keep `public/old-sparky.webp`, `public/frost.webp`, `public/rain.webp` and
+the `-portrait`, `-square` and `-wide` versions of both illustrations in
+`build-assets.mjs`. Verify that all nine WebPs appear in `dist/draft/`.
+They are separate from the hero roster and R2 prefix.
 
 The browser reads immutable optimized hero thumbnails from:
 

@@ -31,7 +31,12 @@ advertising consent. Session cookies and request protections remain in use.
 ## Standalone Draft
 
 The [public Draft tool](../apps/platform_draft/README.md) at `/draft` starts
-with Frost on the left and Rain on the right. Setup offers Standard and Solo.
+with Frost on the left and Rain on the right. A compact Old Sparky Draft
+header on every screen includes a return arrow to the main site.
+In setup and in the lobby each team panel selects a portrait, square,
+landscape or wide illustration to match its shape. The artwork scales
+proportionally to fill the panel.
+Setup offers Standard and Solo.
 Expand the turn order to swap two numbered positions or edit a team's cells.
 Click an empty cell once for a pick or twice for a ban, within the row's
 quotas. Reset restores the template for the selected rules.
@@ -42,6 +47,11 @@ Both captains must be connected and ready to start. During a turn,
 «Пригласить зрителей» copies the public room URL without the captain's
 invitation fragment. Spectators cannot make selections. Solo controls both
 sides in one browser without invitation links.
+
+Search highlights matching names with a brighter card border and slightly
+desaturates the other portraits. All heroes keep their positions and
+selection states, even when there are no matches. Clearing the search
+restores the original colors.
 
 Select a hero and then confirm the current pick or ban. Completion shows
 the two lineups and every turn in order on the same screen. «Новый драфт»
@@ -81,9 +91,10 @@ returns to setup. There is no separate result URL or result history.
   expand independently. The shortcuts lead to captain probability below
   roles in Game Data, team preferences in Captain and contact settings in
   Personal Data. Following them changes no settings.
-- The player card starts with the site's default artwork. Removing the
-  background, including the default, leaves a plain backdrop across reloads
-  until a replacement is ready.
+- The player card starts with the site's default artwork. In Personal Data,
+  the trash button is the only control for removing the card background.
+  Removing either the default or an uploaded background leaves a plain
+  backdrop across reloads until a replacement is ready.
 - Account actions open inline. Linking an email requires a code. Changing it
   also requires the current password. Adding a first password uses the linked
   email and the password recovery flow. Steam linking redirects to Steam and

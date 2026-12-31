@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const appSource = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+const shellSource = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
 const stylesSource = await readFile(new URL("../public/styles.css", import.meta.url), "utf8");
 const coreSource = await readFile(new URL("../public/draft-core.js", import.meta.url), "utf8");
 const workerSource = await readFile(new URL("../worker.js", import.meta.url), "utf8");
@@ -23,16 +24,34 @@ test("setup keeps the control order and offers the two room modes without name f
   assert.doesNotMatch(createSource, /<input|data-team-name|<header/u);
 });
 
-test("both locally built scenery files are same-origin WebPs and teams keep their identity in both modes", async () => {
+test("the shared shell keeps the brand and site return outside the live draft on every screen", async () => {
+  const header = shellSource.match(/<header\b[\s\S]*?<\/header>/u)[0];
+  assert.ok(shellSource.indexOf(header) < shellSource.indexOf('<main id="app"'));
+  assert.match(header, /src="\/draft\/old-sparky\.webp"[\s\S]+OLD SPARKY<small>DRAFT<\/small>/u);
+  assert.match(header, /href="\/" aria-label="Вернуться на сайт Old Sparky"/u);
+  assert.doesNotMatch(header, /<button|<nav/u);
+  assert.ok(buildSource.includes('"old-sparky.webp"'));
+  const logo = await readFile(new URL("../public/old-sparky.webp", import.meta.url));
+  assert.equal(logo.toString("ascii", 8, 12), "WEBP");
+});
+
+test("setup and lobby select local illustrations by panel shape and preserve their proportions", async () => {
+  assert.match(createSource, /class="tower team-/u);
+  assert.match(appSource, /class="tower lobby-team team-/u);
+  assert.match(stylesSource, /\.tower \{[^}]*container-type: size/u);
+  assert.match(stylesSource, /\.tower::before \{[^}]*background: var\(--art\) center \/ cover no-repeat/u);
   assert.match(appSource, /TEAM_NAMES = Object\.freeze\(\{ A: "Frost", B: "Rain" \}\)/u);
   assert.match(appSource, /teamNames: TEAM_NAMES/u);
   assert.match(appSource, /createLocalRoom\(rules, TEAM_NAMES\)/u);
-  for (const name of ["frost.webp", "rain.webp"]) {
-    assert.ok(buildSource.includes(`"${name}"`));
-    assert.ok(stylesSource.includes(`url("/draft/${name}")`));
-    const data = await readFile(new URL(`../public/${name}`, import.meta.url));
-    assert.equal(data.toString("ascii", 0, 4), "RIFF");
-    assert.equal(data.toString("ascii", 8, 12), "WEBP");
+  for (const team of ["frost", "rain"]) {
+    for (const suffix of ["", "-portrait", "-square", "-wide"]) {
+      const name = `${team}${suffix}.webp`;
+      assert.ok(buildSource.includes(`"${name}"`));
+      assert.ok(stylesSource.includes(`url("/draft/${name}")`));
+      const data = await readFile(new URL(`../public/${name}`, import.meta.url));
+      assert.equal(data.toString("ascii", 0, 4), "RIFF");
+      assert.equal(data.toString("ascii", 8, 12), "WEBP");
+    }
   }
 });
 
@@ -82,6 +101,7 @@ test("stale room state is synchronized without the technical notice", () => {
 
 test("active online turn exposes only the public spectator link and highlights the current step", () => {
   assert.match(activeSource, /runtimeMode === "online" \? .*id="copy-watch".*Пригласить зрителей/u);
+  assert.doesNotMatch(activeSource, /secondary-button/u);
   assert.doesNotMatch(activeSource, /copy-opponent|data-restart-draft|renderCreate/u);
   assert.ok(appSource.includes('copyText(`${location.origin}/draft/${roomCode}`, "Ссылка зрителя скопирована")'));
   assert.match(activeSource, /turnStrip\(room.rules.sequence, room.currentStep\)/u);
@@ -105,6 +125,17 @@ test("desktop and portrait share a stable confirmation button, hero search and u
   assert.match(stylesSource, /max-width: 1050px[\s\S]*\.arena \.roster \{ grid-row: 2;/u);
   assert.doesNotMatch(appSource, /draft-rotate-notice|confirm-action-mobile/u);
   assert.doesNotMatch(stylesSource, /\bscale\(/u);
+});
+
+test("hero search only highlights cards in place and leaves used portraits and selections distinct", () => {
+  const search = appSource.slice(appSource.indexOf("const highlightMatches"), appSource.indexOf("for (const button of cards)"));
+  assert.match(search, /query\.toLowerCase\(\)\.trim\(\)/u);
+  assert.match(search, /classList\.toggle\("match", Boolean\(term\) && matches\)/u);
+  assert.match(search, /classList\.toggle\("dimmed", !matches\)/u);
+  assert.doesNotMatch(search, /hidden|disabled|aria-pressed|innerHTML|\.sort\(/u);
+  assert.doesNotMatch(activeSource, /Герои не найдены/u);
+  assert.match(stylesSource, /\.hero-card\.dimmed img \{ filter: grayscale\(25%\)[\s\S]*\.hero-card\.used img/u);
+  assert.match(stylesSource, /\.hero-card\.match \{ border-color:[\s\S]*\.hero-card\[aria-pressed=true\]/u);
 });
 
 test("solo and online screens use the refreshed or room-pinned hero roster", () => {

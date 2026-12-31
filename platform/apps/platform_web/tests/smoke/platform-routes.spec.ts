@@ -5884,18 +5884,26 @@ test("profile media keeps the team avatar, personal avatar and card banner indep
   });
   await page.goto("/profile/me?tab=personal");
   const cover = page.locator(".profile-card .profile-cover");
+  const bannerRow = page.locator(".profile-media").filter({ has: page.getByTestId("profile-banner-input") });
+  const removeBanner = bannerRow.getByRole("button", { name: "Удалить — Фон карточки" });
   await expect(cover).toHaveAttribute("data-artwork", "true");
   await expect(page.getByText("1200 × 240 px", { exact: false })).toBeVisible();
-  await page.locator(".profile-thumb:has(.profile-cover)").hover();
-  await page.getByRole("button", { name: "Убрать фон карточки" }).click();
+  await expect(bannerRow.locator("button")).toHaveCount(1);
+  await removeBanner.click();
   await expect(cover).not.toHaveAttribute("data-artwork", "true");
+  await expect(removeBanner).toHaveCount(0);
   const file = { name: "avatar.png", mimeType: "image/png", buffer: Buffer.from("prepared-avatar-smoke") };
   await page.getByTestId("profile-avatar-input").setInputFiles(file);
   const photo = page.locator(".profile-card .profile-photo img");
   await expect(photo).toHaveAttribute("srcset", /128w.*256w.*512w/u);
   const avatarId = await photo.getAttribute("data-media-asset-id");
   await page.getByTestId("profile-banner-input").setInputFiles(file);
-  await expect(page.locator(".profile-card .profile-cover img")).toHaveAttribute("srcset", /960w.*1920w/u);
+  await expect(cover.locator("img")).toHaveAttribute("srcset", /960w.*1920w/u);
+  await expect(bannerRow.locator("button")).toHaveCount(1);
+  await removeBanner.click();
+  await expect(cover.locator("img")).toHaveCount(0);
+  await expect(cover).not.toHaveAttribute("data-artwork", "true");
+  await expect(photo).toHaveAttribute("data-media-asset-id", avatarId!);
   await page.getByRole("tab", { name: "Капитан" }).click();
   await page.getByTestId("profile-team-avatar-input").setInputFiles(file);
   await expect(page.locator("#panel-captain .profile-photo img")).toHaveAttribute("srcset", /128w.*256w.*512w/u);
@@ -5904,6 +5912,7 @@ test("profile media keeps the team avatar, personal avatar and card banner indep
   await expect(page.locator("#panel-captain .profile-photo img")).toHaveCount(0);
   await expect(photo).toBeVisible();
   expect(mediaCalls).toEqual(["DELETE /api/v1/profiles/me/banner", "POST /api/v1/profiles/me/avatar", "POST /api/v1/profiles/me/banner",
+    "DELETE /api/v1/profiles/me/banner",
     "POST /api/v1/profiles/me/team-avatar", "DELETE /api/v1/profiles/me/team-avatar"]);
 });
 

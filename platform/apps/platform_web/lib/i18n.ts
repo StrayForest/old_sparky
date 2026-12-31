@@ -1353,7 +1353,6 @@ const translations: Record<string, string> = {
     "profile.copied": "{label}: скопировано",
     "profile.background": "Фон карточки",
     "profile.backgroundHint": "1200 × 240 px · JPG, PNG или WebP до 5 МБ",
-    "profile.clearBanner": "Убрать фон карточки",
     "profile.uploadAction": "Загрузить",
     "profile.contactEmpty": "не указано",
     "profile.regionEmpty": "Регион не указан",

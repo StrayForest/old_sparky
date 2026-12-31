@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Trash2, Upload, UserRound, X } from "lucide-react";
+import { Trash2, Upload, UserRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useI18n } from "@/components/i18n-provider";
 import { PreparedMedia } from "@/components/media/prepared-media";
@@ -85,10 +85,6 @@ export function ProfileUpload({ ownerId, kind, media, onChange }: {
       <div className="profile-media">
         <div className="profile-thumb">
           <ProfileImage media={media} banner={banner} />
-          {banner && removable && <button className="profile-clear" type="button" disabled={busy}
-            aria-label={t("profile.clearBanner")} onClick={() => void change()}>
-            <X size={14} aria-hidden="true" />
-          </button>}
         </div>
         <div>
           <strong>{label}</strong>

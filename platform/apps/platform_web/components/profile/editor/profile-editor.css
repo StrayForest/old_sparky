@@ -185,22 +185,7 @@
 .profile-photo { width: 64px; height: 64px; border-radius: 50%; }
 .profile-cover img, .profile-photo img { width: 100%; height: 100%; object-fit: cover; min-height: 0; }
 .profile-media .profile-upload:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.profile-workspace .profile-thumb .profile-clear {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  background: #080b17cc;
-  color: white;
-}
 .profile-workspace .profile-media button:hover { color: var(--ui-danger); }
-@media (hover:hover) {
-  .profile-thumb:not(:hover,:focus-within) .profile-clear { opacity: 0; }
-}
 
 .profile-picker { margin-top: 12px; }
 .profile-picker .creation-inline { padding-inline: 12px; color: #a6b0ca; }

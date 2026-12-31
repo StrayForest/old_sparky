@@ -568,16 +568,15 @@ function renderRoom() {
         <div>Ход ${room.currentStep + 1} / ${room.rules.sequence.length}<small>${role}</small></div>
         <div class="clock"><strong role="timer" id="draft-timer">${formatTimer(room)}</strong>
           <span>${teamName(step.side)} · ${step.action === "ban" ? "Бан" : "Пик"}</span></div>
-        ${runtimeMode === "online" ? `<button class="secondary-button" id="copy-watch" type="button">${COPY_ICON}Пригласить зрителей</button>` : ""}
+        ${runtimeMode === "online" ? `<button id="copy-watch" type="button">${COPY_ICON}Пригласить зрителей</button>` : ""}
       </div>
       <section class="panel hero-panel team-${step.side}">
-        <div class="heading"><h2>Герои <small id="found"></small></h2>
+        <div class="heading"><h2>Герои <small id="found" role="status"></small></h2>
           <label class="search">${icon("search")}<input type="search" aria-label="Поиск героя" placeholder="Поиск героя" value="${escapeAttr(query)}" autocomplete="off"></label>
         </div>
         <div class="hero-grid">
           ${roomHeroes.map((hero) => renderHeroCard(hero, canAct)).join("")}
         </div>
-        <p class="empty" hidden>Герои не найдены</p>
       </section>
       ${renderActionBar(selectedHero, step, canAct)}
       ${renderTeamPanel("B")}
@@ -709,21 +708,22 @@ function attachRoomEvents(canAct) {
   const cards = app.querySelectorAll("[data-hero]");
   const search = app.querySelector(".search input");
   const confirm = app.querySelector("[data-confirm-action]");
-  const filter = () => {
+  const highlightMatches = () => {
     const term = query.toLowerCase().trim();
     let count = 0;
     for (const card of cards) {
-      card.hidden = !card.querySelector(".hero-name").textContent.toLowerCase().includes(term);
-      if (!card.hidden) count++;
+      const matches = card.querySelector(".hero-name").textContent.toLowerCase().includes(term);
+      card.classList.toggle("match", Boolean(term) && matches);
+      card.classList.toggle("dimmed", !matches);
+      if (matches) count++;
     }
-    app.querySelector("#found").textContent = count;
-    app.querySelector(".empty").hidden = count > 0;
+    app.querySelector("#found").textContent = term ? `${count}/${cards.length}` : count;
   };
   search.addEventListener("input", () => {
     query = search.value;
-    filter();
+    highlightMatches();
   });
-  filter();
+  highlightMatches();
   for (const button of cards) {
     button.addEventListener("click", () => {
       if (!canAct || button.disabled) return;
