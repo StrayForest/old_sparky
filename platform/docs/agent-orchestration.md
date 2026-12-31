@@ -2,7 +2,7 @@
 
 - Status: Active operating procedure
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-22
+- Last reviewed: 2026-12-31
 
 Use the project-local role contracts, routing plan and task registry to make
 delegation reviewable. The implementation uses Python's standard library and
@@ -253,21 +253,23 @@ python3 tools/platform_orchestrator_tasks.py release --task-id "$task_id" \
 rmdir "$secret_dir"
 ```
 
-Release removes a token only if inode and contents still match; otherwise it preserves it. Accepted/stopped metadata is removed; unfinished released/queued tasks retain bounded continuity, but raw reports/claims are removed. Limits: 64 task records, four reports/task, 16 evidence/check/risk entries/report, 64 plans and 128 tombstones. Status is exact-ID only; plans expire after 30 days, and active claims require owner/reviewer credentials with no stale-claim reaper.
+Release removes a token only when its inode and contents still match. It clears claims, raw reports and accepted or stopped task records. Released and queued tasks retain continuity. The registry allows 64 tasks, four reports per task and 16 entries per evidence, check or risk list.
 
-At plan capacity, retire only an exact inactive, unexpired root-coordinator plan after reading its status and digest:
+At 64 plans, submit the new profiled `plan` normally. If still full after expiry cleanup, the planner retires one eligible root plan under the creation lock. It selects the oldest by creation time, breaking ties by plan ID.
+Every direction must be accepted or stopped, with no remaining claim, admission or task record. Refreshing a plan never triggers this capacity rule.
+
+Each retirement reserves the plan ID's SHA-256 digest for 30 days. Planning and exact retirement prune expired digests. The 1,920 entries allow 64 daily retirements across that window.
+If all are live, wait for expiry before retrying retirement. Keep using any free plan slots.
+
+If no eligible plan remains, finish and release known work or ask the owner to review an exact ID. To retire an inactive, unexpired root plan, use its reviewed `plan_sha256` from exact `task-status`. Never list or edit registry files.
 
 ```bash
-python3 tools/platform_orchestrator_tasks.py task-status --task-id <exact-plan-id>
-python3 tools/platform_orchestrator_tasks.py forget-plan --task-id <exact-plan-id> --owner root --expected-plan-sha256 <plan_sha256-from-exact-status>
+python3 tools/platform_orchestrator_tasks.py task-status --task-id "$plan_id"
+python3 tools/platform_orchestrator_tasks.py forget-plan --task-id "$plan_id" --owner root --expected-plan-sha256 "$plan_sha256"
 ```
 
-Under lock, `forget-plan` rechecks the digest and refuses expired plans. Only planning retires expired plans.
-Both preserve claims, unclaimed admissions and unresolved work, and require room for a 30-day SHA-256 tombstone.
-Retirement removes only the plan and released tasks with matching plan and direction IDs.
-Expiry blocks refresh and new claims. Existing owners and reviewers can still report, review and release with their credentials.
-Held plans retain their slots and scope protections. Unrelated work can use remaining capacity.
-On ambiguous ownership, orphaned admissions or exhausted capacity, preserve exact `task-status` for owner review. Never edit the registry manually.
+Under lock, `forget-plan` rechecks the digest and refuses expired plans. Only planning retires expired plans. Both paths preserve claims, unclaimed admissions and unresolved work. They remove only the plan and released tasks with matching plan and direction IDs.
+On ambiguity, preserve exact `task-status` for owner review. After 30 days, plan expiry blocks refresh and new claims. Existing owners and reviewers retain scope protection and can still report, review and release with their credentials.
 
 An exact owner may remove bounded continuity metadata for an inactive released/queued task:
 

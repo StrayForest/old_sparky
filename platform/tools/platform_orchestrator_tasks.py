@@ -35,8 +35,9 @@ MAX_REPORT_ITEMS = 16
 MAX_REPORT_TEXT = 1000
 MAX_EVIDENCE_TEXT = 500
 MAX_PLAN_RECORDS = 64
-MAX_PLAN_TOMBSTONES = 128
 PLAN_TTL = timedelta(days=30)
+# Budget one full registry turnover per day throughout the replay window.
+MAX_PLAN_TOMBSTONES = MAX_PLAN_RECORDS * PLAN_TTL.days
 MAX_POLICY_OBSERVATIONS = 64
 MAX_POLICY_DECISIONS = 32
 PLAN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
@@ -534,13 +535,18 @@ def _plan_retirement_blocker(data: dict[str, Any], plan_id: str,
                              plan: dict[str, Any]) -> str | None:
     if plan.get("coordinator", "root") != "root":
         return "plan is not owned by the root coordinator"
-    if any(claim.get("plan_id") == plan_id for claim in data["claims"].values()):
+    if any(not isinstance(claim, dict) or claim.get("plan_id") == plan_id for claim in data["claims"].values()):
         return "plan has an active claim; owner credentials are required"
     directions = plan.get("directions")
-    if not isinstance(directions, dict):
+    definition = plan.get("definition")
+    jobs = definition.get("directions") if isinstance(definition, dict) else None
+    if (not isinstance(directions, dict) or not directions or not isinstance(jobs, list)
+            or len(jobs) != len(directions)
+            or any(not isinstance(job, dict) or not isinstance(job.get("id"), str) for job in jobs)
+            or {job["id"] for job in jobs} != directions.keys()):
         return "plan directions are malformed"
     for direction_id, direction in directions.items():
-        if not isinstance(direction, dict) or direction.get("status") not in {"pending", "accepted", "stopped"}:
+        if not isinstance(direction, dict) or direction.get("status") not in ("pending", "accepted", "stopped"):
             return "plan has an active or unresolved direction"
         if direction.get("assigned_owner") is not None:
             return "plan has an admitted direction that has not been claimed or released"
@@ -552,6 +558,17 @@ def _plan_retirement_blocker(data: dict[str, Any], plan_id: str,
     return None
 
 
+def _prune_plan_tombstones(data: dict[str, Any], now: datetime) -> None:
+    tombstones = data["plan_tombstones"]
+    if len(tombstones) > MAX_PLAN_TOMBSTONES or any(
+        re.fullmatch(r"[0-9a-f]{64}", key) is None for key in tombstones
+    ):
+        raise OrchestratorError("registry plan tombstones are malformed or over capacity")
+    data["plan_tombstones"] = {
+        key: expires for key, expires in tombstones.items() if _parse_timestamp(expires) > now
+    }
+
+
 def _remove_retired_plan(data: dict[str, Any], plan_id: str, plan: dict[str, Any],
                          now: datetime) -> None:
     tombstones = data["plan_tombstones"]
@@ -560,10 +577,33 @@ def _remove_retired_plan(data: dict[str, Any], plan_id: str, plan: dict[str, Any
     plan_hash = hashlib.sha256(plan_id.encode("utf-8")).hexdigest()
     if plan_hash in tombstones:
         raise OrchestratorError("plan ID is already retired")
-    tombstones[plan_hash] = _timestamp(now + PLAN_TTL)
+    tombstones[plan_hash] = (now + PLAN_TTL).isoformat()
     for direction in plan["directions"].values():
         data["tasks"].pop(direction["task_id"], None)
     del data["plans"][plan_id]
+
+
+def _reserve_plan_slot(data: dict[str, Any], now: datetime) -> None:
+    """Under the registry lock, reclaim only a fully closed plan for a new ID."""
+    plans = data["plans"]
+    if len(plans) < MAX_PLAN_RECORDS:
+        return
+    candidates = []
+    for plan_id, plan in plans.items():
+        if _plan_retirement_blocker(data, plan_id, plan) is not None:
+            continue
+        # A normal terminal release removes the task. Even a released row may
+        # carry an unfinished attempt or trial, so leave it for exact review.
+        if (any(item["status"] not in {"accepted", "stopped"} for item in plan["directions"].values())
+                or any(not isinstance(task, dict) or task.get("plan_id") == plan_id for task in data["tasks"].values())):
+            continue
+        candidates.append((_parse_timestamp(plan.get("created_at")), plan_id))
+    if not candidates:
+        raise OrchestratorError(
+            "plan registry limit reached; retire one exact inactive plan or request owner review"
+        )
+    _, oldest = min(candidates)
+    _remove_retired_plan(data, oldest, plans[oldest], now)
 
 
 def _available_challenger(
@@ -594,11 +634,12 @@ def _plan_task_request(identity: dict[str, str], request: dict[str, Any]) -> dic
     try:
         data = _load_registry(path, identity)
         now = _utcnow()
-        data["plan_tombstones"] = {
-            plan_hash: expires for plan_hash, expires in data["plan_tombstones"].items()
-            if _parse_timestamp(expires) > now
-        }
+        _prune_plan_tombstones(data, now)
+        if len(data["plans"]) > MAX_PLAN_RECORDS:
+            raise OrchestratorError("plan registry exceeds its bounded capacity")
         for old_id, old_plan in list(data["plans"].items()):
+            if not SAFE_ID.fullmatch(old_id) or not isinstance(old_plan, dict):
+                raise OrchestratorError("registry plan is malformed")
             if _parse_timestamp(old_plan.get("expires_at")) <= now:
                 if old_id == task_id:
                     raise OrchestratorError("expired plan ID cannot be reused; request exact owner review")
@@ -615,10 +656,7 @@ def _plan_task_request(identity: dict[str, str], request: dict[str, Any]) -> dic
             if (any("profile" not in job for job in definition["directions"])
                     or not any(metrics.approved_pairs(request.get("inventory", {})).values())):
                 raise OrchestratorError("new plans require explicit profiles and a supported live inventory")
-            if len(data["plans"]) >= MAX_PLAN_RECORDS:
-                raise OrchestratorError(
-                    "plan registry limit reached; retire one exact inactive plan or request owner review"
-                )
+            _reserve_plan_slot(data, now)
             record = {
                 "created_at": _timestamp(now), "expires_at": _timestamp(now + PLAN_TTL),
                 "coordinator": "root",
@@ -1290,10 +1328,7 @@ def forget_plan(identity: dict[str, str], plan_id: str, owner: str,
         blocker = _plan_retirement_blocker(data, plan_id, plan)
         if blocker is not None:
             raise OrchestratorError(blocker)
-        data["plan_tombstones"] = {
-            key: expires for key, expires in data["plan_tombstones"].items()
-            if _parse_timestamp(expires) > now
-        }
+        _prune_plan_tombstones(data, now)
         _remove_retired_plan(data, plan_id, plan, now)
         _write_registry(path, data)
         return plan_digest
@@ -1616,7 +1651,7 @@ def check_contracts(repo_root: Path) -> list[str]:
         issues.append("orchestrator task helper is missing a public API")
     if (MAX_REVISIONS != 3 or MAX_ASSIGNMENTS != 5 or MAX_TASK_RECORDS != 64
             or MAX_REPORTS_PER_CLAIM != 4 or MAX_PLAN_RECORDS != 64
-            or MAX_PLAN_TOMBSTONES != 128
+            or MAX_PLAN_TOMBSTONES != 1920
             or PLAN_TTL != timedelta(days=30) or MAX_POLICY_OBSERVATIONS != 64
             or MAX_POLICY_DECISIONS != 32 or POLICY_COOLDOWN != timedelta(days=7)
             or REGISTRY_DIR != "codex-agent-tasks"):

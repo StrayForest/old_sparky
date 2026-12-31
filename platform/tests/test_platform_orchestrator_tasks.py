@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import tempfile
 from pathlib import Path
 import subprocess
@@ -741,6 +743,121 @@ class OrchestratorTasksTests(unittest.TestCase):
         with self.assertRaisesRegex(tasks.OrchestratorError, "cannot be reused"):
             tasks._plan_task_request(self.identity, request)
 
+    def _full_registry(self) -> tuple[Path, dict]:
+        """Reproduce the v1 limits with queued plans and unexpired digests."""
+        tasks._plan_task_request(self.identity, self.plan_request("queued", [{"id": "leaf"}], []))
+        path = tasks.registry_path(self.identity)
+        data = tasks._load_registry(path, self.identity)
+        for index in range(tasks.MAX_PLAN_RECORDS - len(data["plans"])):
+            plan_id = f"queued-{index}"
+            plan = data["plans"][plan_id] = deepcopy(data["plans"]["queued"])
+            plan["directions"]["leaf"]["task_id"] = f"{plan_id}:leaf"
+        expiry = tasks._timestamp(tasks._utcnow() + timedelta(days=25))
+        data["plan_tombstones"] = {
+            hashlib.sha256(f"retired-{index}".encode()).hexdigest(): expiry for index in range(128)
+        }
+        return path, data
+
+    def _check_oldest_terminal_plan_retirement(self) -> None:
+        # A newer eligible plan sorts before this one by ID.
+        request = self.simple_request("z-finished", "worker-a")
+        tasks._plan_task_request(self.identity, request)
+        owner, reviewer = tasks.claim_planned_task(
+            self.identity, "z-finished:primary", "worker-a", "executor", "low",
+            "z-finished", "primary", "orchestrator", ["README.md"], [],
+        )
+        tasks.report_task(self.identity, "z-finished:primary", "worker-a", owner, self.report())
+        tasks.review_task(self.identity, "z-finished:primary", "orchestrator", "accept", self.identity["head"],
+                          "Reviewed the completed work.", reviewer)
+        tasks.release_task(self.identity, "z-finished:primary", "worker-a", owner, "orchestrator", reviewer)
+        path, data = self._full_registry()
+        data["plans"]["queued-0"]["directions"]["leaf"]["status"] = "stopped"
+        data["plans"]["z-finished"]["created_at"] = tasks._timestamp(tasks._utcnow() - timedelta(days=1))
+        tasks._write_registry(path, data)
+        ledger = tasks.metrics.read(path)
+        before = tasks._utcnow()
+        tasks._plan_task_request(self.identity, request)  # Refresh must not evict another plan.
+        self.assertEqual(tasks._load_registry(path, self.identity), data)
+        new = self.simple_request("new", "worker-b")
+        with self.assertRaisesRegex(tasks.OrchestratorError, "repair receipts"):
+            tasks._plan_task_request(self.identity, {**new, "repairs": {"foreign": "invalid"}})
+        self.assertEqual(tasks._load_registry(path, self.identity), data)
+        self.assertEqual(len(tasks._plan_task_request(self.identity, new)["admitted"]), 1)
+        after = tasks._load_registry(path, self.identity)
+        self.assertEqual(set(after["plans"]), (set(data["plans"]) - {"z-finished"}) | {"new"})
+        self.assertEqual(tasks.metrics.read(path)["outcomes"], ledger["outcomes"])
+        expiry = after["plan_tombstones"].pop(hashlib.sha256(b"z-finished").hexdigest())
+        self.assertGreaterEqual(tasks._parse_timestamp(expiry), before + tasks.PLAN_TTL)
+        self.assertEqual(after["plan_tombstones"], data["plan_tombstones"])
+        for replay in ("z-finished", "retired-0"):
+            with self.assertRaisesRegex(tasks.OrchestratorError, "cannot be reused"):
+                tasks._plan_task_request(self.identity, {**request, "task_id": replay})
+
+    def _check_protected_plans(self) -> None:
+        path, data = self._full_registry()
+        plans = data["plans"]
+        for index in range(8):
+            plans[f"queued-{index}"]["directions"]["leaf"]["status"] = "stopped"
+        plans["queued-0"]["coordinator"] = "foreign"
+        plans["queued-1"]["directions"]["leaf"]["assigned_owner"] = "worker"
+        plans["queued-2"]["directions"]["leaf"]["task_id"] = "foreign:leaf"
+        plans["queued-3"]["definition"]["directions"].append({"id": "missing"})
+        data["claims"]["queued-4:leaf"] = {"plan_id": "queued-4", "direction_id": "leaf"}
+        for index, status in enumerate(("released", "queued_for_reassignment", "reported"), 5):
+            data["tasks"][f"queued-{index}:leaf"] = {
+                "status": status, "plan_id": f"queued-{index}", "direction_id": "leaf",
+            }
+        plans["queued-8"]["directions"]["leaf"].update(
+            assigned_owner="worker", launch={"challenger": {"trial": True}},
+        )
+        mixed = plans["queued-9"]
+        mixed["definition"]["directions"].append({"id": "done"})
+        mixed["directions"]["done"] = {"task_id": "queued-9:done", "status": "accepted"}
+        tasks._write_registry(path, data)
+        with self.assertRaisesRegex(tasks.OrchestratorError, "plan registry limit"):
+            tasks._plan_task_request(self.identity, self.simple_request("blocked", "worker-b"))
+        self.assertEqual(tasks._load_registry(path, self.identity), data)
+
+    def _check_concurrent_new_plans_share_one_terminal_slot(self) -> None:
+        path, data = self._full_registry()
+        data["plans"]["queued"]["directions"]["leaf"]["status"] = "stopped"
+        tasks._write_registry(path, data)
+
+        def create(name: str) -> subprocess.CompletedProcess[str]:
+            return self.cli("tasks", "plan", input_value=self.simple_request(name, "worker"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(create, ("first", "second")))
+        self.assertEqual(sorted(result.returncode for result in results), [0, 2])
+        self.assertIn("plan registry limit", next(result.stderr for result in results if result.returncode))
+        after = tasks._load_registry(path, self.identity)
+        self.assertEqual(len(after["plans"]), tasks.MAX_PLAN_RECORDS)
+        self.assertEqual(len({"first", "second"} & after["plans"].keys()), 1)
+        self.assertIn(hashlib.sha256(b"queued").hexdigest(), after["plan_tombstones"])
+
+    def _check_tombstone_saturation_and_expiry(self) -> None:
+        path, data = self._full_registry()
+        data["plans"]["queued"]["directions"]["leaf"]["status"] = "stopped"
+        request = self.simple_request("replacement", "worker")
+        expiry = tasks._timestamp(tasks._utcnow() + timedelta(days=1))
+        marks = data["plan_tombstones"] = {
+            hashlib.sha256(str(index).encode()).hexdigest(): expiry for index in range(tasks.MAX_PLAN_TOMBSTONES)
+        }
+        key = next(iter(marks))
+        for value, error in ((expiry, "tombstone limit"), ("invalid", "timestamp")):
+            marks[key] = value
+            tasks._write_registry(path, data)
+            with self.assertRaisesRegex(tasks.OrchestratorError, error):
+                tasks._plan_task_request(self.identity, request)
+            self.assertEqual(tasks._load_registry(path, self.identity), data)
+        marks[key] = tasks._timestamp(tasks._utcnow() - timedelta(seconds=1))
+        tasks._write_registry(path, data)
+        tasks._plan_task_request(self.identity, request)
+        after = tasks._load_registry(path, self.identity)
+        self.assertNotIn(key, after["plan_tombstones"])
+        self.assertEqual(len(after["plan_tombstones"]), tasks.MAX_PLAN_TOMBSTONES)
+        self.assertIn("replacement", after["plans"])
+
     def test_forget_plan_prunes_expired_tombstones_and_fails_closed_at_live_limit(self) -> None:
         request = self.plan_request("retire-tombstone", [{"id": "leaf"}], [])
         tasks._plan_task_request(self.identity, request)
@@ -785,6 +902,16 @@ class OrchestratorTasksTests(unittest.TestCase):
         retained = tasks._load_registry(path, self.identity)
         self.assertEqual(retained["plans"]["preserve-at-limit"], after["plans"]["preserve-at-limit"])
         self.assertEqual(retained["plan_tombstones"], after["plan_tombstones"])
+
+        for scenario in (
+            self._check_oldest_terminal_plan_retirement,
+            self._check_protected_plans,
+            self._check_concurrent_new_plans_share_one_terminal_slot,
+            self._check_tombstone_saturation_and_expiry,
+        ):
+            with self.subTest(capacity=scenario.__name__):
+                tasks._write_registry(path, tasks._empty_registry(self.identity))
+                scenario()
 
     def test_contract_hook_is_available(self) -> None:
         self.assertEqual(tasks.check_contracts(Path(__file__).resolve().parents[2]), [])
