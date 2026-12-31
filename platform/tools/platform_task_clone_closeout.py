@@ -195,7 +195,9 @@ def _verify_metadata(
             if not parts and directory:
                 continue
             entry = "/".join(parts)
-            if entry == "logs" and directory:
+            # Git may initialize an empty per-worktree refs directory. The
+            # inventory checks each descendant separately and allows none there.
+            if entry in {"logs", "refs"} and directory:
                 continue
             if entry not in metadata_files | {"gitdir", "commondir"} or directory:
                 raise CloseoutRefused("locked or unexpected linked worktree metadata")

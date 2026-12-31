@@ -193,8 +193,11 @@ ordinary scratch finalizer continues to reject all Git metadata.
 
    Check every supplied binding and the printed count and SHA. Every
    local and remote ref and reflog commit must be in published `dev`
-   history. All objects, including unreachable ones, must exist in the
-   primary. If a missing object is a transient GitHub-generated PR merge,
+   history. Git may create `.git/worktrees/<id>/refs` for a registered
+   worktree. The helper accepts that directory only when empty. Preserve
+   any entries for owner review. All objects, including unreachable ones,
+   must exist in the primary. If a missing object is a transient
+   GitHub-generated PR merge,
    independently verify its full SHA and parents on GitHub first. Only for
    that verified remote object, fetch it into the primary without updating
    refs or `FETCH_HEAD`, then preview again.

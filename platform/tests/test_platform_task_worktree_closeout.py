@@ -463,6 +463,13 @@ class TaskCloneCloseoutTests(unittest.TestCase):
         (self.linked / "platform/__pycache__").mkdir()
         with self.assertRaisesRegex(scratch.ScratchRefused, "Git metadata"):
             scratch._scan_tree(self.root)
+        refs = self.work / ".git/worktrees/registry/refs"
+        if refs.exists():
+            refs.rmdir()
+        without_refs = self.preview()
+        refs.mkdir()
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "preview changed"):
+            self.apply(without_refs)
         digest = self.preview()
         self.assertEqual(self.preview(), digest)
         self.assertTrue(self.work.exists() and self.linked.exists())
@@ -484,6 +491,26 @@ class TaskCloneCloseoutTests(unittest.TestCase):
         with self.assertRaisesRegex(closeout.CloseoutRefused, "locked"):
             self.preview()
         self.git(self.work, "worktree", "unlock", str(self.linked))
+        refs = self.work / ".git/worktrees/registry/refs"
+        refs.mkdir(exist_ok=True)
+        (refs / "heads").mkdir()
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "unexpected linked worktree metadata"):
+            self.preview()
+        (refs / "heads").rmdir()
+        (refs / "private").write_text("preserve")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "unexpected linked worktree metadata"):
+            self.preview()
+        self.assertEqual((refs / "private").read_text(), "preserve")
+        (refs / "private").unlink()
+        refs.rmdir()
+        refs.write_text("preserve")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "unexpected linked worktree metadata"):
+            self.preview()
+        refs.unlink()
+        refs.symlink_to(self.primary / ".git/refs")
+        with self.assertRaisesRegex(closeout.CloseoutRefused, "symlink"):
+            self.preview()
+        refs.unlink()
         (self.linked / ".git").write_text(f"gitdir: {self.primary / '.git'}\n")
         with self.assertRaisesRegex(closeout.CloseoutRefused, "reciprocal"):
             self.preview()
