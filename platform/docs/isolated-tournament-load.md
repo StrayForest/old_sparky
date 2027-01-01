@@ -16,8 +16,9 @@ capacity or browser-rendering evidence.
 A same-repository PR targeting `dev` runs this job when the workflow or
 adapter changes. It tests the PR merge commit. A newer run for the same
 ref cancels its predecessor. Once the workflow is on the default branch,
-start a fresh run on `dev`. Each dispatch creates synthetic records in
-disposable services. PRs and dispatches without inputs measure full rosters
+start a fresh run on `dev`. Before checkout, manual runs require the exact
+case-sensitive ref `refs/heads/dev`. Each dispatch creates synthetic records
+in disposable services. PRs and dispatches without inputs measure full rosters
 during lock. For a separate [compact comparison](#full-wave-diagnostics),
 use the optional boolean `compact_overlap` on a manual `dev` run only.
 Choose one command and wait for it to finish before starting another run.

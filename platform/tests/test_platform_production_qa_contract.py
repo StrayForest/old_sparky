@@ -5,6 +5,7 @@ import inspect
 from io import BytesIO
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -1050,6 +1051,8 @@ class ProductionQaContractTests(unittest.TestCase):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/platform-tournament-load.yml"
         spec = yaml.safe_load(workflow.read_text(encoding="utf-8"))
         triggers = spec.get("on", spec.get(True))
+        self.assertEqual(set(triggers), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(triggers["pull_request"]["branches"], ["dev"])
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertEqual(set(inputs), {"compact_overlap"})
         self.assertIs(inputs["compact_overlap"]["default"], False)
@@ -1057,8 +1060,20 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(spec["permissions"], {"contents": "read"})
         job = spec["jobs"]["lifecycle"]
         dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'"
-        self.assertIn(dispatch, job["if"])
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+        pull_request = (
+            "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        )
+        self.assertEqual(job["if"], f"({pull_request}) || ({dispatch})")
+        guard, checkout = job["steps"][:2]
+        self.assertEqual(guard["if"], "github.event_name == 'workflow_dispatch'")
+        self.assertFalse(guard.get("continue-on-error", False))
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        ref_check = 'test "$GITHUB_REF" = refs/heads/dev'
+        self.assertEqual(guard["run"], ref_check)
+        for ref, expected in (("refs/heads/dev", 0), ("refs/heads/Dev", 1), ("refs/tags/dev", 1)):
+            with self.subTest(ref=ref):
+                result = subprocess.run(["bash", "-ec", ref_check], env={"GITHUB_REF": ref}, timeout=5, check=False)
+                self.assertEqual(result.returncode, expected)
         step = job["steps"][-1]
         self.assertEqual(step["env"]["COMPACT_OVERLAP"], "${{ " + dispatch + " && inputs.compact_overlap == true }}")
         self.assertNotIn("${{", step["run"])
