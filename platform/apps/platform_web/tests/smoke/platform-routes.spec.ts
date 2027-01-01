@@ -3184,18 +3184,34 @@ test("create tournament directs server conflicts to the relevant field", async (
   await authenticateTestUser(page);
   const csrf = await trackCsrfTokenRequests(page);
   const duplicate = "Турнир с таким публичным названием уже существует.";
-  let attempts = 0;
-  let checks = 0;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
+  const oldCode = "OUTDATEDCODE";
+  const currentCode = "TESTACCESS";
+  const attempts: unknown[] = [];
+  const checks: Array<string | null> = [];
+  const oldCheck: { release?: () => void } = {};
+  const currentCheck: { release?: () => void } = {};
+  const holdOldCheck = new Promise<void>((resolve) => { oldCheck.release = resolve; });
+  const holdCurrentCheck = new Promise<void>((resolve) => { currentCheck.release = resolve; });
+  let staleRequest: PlaywrightRequest | undefined;
+  let staleSettled = false;
+  const settleStaleRequest = (request: PlaywrightRequest) => {
+    if (request === staleRequest) staleSettled = true;
+  };
+  page.on("requestfinished", settleStaleRequest);
+  page.on("requestfailed", settleStaleRequest);
+  await page.clock.install();
   await page.route("**/api/v1/tournaments/invites/code-status?*", async (route) => {
-    checks++;
-    await held;
-    await route.fulfill({ json: { available: true, code: "TESTACCESS" } });
+    const checkedCode = new URL(route.request().url()).searchParams.get("code");
+    checks.push(checkedCode);
+    if (checkedCode === oldCode) staleRequest = route.request();
+    await (checkedCode === oldCode ? holdOldCheck : holdCurrentCheck);
+    if (checkedCode !== oldCode || !staleSettled) {
+      await route.fulfill({ json: { available: checkedCode !== oldCode, code: checkedCode } });
+    }
   });
   await page.route("**/api/v1/tournaments", async (route) => {
-    attempts++;
-    await route.fulfill(attempts === 1
+    attempts.push(route.request().postDataJSON());
+    await route.fulfill(attempts.length === 1
       ? { status: 409, json: { detail: duplicate } }
       : { status: 403, json: { detail: "This account has no public tournament credits." } });
   });
@@ -3207,25 +3223,36 @@ test("create tournament directs server conflicts to the relevant field", async (
   await page.getByLabel(/Название турнира/).fill("Duplicate Cup");
   await access.click();
   await page.getByRole("button", { name: "Публичный турнир" }).click();
-  await code.fill("TESTACCESS");
+  await code.fill(oldCode);
+  await code.press("Tab");
+  await expect.poll(() => checks).toEqual([oldCode]);
+  await code.fill(currentCode);
   await submit.click();
   await expect(submit).toBeDisabled();
   await expect.poll(() => csrf.length).toBe(1);
-  expect(attempts).toBe(0);
-  release();
+  await expect.poll(() => checks).toEqual([oldCode, currentCode]);
+  expect(attempts).toHaveLength(0);
+  currentCheck.release!();
   await expect(main).toBeFocused();
   await expect(page.locator(".create-workspace").getByRole("alert")).toHaveText(duplicate);
-  expect(checks).toBe(1);
+  expect(attempts).toEqual([expect.objectContaining({ invite_code: currentCode })]);
   expect(csrf).toHaveLength(1);
   await access.click();
-  await expect(code).toHaveValue("TESTACCESS");
+  oldCheck.release!();
+  await expect.poll(() => staleSettled).toBe(true);
+  await page.clock.runFor(100);
+  await expect(code).toHaveValue(currentCode);
   await expect(code).toHaveAttribute("aria-invalid", "false");
+  expect(attempts).toHaveLength(1);
   await main.click();
   await page.getByLabel(/Название турнира/).fill("Another Cup");
   await submit.click();
   await expect(access).toBeFocused();
   await expect(page.locator(".create-workspace").getByRole("alert")).toHaveText("Лимит публичных турниров исчерпан.");
-  expect(attempts).toBe(2);
+  expect(attempts).toEqual([
+    expect.objectContaining({ invite_code: currentCode }),
+    expect.objectContaining({ invite_code: currentCode })
+  ]);
 });
 
 test("creation ticket stays aligned at narrow and wide boundaries", async ({ page }, testInfo) => {
@@ -3821,6 +3848,7 @@ test("auth forms mount Turnstile only when the API requires it", async ({ page }
 });
 
 test("automatic Turnstile continuation stops after server rejects the token", async ({ page }) => {
+  await page.clock.install();
   const loginPayloads: Array<Record<string, unknown>> = [];
   await page.route("**/api/v1/auth/security-config", async (route) => {
     await route.fulfill({
@@ -3911,12 +3939,13 @@ test("automatic Turnstile continuation stops after server rejects the token", as
   await page.evaluate(() => {
     (window as Window & { __deliverFreshTurnstileToken?: () => void }).__deliverFreshTurnstileToken?.();
   });
-  await page.waitForTimeout(100);
+  await page.clock.runFor(100);
   expect(loginPayloads).toHaveLength(3);
   await expect(page.getByRole("button", { name: "Войти", exact: true })).toBeDisabled();
 });
 
 test("invalid credentials after Turnstile require an explicit retry with a fresh token", async ({ page }) => {
+  await page.clock.install();
   const loginPayloads: Array<Record<string, unknown>> = [];
   await page.route("**/api/v1/auth/security-config", async (route) => {
     await route.fulfill({
@@ -3982,7 +4011,7 @@ test("invalid credentials after Turnstile require an explicit retry with a fresh
     (window as Window & { __deliverFreshTurnstileToken?: () => void }).__deliverFreshTurnstileToken?.();
   });
   await expect(page.getByRole("button", { name: "Войти", exact: true })).toBeEnabled();
-  await page.waitForTimeout(100);
+  await page.clock.runFor(100);
   expect(loginPayloads).toHaveLength(2);
 
   await page.getByRole("button", { name: "Войти", exact: true }).click();
@@ -3997,12 +4026,13 @@ test("invalid credentials after Turnstile require an explicit retry with a fresh
   await page.evaluate(() => {
     (window as Window & { __deliverFreshTurnstileToken?: () => void }).__deliverFreshTurnstileToken?.();
   });
-  await page.waitForTimeout(100);
+  await page.clock.runFor(100);
   expect(loginPayloads).toHaveLength(3);
   await expect(page.getByRole("button", { name: "Войти", exact: true })).toBeDisabled();
 });
 
 test("leaving login while Turnstile is pending discards the automatic submission", async ({ page }) => {
+  await page.clock.install();
   let loginAttempts = 0;
   await page.route("**/api/v1/auth/security-config", async (route) => {
     await route.fulfill({
@@ -4048,11 +4078,18 @@ test("leaving login while Turnstile is pending discards the automatic submission
   await page.getByLabel("Пароль").fill("long-password");
   await page.getByRole("button", { name: "Войти", exact: true }).click();
   await expect(page.locator(".auth-turnstile")).toBeVisible();
-  await page.goto("/info");
+  await expect.poll(() => page.evaluate(() => (
+    typeof (window as Window & { __deliverPendingTurnstile?: () => void }).__deliverPendingTurnstile
+  ))).toBe("function");
+  await page.getByRole("banner").getByRole("link", { name: "Инфо", exact: true }).click();
+  await expect(page).toHaveURL(/\/info$/u);
+  await expect(page.locator(".auth-turnstile")).toHaveCount(0);
   await page.evaluate(() => {
-    (window as Window & { __deliverPendingTurnstile?: () => void }).__deliverPendingTurnstile?.();
+    const deliver = (window as Window & { __deliverPendingTurnstile?: () => void }).__deliverPendingTurnstile;
+    if (!deliver) throw new Error("The pending Turnstile callback did not survive navigation");
+    deliver();
   });
-  await page.waitForTimeout(50);
+  await page.clock.runFor(50);
   expect(loginAttempts).toBe(1);
 });
 
