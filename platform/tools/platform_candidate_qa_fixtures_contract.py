@@ -552,15 +552,15 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
 class RetainedMaintenanceFixtureTests(unittest.TestCase):
     root = fixtures.PLATFORM_ROOT / "tests/fixtures/r893-public-content"
     ids = ("1852363463753014", "1852363463743392", "1851729137116116", "1850460852999375")
-    owner = "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545"
+    owner = "53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f"
     manifests = {
-        "893d65cb1f03e6910fecfe8bf4f4a5d5349da545": "e8f7fd867e9208f5f80fe723a7830c5656eb97bc93b43bb33a8743bec2ea945d",
-        "6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f": "e94be50bc353924e9a8ffb09b7fab641302c84daab8421c6803d4f43bd42a334",
+        "e5d3ae282db8038e60f32f97741508d0f487337f": "9ec619e00ee2b93d6868e881c17c4889722b78c6f3403708583f5bb7f0043dbe",
+        "99a91d75aad596ba71ad346c118638b4af2fdce6": "0f0779e2bd5f4a408684a57a1957f9f8803e27df3ca72fd1d6c54688e28584ee",
     }
     pngs = (b"\x89PNG\r\n\x1a\nfirst", b"\x89PNG\r\n\x1a\nsecond")
 
     def setUp(self) -> None:
-        self.enterContext(patch.dict(os.environ, {"PLATFORM_CANDIDATE_R893_OWNER": self.owner}))
+        self.enterContext(patch.dict(os.environ, {"PLATFORM_CANDIDATE_E5D3_OWNER": self.owner}))
         self.clock = self.enterContext(patch.object(fixtures, "datetime", wraps=datetime))
         self.clock.now.return_value = datetime(2027, 1, 1, tzinfo=UTC)
         self.opener = self.enterContext(patch.object(fixtures.urllib.request, "build_opener")).return_value
@@ -593,7 +593,7 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
     def _old_manifests(self, payload):
         return {
             source: hashlib.sha256(fixtures._encode_private_json(
-                dict(payload, run_id="53134487318-1", expected_source_sha=source),
+                dict(payload, run_id="53174942996-1", expected_source_sha=source),
             )).hexdigest()
             for source in self.manifests
         }
@@ -616,13 +616,13 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
             (8802, "d5dab78f8223a3dca133546659049ace1597aea4717147d4be56beba36667c7b"),
         ))
         self.assertEqual(self._old_manifests(payload), self.manifests)
-        self.assertEqual(fixtures._R893_MANIFESTS, self.manifests)
-        fixtures._verify_r893_manifests(payload)
+        self.assertEqual(fixtures._RETAINED_MANIFESTS, self.manifests)
+        fixtures._verify_retained_manifests(payload)
         for source in self.manifests:
             altered = {**self.manifests, source: "0" * 64}
-            with self.subTest(source=source), patch.object(fixtures, "_R893_MANIFESTS", altered):
+            with self.subTest(source=source), patch.object(fixtures, "_RETAINED_MANIFESTS", altered):
                 with self.assertRaises(fixtures.FixtureError):
-                    fixtures._verify_r893_manifests(payload)
+                    fixtures._verify_retained_manifests(payload)
 
     def _maintenance(self, *, code=503, url=fixtures.PATCH_INDEX_URL, body=b'{"status":"maintenance"}',
                      owner=None, extra=(), mime="application/json; charset=utf-8", cache="no-store, no-transform"):
@@ -651,8 +651,8 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
         # Substitute only the image fingerprints to keep the test offline.
         payload = self._manifest([(len(body), hashlib.sha256(body).hexdigest()) for body in self.pngs])
         pins = self._old_manifests(payload)
-        with patch.object(fixtures, "_R893_MANIFESTS", pins):
-            for source in ("f" * 40, "893d65cb1f03e6910fecfe8bf4f4a5d5349da545"):
+        with patch.object(fixtures, "_RETAINED_MANIFESTS", pins):
+            for source in ("f" * 40, "99a91d75aad596ba71ad346c118638b4af2fdce6"):
                 with self.subTest(source=source):
                     response = self._maintenance() if source == "f" * 40 else self._maintenance(
                         mime='Application/JSON; charset="UTF-8"', cache="No-Transform, No-Store",
@@ -692,6 +692,9 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
     def test_arbitrary_503_or_foreign_ownership_never_selects_the_snapshot(self) -> None:
         for i, changes in enumerate((
             {"code": 502}, {"url": fixtures.PATCH_INDEX_URL + "/other"},
+            {"owner": "53145137635.1.99a91d75aad596ba71ad346c118638b4af2fdce6"},
+            {"owner": "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545"},
+            {"owner": self.owner.replace(".1.", ".2.")},
             {"owner": "other"}, {"body": b'{"status":"maintenance"}\n'},
             {"mime": "application/json; charset=latin1"}, {"cache": "public, no-store"},
             {"extra": [("Cache-Control", "no-store")]}, {"extra": [("Content-Type", "application/json")]},
@@ -706,7 +709,7 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
             self.assertEqual(self.opener.open.call_count, 1)
             self.assertNotIn("private response", fixtures._safe_failure_line("fetch-public", failed.exception))
         for owner in ("", "foreign"):
-            with patch.dict(os.environ, {"PLATFORM_CANDIDATE_R893_OWNER": owner}):
+            with patch.dict(os.environ, {"PLATFORM_CANDIDATE_E5D3_OWNER": owner}):
                 with self.assertRaises(fixtures.FixtureError):
                     self._fetch(self.output / f"env-{owner}", "f" * 40, self._maintenance())
                 self.assertEqual(self.opener.open.call_count, 1)
@@ -725,7 +728,8 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
             fixtures.fetch_public(output, output / "manifest.json", "f" * 40, "60000000000-1")
         self.assertEqual((failed.exception.stage_code, failed.exception.reason_code), ("detail", "http_5xx"))
         self.assertEqual(self.opener.open.call_count, 2)
-        self.clock.now.return_value = datetime(2027, 1, 2, 11, 51, 48, tzinfo=UTC)
+        self.clock.now.return_value = datetime(2027, 1, 2, 17, 41, 47, tzinfo=UTC)
+        self.assertEqual(fixtures._RETAINED_EXPIRES_AT, self.clock.now.return_value)
         with self.assertRaises(fixtures.FixtureError):
             self._fetch(self.output / "expired", "f" * 40, self._maintenance())
         self.assertEqual(self.opener.open.call_count, 1)

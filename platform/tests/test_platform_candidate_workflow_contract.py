@@ -703,10 +703,21 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             for step in (materialize_step, acceptance_step):
                 self.assertIn("EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}", step)
             self.assertNotIn("PLATFORM_CANDIDATE_R893_OWNER", block)
+            self.assertNotIn("PLATFORM_CANDIDATE_E5D3_OWNER", block)
+            parent_lookup = (
+                'TARGET_FIRST_PARENT_SHA="$(git -C target-source --no-replace-objects '
+                'cat-file commit "$TARGET_SHA" | sed -n \'2s/^parent //p\')"'
+            )
+            self.assertEqual(acceptance_step.count("TARGET_FIRST_PARENT_SHA="), 1)
             self.assertLess(
                 acceptance_step.index(
                     'git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools platform/tests/fixtures/r893-public-content'
                 ),
+                acceptance_step.index(parent_lookup),
+            )
+            self.assertLess(acceptance_step.index(parent_lookup), acceptance_step.index("export TARGET_FIRST_PARENT_SHA"))
+            self.assertLess(
+                acceptance_step.index("export TARGET_FIRST_PARENT_SHA"),
                 acceptance_step.index("target-source/platform/tools/platform_candidate_acceptance.py"),
             )
             for install_name, timeout, phase, command in install_steps:
@@ -6222,6 +6233,29 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         self.assertIn("needs.candidate-acceptance.result == 'success'", production)
         self.assertNotIn("postdeploy-handoff", production)
         self.assertIn("needs:\n      - production", handoff)
+
+        # Preserve the job's headroom. Only the archive gets the longer deadline.
+        self.assertIn("\n    timeout-minutes: 80\n", production.split("\n    steps:", 1)[0])
+        upload_step = _named_step_block(production, "Upload verified CI artifact")
+        self.assertNotIn("timeout-minutes:", upload_step)
+        upload = textwrap.dedent(upload_step.split("        run: |\n", 1)[1])
+        self.assertTrue(upload.startswith("set -euo pipefail\n"))
+        ssh_options = (
+            '-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 '
+            '-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519"'
+        )
+        destination = '"$PROD_SSH_USER@$PROD_SSH_HOST:$ARTIFACT_REMOTE_DIR/"'
+        self.assertEqual(upload.count(" scp "), 3)
+        self.assertEqual(
+            upload.split("\nrequire_current_dev_head\n", 1)[1].rstrip().splitlines(),
+            [
+                f'timeout --foreground 300s ssh {ssh_options} "$PROD_SSH_USER@$PROD_SSH_HOST" \\',
+                '  /usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER" production-prepare-artifact < "$input_path"',
+                f'timeout --foreground 1200s scp {ssh_options} "$RELEASE_ARTIFACT" {destination}',
+                f'timeout --foreground 300s scp {ssh_options} "$RELEASE_PROVENANCE" {destination}',
+                f'timeout --foreground 300s scp {ssh_options} "$RELEASE_CHECKSUM" {destination}',
+            ],
+        )
 
         output_fields = {
             "actual_deployment_receipt_artifact_id": "artifact_id",

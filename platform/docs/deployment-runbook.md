@@ -2,7 +2,7 @@
 
 - Status: Active how-to
 - Owner: Production operator
-- Last reviewed: 2026-12-23
+- Last reviewed: 2027-01-01
 
 Use this document for the normal immutable release path. CSP mode changes and production browser/live-user evidence are intentionally isolated in [`csp-live-qa-runbook.md`](csp-live-qa-runbook.md); do not load that document for routine releases.
 
@@ -175,8 +175,7 @@ The baseline candidate-acceptance job explicitly removes every fixed file it cre
 
 ### Recovery-bootstrap baseline reconciliation
 
-This automatic-only route binds exact source/caller attempts, pinned baseline
-and first-parent `dev` ancestry. Bootstrap-only is a no-op; deployable routes
+This automatic-only route binds exact source/caller attempts, pinned baseline and first-parent `dev` ancestry. Bootstrap-only is a no-op. Deployable routes
 require canonical gates and any target runtime proof. The locked supervisor
 rechecks identity, pending state and `dev` before work or writes. Never dispatch
 its proof manually; see the [baseline-reconcile ADR](adr/recovery-bootstrap-retained-abort.md#authenticated-baseline-reconciliation-for-bootstrap-only-source-ranges)
@@ -409,10 +408,11 @@ Only a new automatic `mode=deploy` child after a reviewed `dev` push, exact-SHA 
 - **2a9** requires source `2a9e17dd6d5cb24e3deec6b252908b00443d576f`, active `gha-52730588491-1-2a9e17dd6d5c`, previous `gha-52642119062-1-f8eedbd95c48`, Security `52728920801/1` (26 jobs), AUTO `52730158911/1`, backup `52730250406/1`, deployment `52730588491/1`, job `163207624151` and archive `18231683674`. Require the complete verifier output for the recovered operation and all eight original deployment artifacts. The target gate uses schema 1. Both the previous release gate and migration proof use schema 2 and must bind the same test database and the single direct child `20261228_0060` → `20261228_0061`. The deployment input expires first at `2026-12-31T10:26:24Z`.
 - **893** requires source `893d65cb1f03e6910fecfe8bf4f4a5d5349da545`, active `gha-53134487318-1-893d65cb1f03`, previous `gha-53058530331-1-6fe4d7017c3e`, Security `53133496583/1` (26 jobs), AUTO `53134283959/1`, backup `53134320830/1`, deployment `53134487318/1`, job `164540286990` and archive `18399521966`. Require the complete read-only verifier result for the recovered operation, all eight original deployment artifacts and all 20 jobs, including successful maintenance route guard `164540183087`. Both acceptance receipts and the compatibility proof use schema 1. Require the same 63 Alembic revisions at `20261231_0062` in both releases. The first required deployment artifact expires at `2027-01-02T11:51:48Z`.
 
-#### Public fixtures while 893 maintenance remains active
+#### Public fixtures during a failed artifact transfer
 
-Keep the [maintenance route](cloudflare-production-checklist.md#temporary-deployment-maintenance) in place. Use only the automatic successor chain above with authenticated archive origins binding the exact 893 baseline, new deployment attempt and archive under test. Both jobs request the live patch index. HTTP 200 requires all four live details. Only the exact maintenance JSON response with HTTP 503 and owner `53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545` selects the [captured index and four details](../tests/fixtures/r893-public-content/patch-index.json). Both PNG probes still download live. Require both public manifest digests from the original target and baseline receipts for `53134487318/1` before generating fresh manifests for each served source and the current run.
-Stop on expiry or any mismatch. Check the [fetch diagnostics](test-suite-governance.md#candidate-public-fixture-verification). Never substitute files, replay receipts, bypass the Worker or dispatch manually. All journeys, cleanup and release gates still apply. Workspace cleanup removes temporary copies. Fixture verification grants no authority to reopen the site.
+The 80-minute production job uploads the verified archive once with a 1200-second deadline. Preparation, provenance and checksum each have 300 seconds. On timeout (exit 124), confirm the deployment step was skipped and the prior release is still active. Keep [maintenance](cloudflare-production-checklist.md#temporary-deployment-maintenance) in place. Never reuse partial uploads, retry manually or bypass the Worker.
+For failed transfer `53174942996/1`, use only attempt 1 of the automatic `mode=deploy` successor after reviewed `dev` merge, exact-SHA Security, AUTO and verified backup. Both jobs must derive first parent `e5d3ae282db8038e60f32f97741508d0f487337f` from the exact target and authenticate archive origins for baseline `gha-53145137635-1-99a91d75aad5`, the new deployment and the archive under test.
+Both jobs fetch the live patch index. HTTP 200 requires all four live details. Only the exact maintenance JSON, headers and HTTP 503 owner `53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f` before `2027-01-02T17:41:47Z` permit the [captured index and four details](../tests/fixtures/r893-public-content/patch-index.json). Require both live PNGs and reproduce both public manifest digests from the original target and baseline receipts before generating fresh manifests. On expiry or mismatch stop and check [fetch diagnostics](test-suite-governance.md#candidate-public-fixture-verification). All journeys, workspace cleanup, release and reopening gates still apply.
 
 ### P9 predecessor-only baseline materialization
 

@@ -51,16 +51,16 @@ RECEIPT_SCHEMA = 1
 MAX_PRIVATE_FILE_BYTES = 64 * 1024
 PATCH_INDEX_URL = "https://old-sparky.com/api/v1/content/patch-index"
 PATCH_DETAIL_URL = "https://old-sparky.com/api/v1/content/patches/{patch_id}"
-_R893_OWNER = "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545"
-_R893_EXPIRES_AT = datetime(2027, 1, 2, 11, 51, 48, tzinfo=UTC)
+_RETAINED_OWNER = "53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f"
+_RETAINED_EXPIRES_AT = datetime(2027, 1, 2, 17, 41, 47, tzinfo=UTC)
 _R893_FIXTURE_ROOT = PLATFORM_ROOT / "tests" / "fixtures" / "r893-public-content"
 _R893_DETAILS = {
     "1852363463753014": 4662, "1852363463743392": 21354,
     "1851729137116116": 4306, "1850460852999375": 2097,
 }
-_R893_MANIFESTS = {
-    "893d65cb1f03e6910fecfe8bf4f4a5d5349da545": "e8f7fd867e9208f5f80fe723a7830c5656eb97bc93b43bb33a8743bec2ea945d",
-    "6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f": "e94be50bc353924e9a8ffb09b7fab641302c84daab8421c6803d4f43bd42a334",
+_RETAINED_MANIFESTS = {
+    "e5d3ae282db8038e60f32f97741508d0f487337f": "9ec619e00ee2b93d6868e881c17c4889722b78c6f3403708583f5bb7f0043dbe",
+    "99a91d75aad596ba71ad346c118638b4af2fdce6": "0f0779e2bd5f4a408684a57a1957f9f8803e27df3ca72fd1d6c54688e28584ee",
 }
 IMAGE_PROBE_URLS = (
     "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/soul_jar_marker_psd.png",
@@ -560,18 +560,18 @@ def _public_request_deadline(stage_code: str) -> Iterator[None]:
             signal.signal(signal.SIGALRM, previous_handler)
 
 
-class _R893Maintenance(FixtureError):
+class _RetainedMaintenance(FixtureError):
     """The live index returned the exact retained deployment's maintenance response."""
 
 
-def _is_r893_maintenance(error: urllib.error.HTTPError) -> bool:
+def _is_retained_maintenance(error: urllib.error.HTTPError) -> bool:
     body = b'{"status":"maintenance"}'
     headers = error.headers
     if (
         error.code != 503 or error.geturl() != PATCH_INDEX_URL
-        or os.environ.get("PLATFORM_CANDIDATE_R893_OWNER") != _R893_OWNER
-        or datetime.now(UTC) >= _R893_EXPIRES_AT
-        or headers.get_all("X-Old-Sparky-Maintenance") != [_R893_OWNER]
+        or os.environ.get("PLATFORM_CANDIDATE_E5D3_OWNER") != _RETAINED_OWNER
+        or datetime.now(UTC) >= _RETAINED_EXPIRES_AT
+        or headers.get_all("X-Old-Sparky-Maintenance") != [_RETAINED_OWNER]
         or headers.get_all("Retry-After") != ["60"]
         or headers.get_all("Content-Length") not in (None, [str(len(body))])
     ):
@@ -634,8 +634,8 @@ def _fetch_public_bytes(
                 response = opener.open(request, timeout=PUBLIC_REQUEST_TIMEOUT_SECONDS)
             except urllib.error.HTTPError as error:
                 with error:
-                    if stage_code == "index" and url == PATCH_INDEX_URL and _is_r893_maintenance(error):
-                        raise _R893Maintenance("recognized maintenance response", stage_code="index") from None
+                    if stage_code == "index" and url == PATCH_INDEX_URL and _is_retained_maintenance(error):
+                        raise _RetainedMaintenance("recognized maintenance response", stage_code="index") from None
                 raise
             with response:
                 if response.status != 200 or response.geturl() != url:
@@ -939,14 +939,14 @@ def _read_r893_snapshot() -> dict[str, bytes]:
     return snapshot
 
 
-def _verify_r893_manifests(payload: dict[str, object]) -> None:
+def _verify_retained_manifests(payload: dict[str, object]) -> None:
     # Only the role's source and run marker differ from the original captures.
     # Both original receipts must authenticate all five JSON bodies and both live PNGs.
-    for source, expected in _R893_MANIFESTS.items():
-        original = dict(payload, expected_source_sha=source, run_id="53134487318-1")
+    for source, expected in _RETAINED_MANIFESTS.items():
+        original = dict(payload, expected_source_sha=source, run_id="53174942996-1")
         if hashlib.sha256(_encode_private_json(original)).hexdigest() != expected:
             raise FixtureError("retained public fixture differs from its acceptance receipt")
-    if datetime.now(UTC) >= _R893_EXPIRES_AT:
+    if datetime.now(UTC) >= _RETAINED_EXPIRES_AT:
         raise FixtureError("retained public fixture evidence expired")
 
 
@@ -975,7 +975,7 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
                 max_bytes=MAX_PATCH_INDEX_BYTES,
                 expected_content_type="application/json",
             )
-        except _R893Maintenance:
+        except _RetainedMaintenance:
             snapshot = _read_r893_snapshot()
             index_bytes = snapshot["patch-index.json"]
         total_bytes += len(index_bytes)
@@ -1072,7 +1072,7 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
             "payload_tree_sha256": _identity_digest({"files": sorted(files, key=lambda item: item["path"])}),
         }
         if snapshot is not None:
-            _verify_r893_manifests(payload)
+            _verify_retained_manifests(payload)
         try:
             _write_private_json(manifest_path, payload)
         except Exception as exc:

@@ -49,14 +49,18 @@ SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 SLUG_RE = re.compile(r"^gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[a-f0-9]{12}$")
 ORIGIN = "https://candidate.local.test:8443"
-_R893_BASELINE = {
-    "source_sha": "893d65cb1f03e6910fecfe8bf4f4a5d5349da545",
-    "release_slug": "gha-53134487318-1-893d65cb1f03",
-    "artifact_sha256": "df778cd8e96f786a2a265b851dad4980160905cc277d10f28a239af9dcb5d3bb",
-    "release_json_sha256": "64b5afe00955332c00cea1da82b1820d1f13d2bc6d044a42cc9fa7c7140382df",
-    "outer_artifact_id": "18399521966",
-    "outer_artifact_digest": "sha256:3026e0b075ab937403a9aef291c8f21849e2793563aaabbc9bc37fcfba6b0a6f",
-    "run_id": "53134487318",
+# The transfer failed before installation. The covering deployment and the
+# installed, authenticated baseline therefore have distinct identities.
+_FAILED_TRANSFER_SOURCE = "e5d3ae282db8038e60f32f97741508d0f487337f"
+_FAILED_TRANSFER_RUN = "53174942996"
+_RETAINED_BASELINE = {
+    "source_sha": "99a91d75aad596ba71ad346c118638b4af2fdce6",
+    "release_slug": "gha-53145137635-1-99a91d75aad5",
+    "artifact_sha256": "c4acb2f112c9ebd35cae1a124bd2815b50ab6dd0b35dfaf13743aee62bf71aa8",
+    "release_json_sha256": "7840688e959d117b48cb9032467ac4be368087e02b7c81673b458e6456cdad0d",
+    "outer_artifact_id": "18403937745",
+    "outer_artifact_digest": "sha256:6ee76bd4062bb289ba37f01b389a9e73108175feb732e85596cb50dc2fd06e99",
+    "run_id": "53145137635",
     "run_attempt": "1",
 }
 _PUBLIC_JOURNEYS = (
@@ -706,17 +710,21 @@ def _validate_candidate_acceptance_ci_identity(args: argparse.Namespace) -> None
         )
 
 
-def _r893_fixture_authorized(args: argparse.Namespace) -> bool:
+def _retained_fixture_authorized(args: argparse.Namespace) -> bool:
     """Only the verified automatic successor may consume the retained public responses."""
     target = os.environ.get("TARGET_SHA", "")
     raw = os.environ.get("ARCHIVE_ORIGINS", "")
     if (
         args.role not in {"target", "baseline"}
         or args.workflow_mode != "deploy" or os.environ.get("WORKFLOW_MODE") != "deploy"
+        or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
         or os.environ.get("GITHUB_REF") != "refs/heads/dev"
         or os.environ.get("GITHUB_ACTOR") != "github-actions[bot]"
         or not SHA_RE.fullmatch(target) or os.environ.get("GITHUB_SHA") != target
-        or target == _R893_BASELINE["source_sha"] or args.github_run_id == _R893_BASELINE["run_id"]
+        or os.environ.get("TARGET_FIRST_PARENT_SHA") != _FAILED_TRANSFER_SOURCE
+        or target in {_FAILED_TRANSFER_SOURCE, _RETAINED_BASELINE["source_sha"]}
+        or args.github_run_id in {_FAILED_TRANSFER_RUN, _RETAINED_BASELINE["run_id"]}
+        or args.github_run_attempt != "1"
         or not raw or len(raw) >= handoff.MAX_ORIGIN_DESCRIPTOR_BYTES
     ):
         return False
@@ -731,7 +739,7 @@ def _r893_fixture_authorized(args: argparse.Namespace) -> bool:
     candidate = origins["candidate"]
     served = candidate if args.role == "target" else origins["baseline"]
     return (
-        origins["baseline"] == _R893_BASELINE
+        origins["baseline"] == _RETAINED_BASELINE
         and candidate["run_id"] == args.github_run_id
         and candidate["run_attempt"] == args.github_run_attempt
         and served["source_sha"] == args.expected_source_sha
@@ -3038,10 +3046,8 @@ def run_acceptance(
 
         current_stage = "public_fixture"
         fetch_env = dict(fixture_env)
-        if _r893_fixture_authorized(args):
-            fetch_env["PLATFORM_CANDIDATE_R893_OWNER"] = (
-                f"{_R893_BASELINE['run_id']}.{_R893_BASELINE['run_attempt']}.{_R893_BASELINE['source_sha']}"
-            )
+        if _retained_fixture_authorized(args):
+            fetch_env["PLATFORM_CANDIDATE_E5D3_OWNER"] = f"{_FAILED_TRANSFER_RUN}.1.{_FAILED_TRANSFER_SOURCE}"
         _run([sys.executable, str(fixture), "fetch-public", "--output-dir", str(fixture_dir),
               "--manifest", str(manifest_path), "--expected-source-sha", args.expected_source_sha,
               "--run-id", run_id], cwd=candidate, env=fetch_env, timeout=120,

@@ -129,6 +129,12 @@
   source bindings, validation and success criteria, and abort and cleanup
   steps; omit investigation history and implementation chronology. See
   `platform/docs/documentation-governance.md` for the maintenance workflow.
+- When a failure recurs, verify its underlying cause and fix the shared
+  mechanism within scope. When feasible, verify the fix with a focused
+  regression or reproducible gate that fails before and passes after the fix.
+  Continue authorized service recovery as needed and verify recurrence
+  prevention separately. If a safe durable fix is blocked, report the
+  remaining exposure, blocker and next action.
 - Define behavior, owner layer, permissions, data impact, rollback risk and
   focused tests before changing behavior. Put test placement and gate ownership
   in `platform/docs/test-suite-governance.md`.

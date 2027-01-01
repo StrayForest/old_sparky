@@ -5481,6 +5481,8 @@ jobs:
           set -euo pipefail
           test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
           git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools platform/tests/fixtures/r893-public-content
+          TARGET_FIRST_PARENT_SHA="$(git -C target-source --no-replace-objects cat-file commit "$TARGET_SHA" | sed -n '2s/^parent //p')"
+          export TARGET_FIRST_PARENT_SHA
           baseline_runtime_proof_args=()
           if [[ "$WORKFLOW_MODE" == "baseline-reconcile" ]]; then
             case "${BASELINE_RUNTIME_REQUIRED:-}" in
@@ -5851,6 +5853,8 @@ jobs:
           set -euo pipefail
           test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
           git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools platform/tests/fixtures/r893-public-content
+          TARGET_FIRST_PARENT_SHA="$(git -C target-source --no-replace-objects cat-file commit "$TARGET_SHA" | sed -n '2s/^parent //p')"
+          export TARGET_FIRST_PARENT_SHA
           baseline_runtime_proof_args=()
           if [[ "$WORKFLOW_MODE" == "baseline-reconcile" ]]; then
             case "${BASELINE_RUNTIME_REQUIRED:-}" in
@@ -6156,7 +6160,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 80
     environment: production
     outputs:
       actual_deployment_receipt_artifact_id: ${{ steps.actual_deployment_handoff.outputs.artifact_id }}
@@ -7823,7 +7827,7 @@ jobs:
           require_current_dev_head
           timeout --foreground 300s ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$PROD_SSH_USER@$PROD_SSH_HOST" \
             /usr/bin/python3.12 -I -B "$HOST_TOOLS_DISPATCHER" production-prepare-artifact < "$input_path"
-          timeout --foreground 300s scp -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$RELEASE_ARTIFACT" "$PROD_SSH_USER@$PROD_SSH_HOST:$ARTIFACT_REMOTE_DIR/"
+          timeout --foreground 1200s scp -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$RELEASE_ARTIFACT" "$PROD_SSH_USER@$PROD_SSH_HOST:$ARTIFACT_REMOTE_DIR/"
           timeout --foreground 300s scp -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$RELEASE_PROVENANCE" "$PROD_SSH_USER@$PROD_SSH_HOST:$ARTIFACT_REMOTE_DIR/"
           timeout --foreground 300s scp -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -F "$SSH_DIR/config" -i "$SSH_DIR/id_ed25519" "$RELEASE_CHECKSUM" "$PROD_SSH_USER@$PROD_SSH_HOST:$ARTIFACT_REMOTE_DIR/"
 
