@@ -227,16 +227,32 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
             id="sample", slug="sample", name="Sample", visibility="public",
             status="active", stage="teams_locked", join_code="test", counts={}, capabilities={},
         )
-        db = SimpleNamespace(scalar=AsyncMock(return_value=SimpleNamespace(id="run", result_snapshot={})))
+        fixture = SimpleNamespace(tournament_id=summary.id)
+        tournament = SimpleNamespace(id=summary.id, admin_test_fixture=True)
+        teams = [{"name": "Sample team"}]
+        run = SimpleNamespace(id="run", result_snapshot={"teams": teams})
+
+        async def close():
+            self.assertIn(self.loop, roster_lock_admission._admissions)
+            # The replay must already have materialized the response.
+            del run.id, run.result_snapshot
+
+        db = SimpleNamespace(
+            scalar=AsyncMock(side_effect=[fixture, tournament, fixture, run]),
+            close=AsyncMock(side_effect=close),
+            commit=AsyncMock(),
+        )
         self.app.dependency_overrides[get_db_session] = lambda: db
         self.app.dependency_overrides[security.get_authenticated_session] = lambda: SimpleNamespace(role_slugs={"admin"})
-        with (
-            patch.object(admin_tournament_tests, "_fixture_or_404", return_value=(None, summary)),
-            patch.object(admin_tournament_tests, "summarize_admin_tournament_test", return_value=summary),
-        ):
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        with patch.object(admin_tournament_tests, "summarize_admin_tournament_test", return_value=summary):
             async def check_send(scope, receive, send):
                 async def observe(message):
                     self.assertNotIn(self.loop, roster_lock_admission._admissions)
+                    if message["type"] == "http.response.start":
+                        started.set()
+                        await resume.wait()
                     await send(message)
 
                 await self.app(scope, receive, observe)
@@ -245,4 +261,16 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=check_send, client=next_test_asgi_peer()),
                 base_url=self.client.base_url, headers=self.client.headers,
             ) as client:
-                self.assertEqual((await client.post(self.GENERATE)).status_code, 200)
+                pending = asyncio.create_task(client.post(self.GENERATE))
+                try:
+                    await asyncio.wait_for(started.wait(), _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
+                    self.assertFalse(pending.done())
+                    db.close.assert_awaited_once()
+                    db.commit.assert_not_awaited()
+                    resume.set()
+                    response = await asyncio.wait_for(pending, _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
+                finally:
+                    await _cancel_and_reap(pending)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["assignment_run_id"], "run")
+                self.assertEqual(response.json()["teams"], teams)

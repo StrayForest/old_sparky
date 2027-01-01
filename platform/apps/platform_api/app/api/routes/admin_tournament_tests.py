@@ -38,7 +38,7 @@ from python_packages.platform_infra.media.hard_delete import MediaCleanupRequire
 from python_packages.platform_infra.object_storage import get_object_storage, object_key_from_upload_url
 from apps.platform_api.app.services.deadlock_automation import advance_deadlock_tournament_automation
 from python_packages.platform_infra.audit import write_audit_log
-from python_packages.platform_infra.db import get_db_session
+from python_packages.platform_infra.db import get_db_session, release_db_connection
 from python_packages.platform_infra.models import (
     AdminTournamentTestFixture,
     AdminTournamentTestPlayer,
@@ -273,7 +273,12 @@ async def generate_admin_tournament_test_teams(
             TournamentDeadlockAssignmentRun.tournament_id == tournament.id,
             TournamentDeadlockAssignmentRun.status == "locked",
         ).order_by(TournamentDeadlockAssignmentRun.created_at.desc()).limit(1))
-        return AdminTournamentTestGenerateResponse(**summary.model_dump(), assignment_run_id=run.id, teams=run.result_snapshot.get("teams", []))
+        response = AdminTournamentTestGenerateResponse(
+            **summary.model_dump(), assignment_run_id=run.id, teams=run.result_snapshot.get("teams", [])
+        )
+        # End the read-only replay's row locks before returning the admission slot.
+        await release_db_connection(db)
+        return response
     if summary.stage != "ready_check_closed":
         raise HTTPException(status_code=409, detail="Завершите подтверждение участия перед формированием команд.")
     if any(blocker.code == "human_profiles_missing" for blocker in summary.blockers):

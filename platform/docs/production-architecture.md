@@ -442,6 +442,8 @@ Organizer roster lock and admin fixture team generation share two active slots
 per API worker loop. Up to 20 cookie-bearing requests wait FIFO for 10 seconds
 before checkout and fresh session and role checks. A full queue or expired wait
 returns `503` with `Retry-After: 1`. The queue never cancels or replays admitted work.
+For already locked fixtures, the route builds the response and closes the session
+without committing. This releases row locks and the connection before the slot.
 Slots release before response send. Reads and scheduled automation run independently.
 
 The separate per-process authenticated-read A/B is disabled by default. When
