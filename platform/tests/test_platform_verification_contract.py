@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import io
 import asyncio
@@ -5872,7 +5873,18 @@ except lock.VerificationLockError as exc:
         })
         self.assertEqual(lifecycle["traffic"]["retry"]["max_retries"], 0)
         profile = get_profile("ready-vote-slo-v2")
-        self.assertEqual(profile_digest(profile), profile_digest(profile))
+        self.assertEqual(profile_digest(profile), profile_digest(dict(reversed(profile.items()))))
+        canonical = '{"label":"тест","traffic":{"rate":2,"stages":[1,2]}}'.encode("utf-8")
+        for sample in (
+            {"traffic": {"stages": [1, 2], "rate": 2}, "label": "тест"},
+            {"label": "тест", "traffic": {"rate": 2, "stages": [1, 2]}},
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(profile_digest(sample), hashlib.sha256(canonical).hexdigest())
+        changed = {"label": "тест", "traffic": {"rate": 3, "stages": [1, 2]}}
+        changed_canonical = '{"label":"тест","traffic":{"rate":3,"stages":[1,2]}}'.encode("utf-8")
+        self.assertEqual(profile_digest(changed), hashlib.sha256(changed_canonical).hexdigest())
+        self.assertNotEqual(profile_digest(changed), hashlib.sha256(canonical).hexdigest())
         self.assertEqual(profile["execution"]["generator"], "GitHub-hosted external runner")
         self.assertEqual(profile["acceptance"]["kind"], "slo")
         self.assertEqual(

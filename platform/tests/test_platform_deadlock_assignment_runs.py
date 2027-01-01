@@ -201,17 +201,18 @@ class PlatformDeadlockAssignmentRunWorkflowTests(unittest.TestCase):
             ],
         )
 
-        freshness = evaluate_auto_assignment_run_freshness(
-            run_source_captain_round_id=12,
-            current_source_captain_round_id=12,
-            run_source_ready_round_id=8,
-            current_source_ready_round_id=8,
-            stored_input_fingerprint=fingerprint,
-            current_input_fingerprint=fingerprint,
-        )
-
-        self.assertFalse(freshness.is_stale)
-        self.assertEqual(freshness.stale_reasons, ())
+        for stored_fingerprint in (fingerprint, None):
+            with self.subTest(legacy_fingerprint=stored_fingerprint is None):
+                freshness = evaluate_auto_assignment_run_freshness(
+                    run_source_captain_round_id=12,
+                    current_source_captain_round_id=12,
+                    run_source_ready_round_id=8,
+                    current_source_ready_round_id=8,
+                    stored_input_fingerprint=stored_fingerprint,
+                    current_input_fingerprint=fingerprint,
+                )
+                self.assertFalse(freshness.is_stale)
+                self.assertEqual(freshness.stale_reasons, ())
 
     def test_changed_inputs_mark_run_stale(self):
         stored_fingerprint = build_auto_assignment_input_fingerprint(
@@ -306,6 +307,50 @@ class PlatformDeadlockAssignmentRunWorkflowTests(unittest.TestCase):
             ),
         )
 
+        for captain_round, ready_round, reason in (
+            (None, 8, "captain_round_missing"),
+            (13, 8, "captain_round_changed"),
+            (12, None, "ready_round_missing"),
+            (12, 9, "ready_round_changed"),
+        ):
+            with self.subTest(reason=reason):
+                freshness = evaluate_auto_assignment_run_freshness(
+                    run_source_captain_round_id=12,
+                    current_source_captain_round_id=captain_round,
+                    run_source_ready_round_id=8,
+                    current_source_ready_round_id=ready_round,
+                    stored_input_fingerprint=stored_fingerprint,
+                    current_input_fingerprint=stored_fingerprint,
+                )
+                self.assertTrue(freshness.is_stale)
+                self.assertEqual(freshness.stale_reasons, (reason,))
+
+        for field in ("captains", "ready_players", "dream_slots"):
+            with self.subTest(field=field):
+                fingerprint = {**stored_fingerprint, field: current_fingerprint[field]}
+                freshness = evaluate_auto_assignment_run_freshness(
+                    run_source_captain_round_id=12,
+                    current_source_captain_round_id=12,
+                    run_source_ready_round_id=8,
+                    current_source_ready_round_id=8,
+                    stored_input_fingerprint=stored_fingerprint,
+                    current_input_fingerprint=fingerprint,
+                )
+                self.assertTrue(freshness.is_stale)
+                self.assertEqual(freshness.stale_reasons, (f"{field}_changed",))
+
+        with self.subTest(current_inputs="missing"):
+            freshness = evaluate_auto_assignment_run_freshness(
+                run_source_captain_round_id=12,
+                current_source_captain_round_id=None,
+                run_source_ready_round_id=8,
+                current_source_ready_round_id=None,
+                stored_input_fingerprint=stored_fingerprint,
+                current_input_fingerprint=None,
+            )
+            self.assertTrue(freshness.is_stale)
+            self.assertEqual(freshness.stale_reasons, ("captain_round_missing", "ready_round_missing"))
+
     def test_generated_run_can_be_published(self):
         self.assertEqual(next_auto_assignment_run_statuses("generated"), ("published",))
         self.assertEqual(
@@ -336,9 +381,23 @@ class PlatformDeadlockAssignmentRunWorkflowTests(unittest.TestCase):
 
     def test_locked_run_rejects_further_transitions(self):
         self.assertEqual(next_auto_assignment_run_statuses("locked"), ())
-        with self.assertRaises(AutoAssignmentRunWorkflowError):
-            transition_auto_assignment_run_status("locked", "published")
+        for status in ("generated", "published", "superseded", "locked"):
+            with self.subTest(reapplying=status):
+                self.assertEqual(transition_auto_assignment_run_status(status, status), status)
+        for current, forbidden in (
+            ("generated", ("superseded", "locked", "unknown")),
+            ("published", ("generated", "unknown")),
+            ("superseded", ("generated", "locked", "unknown")),
+            ("locked", ("generated", "published", "superseded", "unknown")),
+        ):
+            for requested in forbidden:
+                with self.subTest(current=current, requested=requested), self.assertRaisesRegex(
+                    AutoAssignmentRunWorkflowError, r"^Invalid auto-assignment run status transition\.$"
+                ):
+                    transition_auto_assignment_run_status(current, requested)
 
     def test_unknown_status_is_rejected(self):
-        with self.assertRaises(AutoAssignmentRunWorkflowError):
+        with self.assertRaisesRegex(AutoAssignmentRunWorkflowError, r"^Unknown auto-assignment run status\.$"):
             next_auto_assignment_run_statuses("broken")
+        with self.assertRaisesRegex(AutoAssignmentRunWorkflowError, r"^Unknown auto-assignment run status\.$"):
+            transition_auto_assignment_run_status("broken", "broken")

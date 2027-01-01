@@ -331,6 +331,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
                         checkout_scope.reset(token)
                     payload = self._assert_status(response, 200)
                     self.assertEqual(payload["changed"], expected_changed)
+                    self.assertEqual(payload["current_user_choice"], choice)
                     self.assertEqual(checkout_counts.get(request_id, 0), 1)
                     metrics = next(
                         item for item in reversed(captured_metrics) if item.request_id == request_id
@@ -349,8 +350,55 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             )
         self.assertEqual(final_last_seen_at, initial_last_seen_at)
 
+    async def _assert_deadlock_profile_update_validation(
+        self, client: httpx.AsyncClient, profile_path: str, profile_update: dict[str, Any]
+    ) -> None:
+        saved = self._assert_status(
+            await client.put(
+                profile_path, json=profile_update, headers=same_origin_request_headers(client)
+            ),
+            200,
+        )
+        self.assertEqual(saved["rank"], "Ascendant")
+        self.assertEqual(saved["subrank"], 1)
+        self.assertEqual(saved["roles"], ["Carry", "Support"])
+        for invalid, problem in (
+            ({"rank": "Bad Rank"}, "Rank is missing or invalid."),
+            ({"subrank": 0}, ["body", "subrank"]),
+            ({"subrank": 7}, ["body", "subrank"]),
+            ({"roles": []}, ["body", "roles"]),
+            ({"roles": ["Unknown"]}, "Roles are missing or invalid."),
+        ):
+            with self.subTest(invalid=invalid):
+                rejected = self._assert_status(
+                    await client.put(
+                        profile_path,
+                        json={**profile_update, "playtime": "3000+", **invalid},
+                        headers=same_origin_request_headers(client),
+                    ),
+                    422,
+                )
+                detail = rejected["detail"]
+                if isinstance(problem, list):
+                    self.assertEqual([error["loc"] for error in detail], [problem])
+                else:
+                    self.assertEqual(detail, problem)
+                self.assertEqual(self._assert_status(await client.get(profile_path), 200), saved)
+
     async def test_ready_vote_requires_profile_without_writing_vote_or_counter(self) -> None:
         _organizer, voter, slug = await self._prepare_ready_vote_fixture(label="missing-profile")
+        client = voter["client"]
+        profile_path = "/api/v1/profiles/me/deadlock"
+        profile_update = {
+            "rank": " Ascendant ",
+            "subrank": 1,
+            "playtime": "1501-2000",
+            "roles": ["Support", "Carry", "Unknown", "Support"],
+            "pool": ["Abrams", "Kelvin", "Seven"],
+        }
+        with self.subTest(profile="existing profile accepts normalized input and rejects invalid updates"):
+            await self._assert_deadlock_profile_update_validation(client, profile_path, profile_update)
+
         async with session_factory()() as db_session:
             profile = await db_session.scalar(
                 select(DeadlockProfile).where(DeadlockProfile.user_id == voter["user_id"])
@@ -400,6 +448,18 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
                 )
             )
             await db_session.commit()
+
+        with self.subTest(profile="invalid roles do not create a profile"):
+            rejected_create = self._assert_status(
+                await client.put(
+                    profile_path,
+                    json={**profile_update, "roles": ["Unknown"]},
+                    headers=same_origin_request_headers(client),
+                ),
+                422,
+            )
+            self.assertEqual(rejected_create["detail"], "Roles are missing or invalid.")
+            self._assert_status(await client.get(profile_path), 404)
 
         checkout_scope: ContextVar[str | None] = ContextVar(
             "ready_vote_missing_profile_checkout_probe",
@@ -561,6 +621,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             client: httpx.AsyncClient,
             *,
             expected_status: int,
+            choice: str = "yes",
         ) -> None:
             request_id = f"ready-vote-error-{uuid4().hex}"
             token = checkout_scope.set(request_id)
@@ -572,7 +633,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
                     headers["Origin"] = settings.platform_web_origin
                 response = await client.post(
                     f"/api/v1/tournaments/{slug}/deadlock/ready-check/vote",
-                    json={"choice": "yes"},
+                    json={"choice": choice},
                     headers=headers,
                 )
             finally:
@@ -597,6 +658,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
                 await assert_at_most_one_checkout(unverified["client"], expected_status=401)
             await assert_at_most_one_checkout(outsider["client"], expected_status=403)
             await assert_at_most_one_checkout(ineligible["client"], expected_status=403)
+            await assert_at_most_one_checkout(voter["client"], expected_status=422, choice="maybe")
 
             async with session_factory()() as db_session:
                 tournament = await db_session.scalar(
@@ -646,6 +708,20 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             await assert_at_most_one_checkout(voter["client"], expected_status=409)
         finally:
             event.remove(physical_pool, "checkout", count_checkout)
+
+        async with session_factory()() as db_session:
+            vote_count = await db_session.scalar(
+                select(func.count()).select_from(TournamentDeadlockReadyVote).where(
+                    TournamentDeadlockReadyVote.round_id == active_round.id,
+                )
+            )
+            shard_count = await db_session.scalar(
+                select(func.count()).select_from(TournamentDeadlockReadyVoteCountShard).where(
+                    TournamentDeadlockReadyVoteCountShard.round_id == active_round.id,
+                    TournamentDeadlockReadyVoteCountShard.vote_count != 0,
+                )
+            )
+        self.assertEqual((vote_count, shard_count), (0, 0))
 
     async def test_ready_vote_withdrawal_race_rolls_back_vote_and_counter(self) -> None:
         organizer, voter, slug = await self._prepare_ready_vote_fixture(label="withdraw-race")
@@ -763,6 +839,9 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             )
         self.assertEqual(yes_response.status_code, 200, yes_response.text)
         self.assertEqual(no_response.status_code, 200, no_response.text)
+        self.assertEqual(yes_response.json()["current_user_choice"], "yes")
+        self.assertEqual(no_response.json()["current_user_choice"], "no")
+        self.assertEqual(yes_response.json()["round_id"], no_response.json()["round_id"])
         self.assertEqual(
             sorted(
                 (
@@ -1238,6 +1317,21 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(len(generated_run_payload["teams"]), 2)
         run_id = generated_run_payload["id"]
         target_profile_user_id = generated_run_payload["teams"][0]["captain"]["user_id"]
+        unpublished_lock = self._assert_status(
+            await organizer["client"].post(
+                f"/api/v1/tournaments/{slug}/deadlock/auto-assignment/{run_id}/lock",
+                headers=same_origin_request_headers(organizer["client"]),
+            ),
+            409,
+        )
+        self.assertEqual(unpublished_lock["detail"], "Publish the roster before locking it.")
+        rejected_lock_state = self._assert_status(
+            await organizer["client"].get(f"/api/v1/tournaments/{slug}/deadlock/auto-assignment"),
+            200,
+        )
+        self.assertEqual(rejected_lock_state["latest_run"]["id"], run_id)
+        self.assertEqual(rejected_lock_state["latest_run"]["status"], "generated")
+        self.assertIsNone(rejected_lock_state["published_run"])
 
         async def read_player_card(client: httpx.AsyncClient, expected_status: int) -> dict:
             reads = []
@@ -1436,6 +1530,20 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(bracket_payload["status"], "ready")
         self.assertEqual(bracket_payload["revision"], 1)
         await check_eager_roster(bracket_payload)
+        reapplied_lock = self._assert_status(
+            await organizer["client"].post(
+                f"/api/v1/tournaments/{slug}/deadlock/auto-assignment/{run_id}/lock",
+                headers=same_origin_request_headers(organizer["client"]),
+            ),
+            200,
+        )
+        for field in ("id", "status", "locked_at", "teams"):
+            self.assertEqual(reapplied_lock[field], locked_run_payload[field], field)
+        reapplied_bracket = self._assert_status(
+            await organizer["client"].get(f"/api/v1/tournaments/{slug}/bracket"), 200,
+        )
+        for field in ("status", "revision", "teams", "matches"):
+            self.assertEqual(reapplied_bracket[field], bracket_payload[field], field)
         self.assertEqual(len(bracket_payload["teams"]), 2)
         self.assertGreater(len(bracket_payload["teams"][0]["members"]), 0)
         roster_members = [

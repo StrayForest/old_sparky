@@ -12,6 +12,7 @@ from python_packages.platform_domain.deadlock import (
 )
 from python_packages.platform_domain.deadlock.ready_check import ReadyCheckRoundState
 
+
 class PlatformDeadlockWorkflowStateTests(unittest.TestCase):
     @staticmethod
     def _captain_rows() -> list[dict[str, object]]:
@@ -46,12 +47,14 @@ class PlatformDeadlockWorkflowStateTests(unittest.TestCase):
         active_decision = prepare_ready_check_start([7, 7, 9], has_active_round=True)
         self.assertEqual(active_decision.status, "already_active")
         self.assertEqual(active_decision.user_ids, ("7", "9"))
+        self.assertFalse(active_decision.should_create_round)
 
         empty_decision = prepare_ready_check_start([], has_active_round=False)
         self.assertEqual(empty_decision.status, "empty")
         self.assertEqual(empty_decision.user_ids, ())
+        self.assertFalse(empty_decision.should_create_round)
 
-        created_decision = prepare_ready_check_start([9, 7, 9], has_active_round=False)
+        created_decision = prepare_ready_check_start([9, 7, "9"], has_active_round=False)
         self.assertEqual(created_decision.status, "created")
         self.assertEqual(created_decision.user_ids, ("9", "7"))
         self.assertTrue(created_decision.should_create_round)
@@ -98,6 +101,16 @@ class PlatformDeadlockWorkflowStateTests(unittest.TestCase):
         self.assertEqual(stopped_state.status, "stopped")
         self.assertEqual(stopped_state.eligible_user_ids, ())
         self.assertEqual(stopped_state.votes, ())
+
+        for removed_user in (99, 11):
+            with self.subTest(removed_user=removed_user):
+                self.assertEqual(pruned_state.exclude_user(removed_user), pruned_state)
+
+        closed_state = state.close()
+        pruned_closed = closed_state.exclude_user(11).exclude_user(10)
+        self.assertEqual(pruned_closed.status, "closed")
+        self.assertEqual(pruned_closed.eligible_user_ids, ())
+        self.assertEqual(pruned_closed.votes, ())
 
     def test_captain_candidate_sorting_uses_priority_then_strength(self):
         shared_result = sort_captain_candidates(self._captain_rows())

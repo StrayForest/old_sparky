@@ -171,6 +171,19 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
             await asyncio.wait_for(event.wait(), timeout=_ADMISSION_OBSERVER_TIMEOUT_SECONDS)
         return lock, generate
 
+    def _observe_queued_requests(self) -> asyncio.Queue[None]:
+        slots = roster_lock_admission._admissions[self.loop].slots
+        acquire = slots.acquire
+        queued: asyncio.Queue[None] = asyncio.Queue()
+
+        async def observed_acquire() -> bool:
+            # The saturated semaphore queues this request before yielding.
+            queued.put_nowait(None)
+            return await acquire()
+
+        self.enterContext(patch.object(slots, "acquire", new=observed_acquire))
+        return queued
+
     def _assert_busy(self, response: httpx.Response) -> None:
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.headers["Retry-After"], "1")
@@ -180,8 +193,11 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
 
     async def test_shared_fifo_precedes_checkout_and_rechecks_roles_while_reads_continue(self) -> None:
         lock, generate = await self._saturate()
-        queued = [self._start(self.GENERATE, str(i)) for i in range(20)]
-        await asyncio.sleep(0)  # Let each client enter the FIFO.
+        observed = self._observe_queued_requests()
+        queued = [self._start(self.GENERATE, str(index)) for index in range(20)]
+        async with asyncio.timeout(_ADMISSION_OBSERVER_TIMEOUT_SECONDS):
+            for _ in queued:
+                await observed.get()
         async with asyncio.timeout(_ADMISSION_OBSERVER_TIMEOUT_SECONDS):
             self._assert_busy(await self.client.post(self.LOCK))
             anonymous = await self.client.post(self.LOCK, headers={"Cookie": "other=sample"})
@@ -209,10 +225,13 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
         lock, generate = await self._saturate()
         with patch.object(roster_lock_admission, "_WAIT_SECONDS", 0.01):
             self._assert_busy(await self.client.post(self.GENERATE))
+        observed = self._observe_queued_requests()
         cancelled = self._start(self.LOCK, "cancel")
+        await asyncio.wait_for(observed.get(), _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
         disconnected = self._start(self.GENERATE, "gone")
-        await asyncio.sleep(0)
+        await asyncio.wait_for(observed.get(), _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
         await _cancel_and_reap(cancelled)
+        self.assertTrue(cancelled.cancelled())
         with patch.object(Request, "is_disconnected", return_value=True):
             await _cancel_and_reap(lock)
             self._assert_busy(await asyncio.wait_for(disconnected, _ADMISSION_OBSERVER_TIMEOUT_SECONDS))
@@ -231,11 +250,13 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
         tournament = SimpleNamespace(id=summary.id, admin_test_fixture=True)
         teams = [{"name": "Sample team"}]
         run = SimpleNamespace(id="run", result_snapshot={"teams": teams})
+        close_observed = asyncio.Event()
 
         async def close():
             self.assertIn(self.loop, roster_lock_admission._admissions)
             # The replay must already have materialized the response.
             del run.id, run.result_snapshot
+            close_observed.set()
 
         db = SimpleNamespace(
             scalar=AsyncMock(side_effect=[fixture, tournament, fixture, run]),
@@ -249,6 +270,7 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
         with patch.object(admin_tournament_tests, "summarize_admin_tournament_test", return_value=summary):
             async def check_send(scope, receive, send):
                 async def observe(message):
+                    self.assertTrue(close_observed.is_set(), "ASGI response sent before DB close")
                     self.assertNotIn(self.loop, roster_lock_admission._admissions)
                     if message["type"] == "http.response.start":
                         started.set()
@@ -262,13 +284,29 @@ class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
                 base_url=self.client.base_url, headers=self.client.headers,
             ) as client:
                 pending = asyncio.create_task(client.post(self.GENERATE))
+
+                async def wait_for_event(event: asyncio.Event, label: str, *, timeout: float | None = None) -> None:
+                    observer = asyncio.create_task(event.wait())
+                    try:
+                        completed, _ = await asyncio.wait(
+                            (observer, pending), timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if pending in completed:
+                            early_response = pending.result()
+                            self.fail(f"Request completed before {label}: {early_response.status_code}")
+                        self.assertIn(observer, completed, f"{label} was not reached")
+                    finally:
+                        await _cancel_and_reap(observer)
+
                 try:
-                    await asyncio.wait_for(started.wait(), _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
-                    self.assertFalse(pending.done())
-                    db.close.assert_awaited_once()
-                    db.commit.assert_not_awaited()
-                    resume.set()
-                    response = await asyncio.wait_for(pending, _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
+                    async with asyncio.timeout(2):
+                        await wait_for_event(close_observed, "DB close")
+                        await wait_for_event(started, "ASGI response start", timeout=_ADMISSION_OBSERVER_TIMEOUT_SECONDS)
+                        self.assertFalse(pending.done())
+                        db.close.assert_awaited_once()
+                        db.commit.assert_not_awaited()
+                        resume.set()
+                        response = await asyncio.wait_for(pending, _ADMISSION_OBSERVER_TIMEOUT_SECONDS)
                 finally:
                     await _cancel_and_reap(pending)
                 self.assertEqual(response.status_code, 200)

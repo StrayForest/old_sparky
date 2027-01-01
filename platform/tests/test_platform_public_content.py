@@ -402,38 +402,22 @@ class PlatformPublicContentTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(len(videos), 4)
 
     async def test_youtube_parser_rejects_untrusted_thumbnail_host(self) -> None:
-        feed = b"""<feed xmlns='http://www.w3.org/2005/Atom'
-              xmlns:yt='http://www.youtube.com/xml/schemas/2015'
-              xmlns:media='http://search.yahoo.com/mrss/'>
-          <entry>
-            <yt:videoId>video123456</yt:videoId>
-            <title>Video</title>
-            <published>2026-07-20T12:00:00Z</published>
-            <media:group><media:thumbnail url='https://example.com/untrusted.jpg'/></media:group>
-          </entry>
-        </feed>"""
-        client = Mock()
-        client.get = AsyncMock(
-            side_effect=[
-                _Response(content=feed),
-                _Response(content=b'<script>{"videoId":"video123456"}</script>'),
-            ]
-        )
-
-        with self.assertRaisesRegex(ValueError, "host is not allowed"):
-            await home_content._fetch_youtube_videos(client)
+        await self._assert_youtube_thumbnail_host_rejected("https://example.com/untrusted.jpg")
 
     async def test_youtube_parser_rejects_non_csp_thumbnail_host(self) -> None:
-        feed = b"""<feed xmlns='http://www.w3.org/2005/Atom'
+        await self._assert_youtube_thumbnail_host_rejected("https://i.ytimg.com/vi/video123456/hqdefault.jpg")
+
+    async def _assert_youtube_thumbnail_host_rejected(self, thumbnail_url: str) -> None:
+        feed = f"""<feed xmlns='http://www.w3.org/2005/Atom'
               xmlns:yt='http://www.youtube.com/xml/schemas/2015'
               xmlns:media='http://search.yahoo.com/mrss/'>
           <entry>
             <yt:videoId>video123456</yt:videoId>
             <title>Video</title>
             <published>2026-07-20T12:00:00Z</published>
-            <media:group><media:thumbnail url='https://i.ytimg.com/vi/video123456/hqdefault.jpg'/></media:group>
+            <media:group><media:thumbnail url='{thumbnail_url}'/></media:group>
           </entry>
-        </feed>"""
+        </feed>""".encode("utf-8")
         client = Mock()
         client.get = AsyncMock(
             side_effect=[
@@ -442,7 +426,7 @@ class PlatformPublicContentTests(PlatformIsolatedAsyncioTestCase):
             ]
         )
 
-        with self.assertRaisesRegex(ValueError, "host is not allowed"):
+        with self.subTest(thumbnail_url=thumbnail_url), self.assertRaisesRegex(ValueError, "host is not allowed"):
             await home_content._fetch_youtube_videos(client)
 
     async def test_refresh_keeps_stale_source_and_publishes_atomically(self) -> None:
