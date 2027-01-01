@@ -3832,6 +3832,20 @@ const workflowPlayerClockInstallFailure = workflowCheckpointReport("failed", [wo
 assert.equal(workflowPlayerClockInstallFailure.status, "failed");
 assert.match(reporterOutput, /checkpoint=player_clock_install api_operation=none api_stage=none/u);
 
+for (const checkpoint of ["bracket_score_focus", "bracket_score_ready", "match_report_click", "match_report", "match_report_response"]) {
+  const reporting = checkpoint === "match_report" || checkpoint === "match_report_response";
+  const scoreFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
+    checkpoint,
+    api_operation: reporting ? "match_report" : "none",
+    api_stage: reporting ? "request" : "none",
+    expected_status: reporting ? 200 : "unavailable",
+    actual_status: "unavailable",
+    error_class: "timeout",
+  }))]);
+  assert.equal(scoreFailure.status, "failed");
+  assert.ok(reporterOutput.includes(`checkpoint=${checkpoint} api_operation=${reporting ? "match_report" : "none"} `));
+}
+
 const workflowMatchReportJsonFailure = workflowCheckpointReport("failed", [workflowCheckpointEvent(workflowCheckpointPayload({
   checkpoint: "match_report",
   api_operation: "match_report",

@@ -670,9 +670,13 @@ type CandidateWorkflowCheckpoint =
   | "bracket_schedule_display"
   | "bracket_organizer_reload"
   | "bracket_match_card_lookup"
+  | "bracket_score_focus"
   | "bracket_home_score_fill"
   | "bracket_away_score_fill"
+  | "bracket_score_ready"
+  | "match_report_click"
   | "match_report"
+  | "match_report_response"
   | "match_report_ui"
   | "final_state";
 type CandidateWorkflowApiStage = "none" | "csrf" | "request" | "status" | "json";
@@ -4794,22 +4798,50 @@ test("candidate:user-workflow", async ({ browser }, testInfo) => {
       .toEqual([expectedOrganizerDate, expectedOrganizerTime]);
     workflowCheckpoint = "bracket_match_card_lookup";
     const matchCard = organizerMatchCard;
+    const homeScore = matchCard.getByLabel("Счет хозяев");
+    const awayScore = matchCard.getByLabel("Счет гостей");
+    const scoreSubmit = matchCard.locator(".match-controls").getByRole("button", { name: "ОК" });
     if (!usesLegacyTournamentUI) {
-      await organizerPage.getByTestId("bracket-score-mode").click();
-      await matchCard.getByRole("button", { name: "Изменить счёт · Матч #1" }).click();
+      await organizerPage.getByTestId("bracket-score-mode").click({ timeout: 15_000 });
+      await matchCard.getByRole("button", { name: "Изменить счёт · Матч #1" }).click({ timeout: 15_000 });
+      // The inline editor schedules focus on its first input in the next animation frame.
+      workflowCheckpoint = "bracket_score_focus";
+      await expect(homeScore).toBeFocused();
     }
     workflowCheckpoint = "bracket_home_score_fill";
-    await matchCard.getByLabel("Счет хозяев").fill("1");
+    await homeScore.fill("1", { timeout: 15_000 });
     workflowCheckpoint = "bracket_away_score_fill";
-    await matchCard.getByLabel("Счет гостей").fill("0");
-    workflowCheckpoint = "match_report";
-    const score = organizerPage.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/report"));
-    workflowApiTrace.operation = "match_report";
-    workflowApiTrace.stage = "request";
-    workflowApiTrace.expectedStatus = 200;
-    workflowApiTrace.actualStatus = "unavailable";
-    await matchCard.getByRole("button", { name: "ОК" }).click();
-    const scoreResponse = await score;
+    await awayScore.fill("0", { timeout: 15_000 });
+    workflowCheckpoint = "bracket_score_ready";
+    await expect(homeScore).toHaveValue("1");
+    await expect(awayScore).toHaveValue("0");
+    await expect(scoreSubmit).toBeVisible();
+    await expect(scoreSubmit).toBeEnabled();
+
+    // Keep the first POST even if its response arrives before the click resolves.
+    const reportUrl = `${origin}/api/v1/tournaments/${slug}/matches/${match!.id}/report?return_bracket=summary`;
+    const report: { request?: Request } = {};
+    const captureReport = (request: Request) => {
+      if (request.method() === "POST" && request.url() === reportUrl) report.request ??= request;
+    };
+    workflowCheckpoint = "match_report_click";
+    organizerPage.on("request", captureReport);
+    try {
+      await scoreSubmit.click({ timeout: 15_000 });
+      workflowCheckpoint = "match_report";
+      workflowApiTrace.operation = "match_report";
+      workflowApiTrace.stage = "request";
+      workflowApiTrace.expectedStatus = 200;
+      workflowApiTrace.actualStatus = "unavailable";
+      await expect.poll(() => Boolean(report.request)).toBe(true);
+    } finally {
+      organizerPage.off("request", captureReport);
+    }
+    workflowCheckpoint = "match_report_response";
+    const scoreRequest = report.request!;
+    await expect.poll(() => scoreRequest.existingResponse() !== null || scoreRequest.failure() !== null).toBe(true);
+    const scoreResponse = scoreRequest.existingResponse();
+    if (!scoreResponse) throw new Error("Candidate match report failed before response headers.");
     workflowApiTrace.stage = "status";
     workflowApiTrace.actualStatus = safeHttpStatus(scoreResponse.status()) === "invalid"
       ? "unavailable"

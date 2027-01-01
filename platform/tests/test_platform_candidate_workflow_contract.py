@@ -2227,9 +2227,13 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "bracket_organizer_reload",
             "bracket_schedule_display",
             "bracket_match_card_lookup",
+            "bracket_score_focus",
             "bracket_home_score_fill",
             "bracket_away_score_fill",
+            "bracket_score_ready",
+            "match_report_click",
             "match_report",
+            "match_report_response",
             "match_report_ui",
         ):
             self.assertIn(f'workflowCheckpoint = "{checkpoint}"', user_workflow)
@@ -2261,9 +2265,34 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             "await expect.poll(async () => [await organizerDateInput.inputValue(), await organizerTimeInput.inputValue()])",
             ".toEqual([expectedOrganizerDate, expectedOrganizerTime]);",
             'workflowCheckpoint = "bracket_match_card_lookup";',
+            'const homeScore = matchCard.getByLabel("Счет хозяев");',
+            'const awayScore = matchCard.getByLabel("Счет гостей");',
+            'const scoreSubmit = matchCard.locator(".match-controls").getByRole("button", { name: "ОК" });',
+            'workflowCheckpoint = "bracket_score_focus";',
+            "await expect(homeScore).toBeFocused();",
             'workflowCheckpoint = "bracket_home_score_fill";',
+            'await homeScore.fill("1", { timeout: 15_000 });',
             'workflowCheckpoint = "bracket_away_score_fill";',
+            'await awayScore.fill("0", { timeout: 15_000 });',
+            'workflowCheckpoint = "bracket_score_ready";',
+            'await expect(homeScore).toHaveValue("1");',
+            'await expect(awayScore).toHaveValue("0");',
+            "await expect(scoreSubmit).toBeVisible();",
+            "await expect(scoreSubmit).toBeEnabled();",
+            "`${origin}/api/v1/tournaments/${slug}/matches/${match!.id}/report?return_bracket=summary`",
+            'if (request.method() === "POST" && request.url() === reportUrl) report.request ??= request;',
+            'workflowCheckpoint = "match_report_click";',
+            'organizerPage.on("request", captureReport);',
+            "await scoreSubmit.click({ timeout: 15_000 });",
             'workflowCheckpoint = "match_report";',
+            "await expect.poll(() => Boolean(report.request)).toBe(true);",
+            '} finally {\n      organizerPage.off("request", captureReport);',
+            'workflowCheckpoint = "match_report_response";',
+            "const scoreRequest = report.request!;",
+            "scoreRequest.existingResponse() !== null || scoreRequest.failure() !== null",
+            "const scoreResponse = scoreRequest.existingResponse();",
+            "if (!scoreResponse) throw",
+            "expect(scoreResponse.status()).toBe(200);",
         )
         schedule_refresh_positions = [schedule_refresh.index(step) for step in schedule_refresh_steps]
         self.assertEqual(schedule_refresh_positions, sorted(schedule_refresh_positions))
@@ -2286,7 +2315,8 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn("await expect(organizerDateInput).toBeVisible();", schedule_refresh)
         self.assertIn("await expect(organizerTimeInput).toBeVisible();", schedule_refresh)
         self.assertIn('const matchCard = organizerMatchCard;', schedule_refresh)
-        self.assertIn('await matchCard.getByRole("button", { name: "ОК" }).click();', schedule_refresh)
+        self.assertEqual(schedule_refresh.count("scoreSubmit.click("), 1)
+        self.assertNotIn('endsWith("/report")', schedule_refresh)
         self.assertNotIn('organizerMatchCard.locator("time[datetime]")', schedule_refresh)
         self.assertIn('workflowApiTrace.operation = "match_report";', user_workflow)
         self.assertIn('workflowApiTrace.stage = "status";', user_workflow)

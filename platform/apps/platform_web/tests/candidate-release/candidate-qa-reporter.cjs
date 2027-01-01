@@ -641,8 +641,12 @@ const WORKFLOW_CHECKPOINTS = new Set([
   "bracket_schedule_display",
   "bracket_organizer_reload",
   "bracket_match_card_lookup",
+  "bracket_score_focus",
   "bracket_home_score_fill",
   "bracket_away_score_fill",
+  "bracket_score_ready",
+  "match_report_click",
+  "match_report_response",
   "match_report_ui",
 ]);
 const WORKFLOW_API_STAGES = new Set(["none", "csrf", "request", "status", "json"]);
