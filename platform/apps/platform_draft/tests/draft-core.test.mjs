@@ -69,6 +69,36 @@ test("local timeout automatically picks when the current step is a pick", () => 
   assert.deepEqual(next.bans.A, []);
 });
 
+test("the final solo timeout picks the first unused hero and completes the room once", (t) => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const rules = buildRules("standard", 30, {
+    teamSize: 2,
+    banCount: 0,
+    sequence: createDefaultSequence(2, 0, "A")
+  });
+  let room = createLocalRoom(rules, { A: "Alpha", B: "Bravo" });
+  for (const hero of ["abrams", "haze", "bebop"]) room = applyLocalAction(room, hero);
+  assert.equal(room.status, "drafting");
+  assert.equal(room.currentStep, 3);
+  assert.equal(room.turnDeadlineAt, now + 30_000);
+  const heroes = ["abrams", "haze", "bebop", "dynamo"];
+
+  t.mock.timers.setTime(room.turnDeadlineAt - 1);
+  assert.strictEqual(applyLocalTimeout(room, heroes), room);
+  t.mock.timers.setTime(room.turnDeadlineAt);
+  const completed = applyLocalTimeout(room, heroes);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.currentStep, 4);
+  assert.equal(completed.version, room.version + 1);
+  assert.equal(completed.turnStartedAt, now + 30_000);
+  assert.equal(completed.turnDeadlineAt, null);
+  assert.deepEqual(completed.picks, { A: ["abrams", "dynamo"], B: ["haze", "bebop"] });
+  assert.deepEqual(room.picks, { A: ["abrams"], B: ["haze", "bebop"] });
+  assert.strictEqual(applyLocalTimeout(completed, heroes), completed);
+  assert.strictEqual(applyLocalAction(completed, "kelvin"), completed);
+});
+
 test("local actions cannot exceed pick or ban stock", () => {
   const pickRules = buildRules("standard", 30, {
     teamSize: 2,

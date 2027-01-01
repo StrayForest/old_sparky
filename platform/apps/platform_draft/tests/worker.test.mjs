@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { requireCandidateHeroes } from "../candidate-heroes.mjs";
 import worker, { DraftRoom } from "../worker.js";
-import { advanceLobbyIntent, buildRules } from "../public/draft-core.js";
+import { advanceLobbyIntent, buildRules, createDefaultSequence } from "../public/draft-core.js";
 import { HERO_CDN_BASE } from "../public/heroes.js";
 
 function makeEnvironment() {
@@ -430,7 +430,7 @@ class MemoryStorage {
     this.alarmAt = null;
   }
 
-  async get(key) { return this.values.get(key); }
+  async get(key) { return structuredClone(this.values.get(key)); }
   async put(key, value) { this.values.set(key, structuredClone(value)); }
   async setAlarm(value) { this.alarmAt = value; }
   async deleteAll() { this.values.clear(); }
@@ -440,13 +440,14 @@ class FakeSocket {
   constructor(attachment) {
     this.attachment = attachment;
     this.messages = [];
+    this.closes = [];
     this.bufferedAmount = 0;
   }
 
   serializeAttachment(value) { this.attachment = value; }
   deserializeAttachment() { return this.attachment; }
   send(value) { this.messages.push(JSON.parse(value)); }
-  close() {}
+  close(code, reason) { this.closes.push({ code, reason }); }
 }
 
 function makeDraftRoomContext() {
@@ -463,20 +464,44 @@ function makeDraftRoomContext() {
   };
 }
 
-async function seedDraftRoom() {
+const HOST_TOKEN = "host-token-12345678901234567890";
+const GUEST_TOKEN = "guest-token-12345678901234567890";
+const FIXED_NOW = 1_800_000_000_000;
+
+async function seedDraftRoom(rules = buildRules("standard", 30)) {
   const environment = makeDraftRoomContext();
   const draft = new DraftRoom(environment.ctx, {});
   await draft.create(new Request("https://draft-room.internal/create", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      rules: buildRules("standard", 30),
+      rules,
       teamNames: { A: "Команда A", B: "Команда B" },
-      hostToken: "host-token-12345678901234567890",
-      guestToken: "guest-token-12345678901234567890"
+      hostToken: HOST_TOKEN,
+      guestToken: GUEST_TOKEN
     })
   }));
   return { ...environment, draft };
+}
+
+function openSocket(sockets, role = "pending") {
+  const ws = new FakeSocket({ role, authenticated: role !== "pending", count: 0, windowStartedAt: Date.now() });
+  sockets.push(ws);
+  return ws;
+}
+
+function sendCommand(draft, ws, command) {
+  return draft.webSocketMessage(ws, JSON.stringify(command));
+}
+
+async function startDraft(rules) {
+  const environment = await seedDraftRoom(rules);
+  const { draft, sockets } = environment;
+  const host = openSocket(sockets, "host");
+  const guest = openSocket(sockets, "guest");
+  await sendCommand(draft, host, { type: "ready", expectedVersion: 1 });
+  await sendCommand(draft, guest, { type: "ready", expectedVersion: 2 });
+  return { ...environment, host, guest };
 }
 
 test("online room creation preserves the submitted custom sequence", async () => {
@@ -606,14 +631,19 @@ test("online room stays in lobby until both seats are ready and syncs team names
   const guest = new FakeSocket({ role: "guest", authenticated: true, count: 0, windowStartedAt: Date.now() });
   sockets.push(host, guest);
 
-  await draft.webSocketMessage(host, JSON.stringify({ type: "team-name", expectedVersion: 1, name: "Alpha" }));
+  const name = "123456789012345";
+  await draft.webSocketMessage(host, JSON.stringify({ type: "team-name", expectedVersion: 1, name }));
   let room = await storage.get("room");
   assert.equal(room.status, "waiting");
-  assert.equal(room.teamNames.A, "Alpha");
+  assert.equal(room.teamNames.A, name);
+  assert.equal(room.version, 2);
+  assert.equal(guest.messages.at(-1).room.teamNames.A, name);
+  assert.equal(guest.messages.at(-1).room.version, 2);
 
   await draft.webSocketMessage(host, JSON.stringify({ type: "team-name", expectedVersion: 2, name: "1234567890123456" }));
   room = await storage.get("room");
-  assert.equal(room.teamNames.A, "Alpha");
+  assert.equal(room.teamNames.A, name);
+  assert.equal(room.version, 2);
   assert.equal(host.messages.at(-1).error, "Название команды слишком длинное");
 
   await draft.webSocketMessage(host, JSON.stringify({ type: "ready", expectedVersion: 2 }));
@@ -623,7 +653,7 @@ test("online room stays in lobby until both seats are ready and syncs team names
 
   await draft.webSocketMessage(host, JSON.stringify({ type: "team-name", expectedVersion: 3, name: "Locked" }));
   room = await storage.get("room");
-  assert.equal(room.teamNames.A, "Alpha");
+  assert.equal(room.teamNames.A, name);
   assert.equal(host.messages.at(-1).type, "error");
 
   await draft.webSocketMessage(guest, JSON.stringify({ type: "ready", expectedVersion: 3 }));
@@ -714,48 +744,306 @@ test("persistent version conflicts stop lobby writes and never ready the wrong n
   assert.deepEqual(advanceLobbyIntent(intent, { ...room, version: 7 }, "A"), { pending: null, conflict: true });
 });
 
-test("ready lobby starts after a captain reconnects", async () => {
+for (const [disconnectedRole, otherRole, token] of [
+  ["host", "guest", HOST_TOKEN],
+  ["guest", "host", GUEST_TOKEN]
+]) {
+  test(`ready lobby starts after the ${disconnectedRole} reconnects`, async () => {
+    const { draft, storage, sockets } = await seedDraftRoom();
+    const captain = openSocket(sockets, disconnectedRole);
+    await sendCommand(draft, captain, { type: "ready", expectedVersion: 1 });
+    sockets.pop();
+    const other = openSocket(sockets, otherRole);
+    await sendCommand(draft, other, { type: "ready", expectedVersion: 2 });
+    let room = await storage.get("room");
+    assert.equal(room.status, "waiting");
+    assert.deepEqual(room.ready, { A: true, B: true });
+
+    const reconnected = openSocket(sockets);
+    await sendCommand(draft, reconnected, { type: "hello", role: disconnectedRole, token });
+    room = await storage.get("room");
+    assert.equal(room.status, "drafting");
+    assert.ok(room.turnStartedAt);
+  });
+}
+
+test("pending commands and invalid captain claims preserve the live seats and room", async () => {
   const { draft, storage, sockets } = await seedDraftRoom();
-  const host = new FakeSocket({ role: "host", authenticated: true, count: 0, windowStartedAt: Date.now() });
-  const guest = new FakeSocket({ role: "guest", authenticated: true, count: 0, windowStartedAt: Date.now() });
-  sockets.push(host);
+  const host = openSocket(sockets);
+  const guest = openSocket(sockets);
+  await sendCommand(draft, host, { type: "hello", role: "host", token: HOST_TOKEN });
+  await sendCommand(draft, guest, { type: "hello", role: "guest", token: GUEST_TOKEN });
+  const initial = await storage.get("room");
+  assert.deepEqual(host.messages.at(-1)?.room.presence, { A: true, B: true });
 
-  await draft.webSocketMessage(host, JSON.stringify({ type: "ready", expectedVersion: 1 }));
-  sockets.splice(sockets.indexOf(host), 1);
-  sockets.push(guest);
-  await draft.webSocketMessage(guest, JSON.stringify({ type: "ready", expectedVersion: 2 }));
-  let room = await storage.get("room");
-  assert.equal(room.status, "waiting");
-  assert.deepEqual(room.ready, { A: true, B: true });
+  const pending = openSocket(sockets);
+  await sendCommand(draft, pending, { type: "ready", expectedVersion: initial.version });
+  assert.deepEqual(pending.closes, [{ code: 4403, reason: "authentication required" }]);
+  assert.equal(pending.deserializeAttachment().authenticated, false);
+  assert.deepEqual(pending.messages, []);
 
-  const reconnectedHost = new FakeSocket({ role: "pending", authenticated: false, count: 0, windowStartedAt: Date.now() });
-  sockets.push(reconnectedHost);
-  await draft.authenticateSocket(
-    reconnectedHost,
-    { role: "host", token: "host-token-12345678901234567890" },
-    reconnectedHost.deserializeAttachment()
-  );
-  room = await storage.get("room");
-  assert.equal(room.status, "drafting");
-  assert.ok(room.turnStartedAt);
+  for (const [role, token] of [["host", GUEST_TOKEN], ["guest", HOST_TOKEN], ["host", "short"]]) {
+    const claimant = openSocket(sockets);
+    await sendCommand(draft, claimant, { type: "hello", role, token });
+    assert.deepEqual(claimant.closes, [{ code: 4403, reason: "invalid seat token" }]);
+    assert.equal(claimant.deserializeAttachment().authenticated, false);
+    assert.deepEqual(claimant.messages, []);
+  }
+  assert.deepEqual(host.closes, []);
+  assert.deepEqual(guest.closes, []);
+  assert.deepEqual(await storage.get("room"), initial);
+
+  const replacement = openSocket(sockets);
+  await sendCommand(draft, replacement, { type: "hello", role: "host", token: HOST_TOKEN });
+  assert.deepEqual(host.closes, [{ code: 4001, reason: "seat replaced" }]);
+  assert.deepEqual(guest.closes, []);
+  assert.deepEqual(replacement.closes, []);
+  assert.equal(replacement.deserializeAttachment().role, "host");
+  assert.equal(replacement.deserializeAttachment().authenticated, true);
+  assert.equal(replacement.messages.at(-1).room.version, initial.version);
+  assert.deepEqual(await storage.get("room"), initial);
 });
 
-test("expired online turn automatically applies the current ban", async () => {
+test("the 50th spectator joins and the next leaves the room unchanged", async () => {
   const { draft, storage, sockets } = await seedDraftRoom();
-  const host = new FakeSocket({ role: "host", authenticated: true, count: 0, windowStartedAt: Date.now() });
-  sockets.push(host);
-  const room = await storage.get("room");
-  room.status = "drafting";
-  room.turnStartedAt = Date.now() - 31_000;
-  room.turnDeadlineAt = Date.now() - 1;
-  await storage.put("room", room);
+  const initial = await storage.get("room");
+  for (let count = 0; count < 49; count++) openSocket(sockets, "spectator");
+  openSocket(sockets, "host");
+  openSocket(sockets, "guest");
 
-  await draft.webSocketMessage(host, JSON.stringify({ type: "deadline", expectedVersion: room.version }));
+  const last = openSocket(sockets);
+  await sendCommand(draft, last, { type: "hello", role: "spectator" });
+  assert.deepEqual(last.closes, []);
+  assert.equal(last.deserializeAttachment().authenticated, true);
+  assert.equal(last.messages.at(-1)?.room.version, initial.version);
+
+  const excess = openSocket(sockets);
+  await sendCommand(draft, excess, { type: "hello", role: "spectator" });
+  assert.deepEqual(excess.closes, [{ code: 4429, reason: "spectator limit" }]);
+  assert.equal(excess.deserializeAttachment().authenticated, false);
+  assert.deepEqual(excess.messages, []);
+  assert.equal(sockets.filter((ws) => ws.deserializeAttachment().role === "spectator").length, 50);
+  assert.deepEqual(await storage.get("room"), initial);
+});
+
+test("40 messages fit one socket window and its exact end starts a fresh window", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+  const { draft, sockets } = await seedDraftRoom();
+  const limited = openSocket(sockets, "host");
+  const resets = openSocket(sockets, "guest");
+  for (let count = 0; count < 40; count++) {
+    await sendCommand(draft, limited, { type: "ping" });
+    await sendCommand(draft, resets, { type: "ping" });
+  }
+  for (const ws of [limited, resets]) {
+    assert.equal(ws.messages.length, 40);
+    assert.deepEqual(ws.messages.at(-1), { type: "pong", at: FIXED_NOW });
+    assert.deepEqual(ws.closes, []);
+  }
+
+  t.mock.timers.setTime(FIXED_NOW + 9_999);
+  await sendCommand(draft, limited, { type: "ping" });
+  assert.equal(limited.messages.length, 40);
+  assert.deepEqual(limited.closes, [{ code: 4429, reason: "rate limited" }]);
+
+  t.mock.timers.setTime(FIXED_NOW + 10_000);
+  await sendCommand(draft, resets, { type: "ping" });
+  assert.equal(resets.messages.length, 41);
+  assert.deepEqual(resets.messages.at(-1), { type: "pong", at: FIXED_NOW + 10_000 });
+  assert.equal(resets.deserializeAttachment().count, 1);
+  assert.deepEqual(resets.closes, []);
+});
+
+for (const [label, character] of [["ASCII", "a"], ["multibyte", "😀"]]) {
+  test(`${label} socket messages are bounded by 2048 UTF-16 code units`, async () => {
+    const { draft, sockets } = await seedDraftRoom();
+    const ws = openSocket(sockets, "host");
+    const prefix = '{"type":"ping","padding":"';
+    const suffix = '"}';
+    const paddingLength = 2048 - prefix.length - suffix.length;
+    const padding = character.repeat(Math.floor(paddingLength / character.length)).padEnd(paddingLength, "a");
+    const limit = prefix + padding + suffix;
+    const excess = prefix + padding + "a" + suffix;
+    assert.equal(limit.length, 2048);
+    assert.equal(excess.length, 2049);
+
+    await draft.webSocketMessage(ws, limit);
+    assert.equal(ws.messages.at(-1)?.type, "pong");
+    assert.deepEqual(ws.closes, []);
+
+    await draft.webSocketMessage(ws, excess);
+    assert.equal(ws.messages.length, 1);
+    assert.deepEqual(ws.closes, [{ code: 4400, reason: "invalid message" }]);
+  });
+}
+
+test("captain moves increment the version and reject stale commands and reused heroes", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+  const { draft, storage, host, guest } = await startDraft();
+  const initial = await storage.get("room");
+  assert.equal(initial.status, "drafting");
+  assert.equal(initial.turnDeadlineAt, FIXED_NOW + 30_000);
+  assert.equal(storage.alarmAt, initial.turnDeadlineAt);
+
+  t.mock.timers.setTime(FIXED_NOW + 100);
+  await sendCommand(draft, host, { type: "action", expectedVersion: initial.version, heroId: "abrams" });
   const advanced = await storage.get("room");
+  assert.equal(advanced.version, initial.version + 1);
   assert.equal(advanced.currentStep, 1);
   assert.deepEqual(advanced.bans.A, ["abrams"]);
-  assert.equal(advanced.timedOut, undefined);
-  assert.ok(advanced.turnDeadlineAt > Date.now());
+  assert.equal(advanced.turnStartedAt, FIXED_NOW + 100);
+  assert.equal(advanced.turnDeadlineAt, FIXED_NOW + 30_100);
+  assert.equal(storage.alarmAt, advanced.turnDeadlineAt);
+  for (const ws of [host, guest]) {
+    assert.equal(ws.messages.at(-1).type, "state");
+    assert.equal(ws.messages.at(-1).room.version, advanced.version);
+    assert.deepEqual(ws.messages.at(-1).room.bans, advanced.bans);
+  }
+
+  const beforeReplay = guest.messages.length;
+  await sendCommand(draft, guest, { type: "action", expectedVersion: initial.version, heroId: "haze" });
+  assert.equal(guest.messages.length, beforeReplay + 1);
+  assert.equal(guest.messages.at(-1).type, "state");
+  assert.equal(guest.messages.at(-1).room.version, advanced.version);
+  assert.deepEqual(await storage.get("room"), advanced);
+
+  await sendCommand(draft, guest, { type: "action", expectedVersion: advanced.version, heroId: "abrams" });
+  assert.equal(guest.messages.at(-1).error, "Этот герой уже выбран или забанен");
+  assert.deepEqual(await storage.get("room"), advanced);
+});
+
+for (const offset of [0, 1]) {
+  test(`deadline notification advances the current ban ${offset ? "after" : "at"} the deadline`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+    const { draft, storage, host, guest } = await startDraft();
+    const initial = await storage.get("room");
+    const command = { type: "deadline", expectedVersion: initial.version };
+    const priorMessageCount = host.messages.length;
+
+    t.mock.timers.setTime(initial.turnDeadlineAt - 1);
+    await sendCommand(draft, host, command);
+    assert.deepEqual(await storage.get("room"), initial);
+    assert.equal(host.messages.length, priorMessageCount);
+
+    const now = initial.turnDeadlineAt + offset;
+    t.mock.timers.setTime(now);
+    await sendCommand(draft, host, command);
+    const advanced = await storage.get("room");
+    assert.equal(advanced.currentStep, 1);
+    assert.equal(advanced.version, initial.version + 1);
+    assert.deepEqual(advanced.bans.A, ["abrams"]);
+    assert.equal(advanced.timedOut, undefined);
+    assert.equal(advanced.turnDeadlineAt, now + 30_000);
+    assert.equal(storage.alarmAt, advanced.turnDeadlineAt);
+    for (const ws of [host, guest]) {
+      assert.equal(ws.messages.at(-1).type, "state");
+      assert.equal(ws.messages.at(-1).room.version, advanced.version);
+      assert.deepEqual(ws.messages.at(-1).room.bans, advanced.bans);
+    }
+
+    t.mock.timers.setTime(advanced.turnDeadlineAt);
+    const beforeReplay = host.messages.length;
+    await sendCommand(draft, host, command);
+    assert.equal(host.messages.length, beforeReplay + 1);
+    assert.equal(host.messages.at(-1).type, "state");
+    assert.equal(host.messages.at(-1).room.version, advanced.version);
+    assert.deepEqual(await storage.get("room"), advanced);
+  });
+}
+
+test("starting a turn schedules expiry when the room has less than one turn left", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+  const { draft, storage, sockets } = await seedDraftRoom();
+  const initial = await storage.get("room");
+  assert.equal(storage.alarmAt, initial.expiresAt);
+  const host = openSocket(sockets, "host");
+  const guest = openSocket(sockets, "guest");
+
+  t.mock.timers.setTime(initial.expiresAt - 1_000);
+  await sendCommand(draft, host, { type: "ready", expectedVersion: initial.version });
+  await sendCommand(draft, guest, { type: "ready", expectedVersion: initial.version + 1 });
+  const active = await storage.get("room");
+  assert.equal(active.status, "drafting");
+  assert.equal(active.turnDeadlineAt, initial.expiresAt + 29_000);
+  assert.equal(storage.alarmAt, initial.expiresAt);
+});
+
+test("a manual action at the deadline applies the automatic move", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+  const { draft, storage, host } = await startDraft();
+  const active = await storage.get("room");
+  t.mock.timers.setTime(active.turnDeadlineAt);
+  await sendCommand(draft, host, { type: "action", expectedVersion: active.version, heroId: "haze" });
+  const advanced = await storage.get("room");
+  assert.equal(advanced.version, active.version + 1);
+  assert.deepEqual(advanced.bans.A, ["abrams"]);
+  assert.deepEqual(host.messages.at(-1)?.room.bans.A, ["abrams"]);
+});
+
+test("an alarm advances one move without clients and schedules the earlier room expiry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+  const { draft, storage, sockets } = await startDraft();
+  const before = await storage.get("room");
+  sockets.length = 0;
+  t.mock.timers.setTime(before.turnDeadlineAt);
+  storage.alarmAt = null;
+
+  await draft.alarm();
+  const advanced = await storage.get("room");
+  assert.equal(advanced.currentStep, 1);
+  assert.equal(advanced.version, before.version + 1);
+  assert.deepEqual(advanced.bans, { A: ["abrams"], B: [] });
+  assert.equal(advanced.turnDeadlineAt, before.turnDeadlineAt + 30_000);
+  assert.equal(storage.alarmAt, advanced.turnDeadlineAt);
+
+  advanced.expiresAt = before.turnDeadlineAt + 1_000;
+  await storage.put("room", advanced);
+  storage.alarmAt = null;
+  await draft.alarm();
+  assert.deepEqual(await storage.get("room"), advanced);
+  assert.equal(storage.alarmAt, advanced.expiresAt);
+});
+
+test("the last move broadcasts completion and an expiry alarm deletes the room", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
+  const rules = buildRules("standard", 30, { teamSize: 2, banCount: 0, sequence: createDefaultSequence(2, 0, "A") });
+  const { draft, storage, host, guest } = await startDraft(rules);
+  const initial = await storage.get("room");
+  const heroes = ["abrams", "haze", "bebop", "dynamo"];
+  for (const [index, step] of rules.sequence.entries()) {
+    const room = await storage.get("room");
+    await sendCommand(draft, step.side === "A" ? host : guest, {
+      type: "action", heroId: heroes[index], expectedVersion: room.version
+    });
+    assert.equal((await storage.get("room")).currentStep, index + 1);
+  }
+  const completed = await storage.get("room");
+  assert.equal(completed.version, initial.version + rules.sequence.length);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.turnDeadlineAt, null);
+  assert.deepEqual(completed.picks, { A: ["abrams", "dynamo"], B: ["haze", "bebop"] });
+  assert.equal(completed.expiresAt, FIXED_NOW + 15 * 60_000);
+  assert.equal(storage.alarmAt, completed.expiresAt);
+  for (const ws of [host, guest]) {
+    assert.equal(ws.messages.at(-1).room.version, completed.version);
+    assert.equal(ws.messages.at(-1).room.status, "completed");
+    assert.equal(ws.messages.at(-1).room.turnDeadlineAt, null);
+    assert.deepEqual(ws.messages.at(-1).room.picks, completed.picks);
+  }
+
+  t.mock.timers.setTime(completed.expiresAt - 1);
+  await draft.alarm();
+  assert.deepEqual(await storage.get("room"), completed);
+  assert.equal(storage.alarmAt, completed.expiresAt);
+  assert.deepEqual(host.closes, []);
+  assert.deepEqual(guest.closes, []);
+
+  t.mock.timers.setTime(completed.expiresAt);
+  await draft.alarm();
+  assert.equal(await storage.get("room"), undefined);
+  for (const ws of [host, guest]) assert.deepEqual(ws.closes, [{ code: 4404, reason: "room expired" }]);
+  await draft.alarm();
+  assert.equal(await storage.get("room"), undefined);
 });
 
 test("spectators cannot trigger the automatic deadline action", async () => {
