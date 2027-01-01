@@ -689,7 +689,14 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
             platform_session_cookie_name="platform_session",
             platform_session_touch_interval_seconds=300,
         )
-        request = SimpleNamespace(cookies={"platform_session": "token"})
+        request = Request({
+            "type": "http",
+            "method": "GET",
+            "headers": [(b"cookie", b"platform_session=token")],
+            "query_string": b"",
+            "route": SimpleNamespace(path="/api/v1/tournaments/{slug}/profiles/{user_id}"),
+            "path_params": {"slug": "cup", "user_id": "target"},
+        })
         for route in (
             tournaments.get_deadlock_ready_check_state,
             tournaments.get_tournament_scoped_profile,
@@ -700,7 +707,9 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
             for stale in (True, False):
                 with self.subTest(route=route.__name__, stale=stale):
                     last_seen = datetime(2020, 1, 1, tzinfo=UTC) if stale else datetime.now(UTC)
-                    session = UserSession(id="session", last_seen_at=last_seen)
+                    session = UserSession(
+                        id="session", last_seen_at=last_seen, token_digest=security.session_token_digest("token"),
+                    )
                     user = User(id="viewer", status="active")
                     # Attach loaded rows to a real, unbound session so close()
                     # must detach them and keep the loaded attributes usable.
@@ -721,7 +730,8 @@ class PersistenceConcurrencyRemediationTests(PlatformIsolatedAsyncioTestCase):
                         self.assertEqual(db.in_transaction(), not read_only)
                         return _AsyncContext(touch)
 
-                    def remember(_digest, auth):
+                    def remember(digest, auth):
+                        self.assertEqual(digest, security.session_token_digest("token"))
                         if stale:
                             touch.commit.assert_awaited_once()
                         self.assertEqual(auth.session.last_seen_at, auth.now if stale else last_seen)

@@ -401,6 +401,25 @@ def invalidate_session_cache(token_digest: str) -> None:
     _optional_auth_session_cache.pop(token_digest, None)
 
 
+def evict_stale_session_after_denial(
+    request: Request,
+    auth_session: AuthenticatedSession | None,
+) -> None:
+    """Drop invalid credentials or superseded roles without caching a denied read."""
+
+    token = request.cookies.get(get_settings().platform_session_cookie_name)
+    if not token:
+        return
+    digest = session_token_digest(token)
+    cached = _optional_auth_session_cache.get(digest)
+    if cached is not None and (
+        auth_session is None
+        or cached.user_id != auth_session.user.id
+        or cached.role_slugs != auth_session.role_slugs
+    ):
+        invalidate_session_cache(digest)
+
+
 def invalidate_user_session_cache(user_id: str) -> None:
     stale_keys = [
         token_digest
@@ -576,7 +595,7 @@ async def _get_authenticated_session(
     *,
     load_roles: bool,
     touch_session: bool,
-    release_read_connection: bool = False,
+    cache_session: bool = True,
 ) -> AuthenticatedSession:
     settings = get_settings()
     token = request.cookies.get(settings.platform_session_cookie_name)
@@ -608,17 +627,13 @@ async def _get_authenticated_session(
         else frozenset()
     )
     auth_session = AuthenticatedSession(user=user, session=user_session, role_slugs=roles, now=now)
-    if release_read_connection:
-        # These reads only need the loaded identity and roles. Return their
-        # connection before the isolated touch or a cold profile cache fill.
-        await release_db_connection(db_session)
     if touch_session:
         await _touch_authenticated_session(auth_session)
     # The vote-only path deliberately does not load roles. Never let that
     # reduced object replace a richer optional-auth cache entry, which could
     # otherwise make an immediately-following optional request appear to have
     # no administrative roles.
-    if load_roles:
+    if load_roles and cache_session:
         remember_authenticated_session(token_digest, auth_session)
     return auth_session
 
@@ -635,19 +650,36 @@ async def get_authenticated_session(
     )
 
 
+async def load_tournament_read_session(
+    request: Request,
+    db_session: AsyncSession,
+) -> AuthenticatedSession:
+    """Resolve current roles before any tournament membership decision."""
+
+    return await _get_authenticated_session(
+        request, db_session, load_roles=True, touch_session=False, cache_session=False,
+    )
+
+
+@timed_request_call("auth")
+async def finish_tournament_read_session(
+    auth_session: AuthenticatedSession,
+    db_session: AsyncSession,
+) -> AuthenticatedSession:
+    """Detach after read-only membership checks, never inside a mutation."""
+
+    await release_db_connection(db_session)
+    await _touch_authenticated_session(auth_session)
+    remember_authenticated_session(auth_session.session.token_digest, auth_session)
+    return auth_session
+
+
 async def get_authenticated_session_for_tournament_read(
     request: Request,
     db_session: AsyncSession = Depends(get_db_session),
 ) -> AuthenticatedSession:
-    """Detach after read-only membership checks, never inside a mutation."""
-
-    return await _get_authenticated_session(
-        request,
-        db_session,
-        load_roles=True,
-        touch_session=True,
-        release_read_connection=True,
-    )
+    auth_session = await load_tournament_read_session(request, db_session)
+    return await finish_tournament_read_session(auth_session, db_session)
 
 
 async def get_authenticated_session_for_auth_bootstrap(

@@ -113,6 +113,7 @@ from apps.platform_api.app.services.tournament_workspace_access import (
     enforce_tournament_bearer_read_rate_limit,
     ensure_workspace_private_membership,
     ensure_private_tournament_read_membership_is_active,
+    get_tournament_profile_session,
     private_tournament_read_membership_is_active,
     strict_invite_code_query,
 )
@@ -157,6 +158,7 @@ from apps.platform_api.app.services.deadlock_ready_profiles import (
     load_ready_profile_snapshot,
 )
 from apps.platform_api.app.services.match_reports import apply_match_report, reopen_match
+from apps.platform_api.app.services.roster_lock_admission import admit_roster_lock
 from apps.platform_api.app.services.player_commitments import (
     PlayerCommitmentConflict,
     commitment_overlaps,
@@ -7393,6 +7395,7 @@ async def publish_deadlock_auto_assignment_run(
 @router.post(
     "/{slug}/deadlock/auto-assignment/{run_id}/lock",
     response_model=TournamentDeadlockAutoAssignmentRunResponse,
+    dependencies=[Depends(admit_roster_lock, scope="function")],
 )
 async def lock_deadlock_auto_assignment_run(
     slug: str,
@@ -7765,13 +7768,12 @@ async def leave_tournament(
 @router.get(
     "/{slug}/profiles/{user_id}",
     response_model=TournamentScopedProfileResponse,
-    dependencies=[Depends(ensure_private_tournament_read_membership_is_active)],
 )
 async def get_tournament_scoped_profile(
     slug: str,
     user_id: str,
     request: Request,
-    auth_session=Depends(get_authenticated_session_for_tournament_read),
+    auth_session=Depends(get_tournament_profile_session),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     current_user_id = auth_session.user.id

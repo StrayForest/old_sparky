@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform performance
-- Last reviewed: 2026-12-31
+- Last reviewed: 2027-01-01
 
 [`docs/CURRENT.md`](../docs/CURRENT.md) owns the live production disposition
 and open performance gates. This reference owns profile contracts and detailed
@@ -13,6 +13,62 @@ contracts (schema 2). `tools/platform_load.py` validates, fingerprints and
 dispatches them; `tools/platform_external_load.py` remains the external HTTP
 implementation detail. `tools/platform_load_acceptance.py` owns the shared
 SLO, capacity, spike and stress decisions.
+
+## Scoped player profiles under hosted load
+
+The [1 January 2027 production run](https://github.com/StrayForest/old_sparky/actions/runs/53114493318/attempts/1)
+used `tournament-lifecycle-10k-v1` on `6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f`.
+All 61,740 HTTP attempts across 36 phases succeeded without retries. Exact
+fixture cleanup passed. The GitHub runner was in `westus2`. Each phase below
+sent 10,000 authorized profile GETs at 39.654/s using HTTP/1.1 keep-alive.
+The responses were about 696 bytes. Times are milliseconds.
+
+| Phase | HTTP p50 | p95 | p99 | First byte p95 | Body read p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `teammate_profile` | 225.523 | 295.372 | 332.047 | 295.305 | 0.039 |
+| `opponent_profile` | 211.586 | 275.611 | 296.270 | 275.542 | 0.041 |
+
+Most client time elapsed before the first byte. These API journal means
+cover only tagged requests within complete
+[16-request blocks](../docs/performance-external-load-safety.md#tournament-lifecycle-timing-blocks).
+Compare like phases and coverage across releases.
+
+| Phase | Covered requests | API ms | SQL calls | SQL ms | DB acquisitions | Acquisition ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Teammate | 9,984 | 35.915 | 4.999 | 8.377 | 2.999 | 6.685 |
+| Opponent | 9,983 | 20.835 | 4.001 | 5.482 | 2.001 | 3.867 |
+
+Separate individual logs recorded a profile database fallback in 8,960 of
+9,028 teammate rows and 0 of 625 opponent rows. Fallbacks trigger logging,
+so those fractions cannot estimate cache miss rates. The
+[isolated lifecycle](https://github.com/StrayForest/old_sparky/actions/runs/53113979220/attempts/1)
+in `centralus` also observed p95 SQL counts of 5 and 4 at concurrency 128.
+That loopback API test cannot establish production capacity.
+
+The two phases reuse targets. Neither establishes EU latency or a change
+in performance. Record the load generator's region for each run. Compare
+HTTP percentiles only within the same region, profile digest, phase and
+transport policy. Keep unknown regions separate. Report the installed
+source, request rate and tagged API, SQL and connection costs alongside
+the client timings. A change in network distance can affect time to first
+byte independently of server work.
+
+## Roster lock and concurrent reads
+
+Before [roster admission](../docs/production-architecture.md#request-and-data-flow),
+the isolated run above in `centralus` recorded 20 lock POSTs at p95/p99
+1,641.82/1,646.02 ms and 43 detail GETs at 104.15/106.62 ms. The client
+starts up to four serial reads after each successful lock while other lock
+responses are outstanding. Compare read counts, percentiles and the duration
+of the lock wave together. The overlap window varies with lock completion.
+
+The same run exercised 20 rollback-only locks in batches of 1, 5, 10 and 20.
+Service time through flush at p95 was 277.08, 248.97, 698.52 and 2,113.07 ms
+respectively. Total elapsed time including setup and verification was 2.324,
+1.292, 1.492 and 2.213 seconds. These are service diagnostics without HTTP.
+The separate `westus2` production run above recorded 20 lock POSTs at HTTP
+p95 3,320.511 ms. Mean API time was 2,029.392 ms including 1,627.919 ms in
+28 SQL calls. Neither run measures the effect of the admission limit.
 
 ## Tournament request and rendering diagnostic
 

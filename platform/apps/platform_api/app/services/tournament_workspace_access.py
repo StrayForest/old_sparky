@@ -14,7 +14,11 @@ from python_packages.platform_infra.models import (
 )
 from python_packages.platform_infra.invite_rate_limit import check_invite_rate_limit
 from python_packages.platform_infra.security import (
+    AuthenticatedSession,
+    evict_stale_session_after_denial,
+    finish_tournament_read_session,
     get_optional_authenticated_session,
+    load_tournament_read_session,
 )
 from python_packages.platform_domain.tournaments import (
     INVITE_CODE_MAX_LENGTH,
@@ -339,6 +343,33 @@ async def ensure_private_tournament_read_membership_is_active(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Inactive tournament participants cannot access private tournament workspace data.",
     )
+
+
+async def get_tournament_profile_session(
+    request: Request,
+    db_session: AsyncSession = Depends(get_db_session),
+) -> AuthenticatedSession:
+    """Use one fresh set of roles for both membership and player-card access."""
+
+    auth_session = None
+    try:
+        auth_session = await load_tournament_read_session(request, db_session)
+        await ensure_private_tournament_read_membership_is_active(
+            request, auth_session=auth_session, db_session=db_session,
+        )
+    except HTTPException as error:
+        if auth_session is None and error.status_code != status.HTTP_401_UNAUTHORIZED:
+            raise
+        evict_stale_session_after_denial(request, auth_session)
+        if auth_session is None:
+            # Malformed invites, missing tournaments and private denials take
+            # precedence over the public route's missing/invalid session error.
+            await ensure_private_tournament_read_membership_is_active(
+                request, auth_session=None, db_session=db_session,
+            )
+        raise
+
+    return await finish_tournament_read_session(auth_session, db_session)
 
 
 async def ensure_workspace_private_membership(

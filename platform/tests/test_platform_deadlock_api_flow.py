@@ -23,7 +23,7 @@ from apps.platform_api.app.services.profile_read_models import (
 from apps.platform_api.app.services.tournament_workflow import (
     generate_deadlock_auto_assignment_run_for_tournament,
 )
-from python_packages.platform_infra import performance
+from python_packages.platform_infra import performance, security
 from python_packages.platform_infra.config import get_settings
 from python_packages.platform_infra.csrf import csrf_cookie_name, generate_csrf_token
 from python_packages.platform_infra.db import dispose_engine, engine, session_factory
@@ -32,13 +32,16 @@ from python_packages.platform_infra.models import (
     DeadlockProfile,
     PlayerProfile,
     PlayerTournamentCommitment,
+    Role,
     Tournament,
     TournamentDeadlockCaptainEntry,
     TournamentDeadlockReadyRound,
     TournamentDeadlockReadyVote,
     TournamentDeadlockReadyVoteCountShard,
+    TournamentInvite,
     TournamentParticipant,
     User,
+    UserRole,
     UserSession,
 )
 from python_packages.platform_infra.security import session_token_digest
@@ -1232,17 +1235,27 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         run_id = generated_run_payload["id"]
         target_profile_user_id = generated_run_payload["teams"][0]["captain"]["user_id"]
 
-        self._assert_status(
-            await organizer["client"].get(
-                f"/api/v1/tournaments/{slug}/profiles/{target_profile_user_id}"
-            ),
-            409,
-        )
+        async def read_player_card(client: httpx.AsyncClient, expected_status: int) -> dict:
+            reads = []
 
-        participant_profile_before_publish = await players[1]["client"].get(
-            f"/api/v1/tournaments/{slug}/profiles/{target_profile_user_id}"
-        )
-        self.assertEqual(participant_profile_before_publish.status_code, 409, participant_profile_before_publish.text)
+            def observe_query(_conn, _cursor, statement, _params, _context, _many):
+                sql = " ".join(statement.lower().split())
+                if "from platform.sessions " in sql:
+                    reads.append("session with roles" if "join platform.roles " in sql else "session")
+                elif "from platform.tournaments left outer join platform.tournament_participants " in sql:
+                    reads.append("membership")
+
+            connection = engine().sync_engine
+            event.listen(connection, "before_cursor_execute", observe_query)
+            try:
+                response = await client.get(f"/api/v1/tournaments/{slug}/profiles/{target_profile_user_id}")
+            finally:
+                event.remove(connection, "before_cursor_execute", observe_query)
+            self.assertEqual(reads, ["session with roles", "membership"])
+            return self._assert_status(response, expected_status)
+
+        await read_player_card(organizer["client"], 409)
+        await read_player_card(players[1]["client"], 409)
 
         legacy_run_response = await organizer["client"].post(
             f"/api/v1/tournaments/{slug}/deadlock/auto-assignment/run"
@@ -1323,10 +1336,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
         self.assertEqual(participant_state_payload["published_run"]["id"], run_id)
         self.assertEqual(participant_state_payload["published_run"]["status"], "published")
 
-        outsider_profile_response = await outsider["client"].get(
-            f"/api/v1/tournaments/{slug}/profiles/{target_profile_user_id}"
-        )
-        self.assertEqual(outsider_profile_response.status_code, 403, outsider_profile_response.text)
+        await read_player_card(outsider["client"], 403)
 
         async with session_factory()() as db_session:
             profile = await db_session.scalar(
@@ -1339,12 +1349,7 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             await db_session.commit()
         await refresh_profile_read_model(target_profile_user_id)
 
-        participant_profile_payload = self._assert_status(
-            await players[1]["client"].get(
-                f"/api/v1/tournaments/{slug}/profiles/{target_profile_user_id}"
-            ),
-            200,
-        )
+        participant_profile_payload = await read_player_card(players[1]["client"], 200)
         self.assertEqual(participant_profile_payload["profile"]["user_id"], target_profile_user_id)
         self.assertNotIn("contact_email", participant_profile_payload["profile"])
         self.assertEqual(participant_profile_payload["profile"]["steam_id"], "76561198000000000")
@@ -1651,6 +1656,69 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             "Join the tournament before viewing Deadlock auto-assignment state.",
             outsider_auto_assignment_state.json()["detail"],
         )
+        with patch.object(security, "_optional_auth_session_cache", {}):
+            await self._check_player_card_permissions(slug, organizer["user_id"], outsider)
+
+    async def _check_player_card_permissions(
+        self, public_slug: str, owner_id: str, viewer: dict[str, Any],
+    ) -> None:
+        user_id = viewer["user_id"]
+        client = viewer["client"]
+        slug = f"{self.prefix}-card"
+        invite = uuid4().hex[:16].upper()
+        async with session_factory()() as db:
+            private = Tournament(
+                slug=slug, name=slug, format_slug="solo", visibility="invite_only",
+                organizer_user_id=owner_id,
+            )
+            db.add(private)
+            await db.flush()
+            admin_id = await db.scalar(select(Role.id).where(Role.slug == "admin"))
+            self.assertIsNotNone(admin_id)
+            db.add_all([
+                TournamentParticipant(tournament_id=private.id, user_id=user_id, status="withdrawn"),
+                TournamentInvite(tournament_id=private.id, code=invite),
+                UserRole(user_id=user_id, role_id=admin_id),
+            ])
+            await db.commit()
+
+        card = f"/api/v1/tournaments/{slug}/profiles/{user_id}"
+        public = f"/api/v1/tournaments/{public_slug}/profiles/{user_id}"
+        missing = f"/api/v1/tournaments/{slug}-missing/profiles/{user_id}"
+        guest = await self._new_client()
+        self._assert_status(await guest.get(missing, params={"invite_code": "bad"}), 422)
+        self._assert_status(await guest.get(missing), 404)
+        self._assert_status(await guest.get(card, params={"invite_code": invite}), 401)
+        anonymous = self._assert_status(await guest.get(public), 401)
+        self.assertEqual(anonymous["detail"], "Authentication required.")
+        self._assert_status(await client.get(card, params={"invite_code": "bad"}), 422)
+        self.assertEqual(len(security._optional_auth_session_cache), 0)
+        # A newly granted admin reaches the roster check. Revoke the role
+        # without evicting the optional-auth cache, as in another API process.
+        self._assert_status(await client.get(card), 409)
+        self.assertEqual(len(security._optional_auth_session_cache), 1)
+        async with session_factory()() as db:
+            await db.execute(delete(UserRole).where(UserRole.user_id == user_id, UserRole.role_id == admin_id))
+            await db.commit()
+        with patch.object(tournament_routes, "read_tournament_profile_pipeline") as pipeline:
+            denied = self._assert_status(await client.get(card, params={"invite_code": invite}), 403)
+            self.assertIn("Inactive tournament participants", denied["detail"])
+            pipeline.assert_not_awaited()
+        self.assertEqual(len(security._optional_auth_session_cache), 0)
+        self._assert_status(await client.get(f"/api/v1/tournaments/{slug}/workspace"), 403)
+        self.assertEqual(len(security._optional_auth_session_cache), 1)
+
+        now = datetime.now(UTC)
+        for expires_at, invalidated_at in ((now + timedelta(days=1), now), (now - timedelta(seconds=1), None)):
+            async with session_factory()() as db:
+                await db.execute(
+                    update(UserSession).where(UserSession.user_id == user_id)
+                    .values(expires_at=expires_at, invalidated_at=invalidated_at)
+                )
+                await db.commit()
+            invalid = self._assert_status(await client.get(public), 401)
+            self.assertEqual(invalid["detail"], "Session is invalid.")
+            self.assertEqual(len(security._optional_auth_session_cache), 0)
 
     async def test_deadlock_ready_check_state_get_does_not_start_scheduled_round(self) -> None:
         organizer = await self._register_user(

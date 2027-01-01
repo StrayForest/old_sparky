@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-31
+- Last reviewed: 2027-01-01
 
 ## Invariants
 
@@ -282,11 +282,17 @@ production-sized data before changing index or projection strategy.
 The platform connects directly to PostgreSQL with explicit API and worker pool
 limits within the ordinary connection budget. Reads with optional authentication
 validate the session in their request transaction and skip `last_seen_at` writes.
-Ready Check state and tournament profile GETs require authentication. After
-membership and role checks, they release the request connection before the
-conditional `last_seen_at` transaction. Ready Check then reacquires a connection
-for its preflight. Profile cache misses can load access and profile data without
-holding a second connection. Mutation handlers retain their transaction locks.
+Ready Check state and tournament profile GETs require authentication. A
+scoped player card uses one PostgreSQL session lookup with current roles for
+both the membership guard and the handler. It ignores cached roles. A denial
+evicts invalid sessions or superseded roles from the optional cache. Missing
+and invalid sessions still go through the anonymous guard, so malformed invite
+codes and unknown tournaments retain their error priority.
+Both GETs release the request connection after membership and role checks,
+before the conditional `last_seen_at` transaction. Ready Check then reacquires
+a connection for its preflight. Profile cache misses can load access and
+profile data without holding a second connection. Mutation handlers retain
+their transaction locks.
 
 Authentication reuses up to eight SQLAlchemy statements by email verification
 policy and projection (session and user with or without roles, session ID for
@@ -432,14 +438,16 @@ labelled `guard` before a separate insert. Only that baseline produces
 separate check and insert timings. Guard timings alone cannot establish
 end-to-end lock latency.
 
-The bounded authenticated-read admission controller is process-local and
-disabled in the baseline. When explicitly enabled for an A/B, it admits only
-the configured number of cookie-bearing GET/HEAD API reads before database
-checkout and returns a typed `503` when the no-waiter budget is exhausted. It
-is not a security or authorization decision and is not a substitute for the
-database pool. `pool_pre_ping=false`, alternate pool sizes, and optimized
-Uvicorn loop/HTTP implementations are separately selectable experiments; the
-baseline keeps pre-ping enabled and leaves the runtime selectors at `auto`.
+Organizer roster lock and admin fixture team generation share two active slots
+per API worker loop. Up to 20 cookie-bearing requests wait FIFO for 10 seconds
+before checkout and fresh session and role checks. A full queue or expired wait
+returns `503` with `Retry-After: 1`. The queue never cancels or replays admitted work.
+Slots release before response send. Reads and scheduled automation run independently.
+
+The separate per-process authenticated-read A/B is disabled by default. When
+enabled, it caps cookie-bearing GET/HEAD reads before checkout with a typed
+`503` on overflow. Authorization and pool limits still apply. Pre-ping defaults
+on and Uvicorn loop/HTTP to `auto`. Experiments can vary these and pool size.
 
 Tournament router policies are route-scoped. Public catalog and `/mine` do not
 resolve private-read, write-serialization or invite-claim policy dependencies;

@@ -28,6 +28,7 @@ from apps.platform_api.app.services.admin_tournament_test import (
     fake_users_have_external_references,
     summarize_admin_tournament_test,
 )
+from apps.platform_api.app.services.roster_lock_admission import admit_roster_lock
 from apps.platform_api.app.services.tournament_catalog_read_models import refresh_tournament_list_read_model_after_commit
 from apps.platform_api.app.services.tournament_read_models import delete_tournament_read_models
 from apps.platform_api.app.services.tournament_profile_access import delete_tournament_profile_access_state
@@ -255,7 +256,11 @@ async def close_admin_tournament_test_ready_check(
     return await summarize_admin_tournament_test(db, fixture, tournament)
 
 
-@router.post("/tournament-tests/{fixture_id}/teams/generate", response_model=AdminTournamentTestGenerateResponse)
+@router.post(
+    "/tournament-tests/{fixture_id}/teams/generate",
+    response_model=AdminTournamentTestGenerateResponse,
+    dependencies=[Depends(admit_roster_lock, scope="function")],
+)
 async def generate_admin_tournament_test_teams(
     fixture_id: str, request: Request,
     auth_session=Depends(get_authenticated_session), db: AsyncSession = Depends(get_db_session),

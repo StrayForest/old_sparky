@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import patch
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+import httpx
+from fastapi import FastAPI, Request
+
+from apps.platform_api.app.api.router import api_router
+from apps.platform_api.app.api.routes import admin_tournament_tests
+from apps.platform_api.app.api.schemas import AdminTournamentTestResponse
+from apps.platform_api.app.services import roster_lock_admission
+from python_packages.platform_infra import security
 from python_packages.platform_infra.authenticated_read_admission import (
     AuthenticatedReadAdmission,
     _has_session_cookie,
 )
-from tests.platform_async_case import PlatformIsolatedAsyncioTestCase
+from python_packages.platform_infra.config import get_settings
+from python_packages.platform_infra.db import get_db_session
+from tests.platform_async_case import PlatformIsolatedAsyncioTestCase, next_test_asgi_peer
 
 
 _ADMISSION_OBSERVER_TIMEOUT_SECONDS = 0.5
@@ -100,3 +112,137 @@ class AuthenticatedReadAdmissionTests(PlatformIsolatedAsyncioTestCase):
         }
         self.assertTrue(_has_session_cookie(scope, "deadlock_platform_session"))
         self.assertFalse(_has_session_cookie(scope, "other_session"))
+
+
+class RosterLockAdmissionTests(PlatformIsolatedAsyncioTestCase):
+    LOCK = "/tournaments/sample/deadlock/auto-assignment/run/lock"
+    GENERATE = "/admin/tournament-tests/sample/teams/generate"
+
+    async def asyncSetUp(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.checkouts = []
+        self.auth_queries = []
+        self.roles = {"admin"}
+        self.started = {name: asyncio.Event() for name in ("lock", "generate")}
+        self.release = {name: asyncio.Event() for name in self.started}
+        self.enterContext(patch.object(security, "remember_authenticated_session"))
+
+        async def checkout(request: Request):
+            name = request.query_params.get("name")
+            self.checkouts.append(name)
+
+            async def authenticate(*_args):
+                self.auth_queries.append(name)
+                session = SimpleNamespace(last_seen_at=datetime.now(UTC))
+                user = SimpleNamespace(id="actor", status="active")
+                rows = [(session, user, role) for role in self.roles or {None}]
+                return SimpleNamespace(all=lambda: rows)
+
+            async def first_lookup(_statement):
+                if name in self.started:
+                    self.started[name].set()
+                    await self.release[name].wait()
+                return None
+
+            return SimpleNamespace(
+                execute=authenticate,
+                scalar=first_lookup,
+                scalars=AsyncMock(return_value=SimpleNamespace(all=list)),
+            )
+
+        self.app = FastAPI()
+        self.app.include_router(api_router)
+        self.app.dependency_overrides[get_db_session] = checkout
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app, client=next_test_asgi_peer()),
+            base_url="https://test.local",
+            headers={"Cookie": f"{get_settings().platform_session_cookie_name}=sample"},
+        ))
+
+    def _start(self, path: str, name: str) -> asyncio.Task:
+        task = asyncio.create_task(self.client.post(path, params={"name": name}))
+        self.addAsyncCleanup(_cancel_and_reap, task)
+        return task
+
+    async def _saturate(self) -> tuple[asyncio.Task, asyncio.Task]:
+        lock = self._start(self.LOCK, "lock")
+        generate = self._start(self.GENERATE, "generate")
+        for event in self.started.values():
+            await asyncio.wait_for(event.wait(), timeout=_ADMISSION_OBSERVER_TIMEOUT_SECONDS)
+        return lock, generate
+
+    def _assert_busy(self, response: httpx.Response) -> None:
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["Retry-After"], "1")
+        self.assertEqual(response.json(), {
+            "detail": "The platform is temporarily busy. Retry the request shortly."
+        })
+
+    async def test_shared_fifo_precedes_checkout_and_rechecks_roles_while_reads_continue(self) -> None:
+        lock, generate = await self._saturate()
+        queued = [self._start(self.GENERATE, str(i)) for i in range(20)]
+        await asyncio.sleep(0)  # Let each client enter the FIFO.
+        async with asyncio.timeout(_ADMISSION_OBSERVER_TIMEOUT_SECONDS):
+            self._assert_busy(await self.client.post(self.LOCK))
+            anonymous = await self.client.post(self.LOCK, headers={"Cookie": "other=sample"})
+            self.assertEqual(anonymous.status_code, 401)
+            self.assertEqual(anonymous.json(), {"detail": "Authentication required."})
+            read = await self.client.get("/admin/tournament-tests?name=read")
+            self.assertEqual(read.status_code, 200)
+        self.assertEqual(self.checkouts, ["lock", "generate", "read"])
+        self.assertEqual(self.auth_queries, self.checkouts)
+
+        self.roles.clear()
+        self.release["lock"].set()
+        async with asyncio.timeout(2):
+            self.assertEqual((await lock).status_code, 404)
+            for task in queued:
+                self.assertEqual((await task).status_code, 403)
+        self.assertEqual(self.checkouts[3:], [str(i) for i in range(20)])
+        self.assertEqual(self.auth_queries, self.checkouts)
+        self.assertFalse(generate.done())
+        self.release["generate"].set()
+        self.assertEqual((await generate).status_code, 404)
+        self.assertNotIn(self.loop, roster_lock_admission._admissions)
+
+    async def test_timeout_cancellation_and_disconnect_leave_no_pending_write(self) -> None:
+        lock, generate = await self._saturate()
+        with patch.object(roster_lock_admission, "_WAIT_SECONDS", 0.01):
+            self._assert_busy(await self.client.post(self.GENERATE))
+        cancelled = self._start(self.LOCK, "cancel")
+        disconnected = self._start(self.GENERATE, "gone")
+        await asyncio.sleep(0)
+        await _cancel_and_reap(cancelled)
+        with patch.object(Request, "is_disconnected", return_value=True):
+            await _cancel_and_reap(lock)
+            self._assert_busy(await asyncio.wait_for(disconnected, _ADMISSION_OBSERVER_TIMEOUT_SECONDS))
+        self.assertEqual(self.checkouts, ["lock", "generate"])
+        self.assertEqual(self.auth_queries, self.checkouts)
+        await _cancel_and_reap(generate)
+        self.assertNotIn(self.loop, roster_lock_admission._admissions)
+        self.assertEqual((await self.client.post(self.LOCK)).status_code, 404)
+
+    async def test_success_releases_before_asgi_response_send(self) -> None:
+        summary = AdminTournamentTestResponse(
+            id="sample", slug="sample", name="Sample", visibility="public",
+            status="active", stage="teams_locked", join_code="test", counts={}, capabilities={},
+        )
+        db = SimpleNamespace(scalar=AsyncMock(return_value=SimpleNamespace(id="run", result_snapshot={})))
+        self.app.dependency_overrides[get_db_session] = lambda: db
+        self.app.dependency_overrides[security.get_authenticated_session] = lambda: SimpleNamespace(role_slugs={"admin"})
+        with (
+            patch.object(admin_tournament_tests, "_fixture_or_404", return_value=(None, summary)),
+            patch.object(admin_tournament_tests, "summarize_admin_tournament_test", return_value=summary),
+        ):
+            async def check_send(scope, receive, send):
+                async def observe(message):
+                    self.assertNotIn(self.loop, roster_lock_admission._admissions)
+                    await send(message)
+
+                await self.app(scope, receive, observe)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=check_send, client=next_test_asgi_peer()),
+                base_url=self.client.base_url, headers=self.client.headers,
+            ) as client:
+                self.assertEqual((await client.post(self.GENERATE)).status_code, 200)
