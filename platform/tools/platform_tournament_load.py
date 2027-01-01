@@ -49,6 +49,12 @@ TARGET = {
 }
 
 
+def compact_overlap_requested(args: list[str]) -> bool:
+    if args not in ([], ["--compact-overlap"]):
+        raise ValueError("Unexpected hosted load arguments")
+    return bool(args)
+
+
 def configure() -> None:
     if any(os.environ.get(key) != value for key, value in HOSTED.items()):
         raise RuntimeError("Requires a GitHub-hosted Linux runner")
@@ -671,6 +677,7 @@ class DetailRead:
     end: float = 0
     attempts: int = 0
     http_ms: float = 0
+    body_bytes: int | None = None
     api: tuple = ()
 
     def response(self, elapsed, header):
@@ -704,6 +711,8 @@ def detail_comparison(first, second, labels):
     from tools.platform_production_qa import percentile
 
     paired = [(a, b) for a, b in zip(first, second, strict=True) if a.api and b.api]
+    if not paired:
+        return f"Single-attempt detail pairs with API timings 0/{len(first)}. No paired timing comparison."
     parts = [
         f"Single-attempt detail pairs with API timings {len(paired)}/{len(first)}.",
         "p95 ms for HTTP / API through headers / checkout / hold / SQL / auth / base / bracket / serialization "
@@ -1123,7 +1132,7 @@ class BracketStep:
         )
 
 
-def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
+def build_qa(shape: Shape, scratch: Path, server: ServerSamples, *, compact_overlap=False):
     import httpx
     from tools.platform_production_qa import HttpMetricsRecorder, ProductionQa, byte_stats
 
@@ -1134,6 +1143,10 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     current_detail = ContextVar("current_detail", default=None)
     mixed = []
     replay_read = None
+
+    def body_summary(reads):
+        sizes = byte_stats([r.body_bytes for r in reads if r.body_bytes is not None])
+        return f"Decoded 200 body bytes p95 {sizes['p95_bytes']} (n={sizes['count']})."
 
     class HostedClient(httpx.AsyncClient):
         async def request(self, *args, **kwargs):
@@ -1148,6 +1161,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 response = await super().request(*args, **kwargs)
                 if detail is not None and response.status_code == 200:
                     detail.response(time.monotonic() - started, response.headers.get("x-platform-detail-us"))
+                    detail.body_bytes = len(response.content)
                 if step is not None and response.status_code != 200:
                     step.errors += 1
                 return response
@@ -1161,11 +1175,16 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
         score_client = None
         diagnostics = []
 
+        def compact_detail(self):
+            return self.current_phase == "mixed_compact_detail" or (
+                compact_overlap and self.current_phase == "assignment_lock" and current_detail.get() is not None
+            )
+
         async def measured_detail(self, read, operation):
             token = current_detail.set(read)
             try:
                 read.start = time.monotonic()
-                if self.current_phase == "mixed_compact_detail":
+                if self.compact_detail():
                     payload = await operation(read.item, return_payload=True)
                     validate_compact_detail(payload, read.item["tournament"]["id"], shape.teams)
                 else:
@@ -1195,7 +1214,9 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                         read = DetailRead({"tournament": tournament, "user": user})
                         mixed.append(read)
                         await self.measured_detail(read, read_detail)
-                        checked.add(user["id"])
+                        # Compact reads cannot replace later full roster checks.
+                        if not compact_overlap:
+                            checked.add(user["id"])
                 return result
 
             tasks = [asyncio.create_task(lock_then_read(tournament)) for tournament in tournaments]
@@ -1206,9 +1227,14 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     raise result
             self.diagnostics.append(
                 f"Lock POSTs {len(post_durations)}, interval ms {latency_summary(post_durations)}. "
-                f"Detail reads started while other lock responses were outstanding: {len(checked)}. "
+                f"Detail reads started while other lock responses were outstanding: {len(mixed)}. "
                 f"Validated-read interval ms {latency_summary([read.duration for read in mixed])}."
             )
+            if compact_overlap:
+                self.diagnostics.append(
+                    "Compact overlap. " + body_summary(mixed)
+                    if mixed else "No overlapping compact reads. No matched comparison."
+                )
             if mixed and all(row["payload"].get("status") == "locked" for row in results):
                 replay_read = read_detail
             return results, checked
@@ -1219,6 +1245,11 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 return
             operation, replay_read = replay_read, None
             try:
+                if compact_overlap:
+                    await self.replay_wave(
+                        "mixed_compact_detail", operation, mixed, ("compact overlap", "compact replay"),
+                    )
+                    return
                 full = await self.replay_wave("mixed_control_detail", operation, mixed, ("mixed", "control"))
                 await self.replay_wave("mixed_compact_detail", operation, full, ("control", "compact"))
             finally:
@@ -1232,7 +1263,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             started = time.monotonic()
             complete = False
             try:
-                # Both replays follow the original schedule after lock traffic drains.
+                # Every replay follows the original schedule after lock traffic drains.
                 with self.phase(phase), cpu.window(phase, self.diagnostics, reads=controls):
                     async with asyncio.TaskGroup() as group:
                         for index, read in enumerate(mixed):
@@ -1248,10 +1279,9 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     1000 * ((b.start - controls[0].start) - (a.start - mixed[0].start))
                     for a, b in zip(mixed, controls, strict=True)
                 ]
-                sizes = byte_stats([s.response_bytes for s in self.http_metrics.samples if s.status_code == 200])
                 self.diagnostics.append(
                     f"{phase} {len(controls)} validated, launch lag ms {latency_summary(delays)}. "
-                    f"Decoded 200 body bytes p95 {sizes['p95_bytes']} (n={sizes['count']}). "
+                    f"{body_summary(controls)} "
                     f"Validated-read interval ms {latency_summary([read.duration for read in controls])}. "
                     + detail_comparison(baseline, controls, labels)
                 )
@@ -1348,7 +1378,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "X-Platform-QA-Phase": step.marker}
             if method == "GET" and self.current_phase == "assignment_lock":
                 kwargs["extra_headers"] = {"X-Platform-QA-Phase": "mixed_lock_detail"}
-            if self.current_phase == "mixed_compact_detail":
+            if self.compact_detail():
                 # Mirror the site query while retaining the lifecycle's session and detail checks.
                 suffix = (
                     "/workspace?participants_limit=0&participants_offset=0"
@@ -1357,7 +1387,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 if method != "GET" or not path.endswith(suffix):
                     raise RuntimeError("Unexpected compact detail request")
                 path = path.replace("&include_current_user=false", "&teams_view=summary&include_current_user=false")
-                kwargs["extra_headers"] = {"Accept": "application/json"}
+                kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "Accept": "application/json"}
             if method != "POST" or not self.current_phase.startswith("match_report_round_"):
                 return await super().request_as(client, user, method, path, **kwargs)
             if self.score_client is None:
@@ -1452,13 +1482,17 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     return qa
 
 
-async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
+async def exercise(shape: Shape, scratch: Path, server: ServerSamples, *, compact_overlap=False) -> None:
     if any((await counts()).values()):
         raise RuntimeError("Fixture tables must start empty")
-    qa = build_qa(shape, scratch, server)
+    qa = build_qa(shape, scratch, server, compact_overlap=compact_overlap)
     emit(f"\n### {shape.tournaments} tournaments × {shape.players} users, {shape.teams} teams each")
     emit(f"\nSQL-seeded users, HTTP tournament registrations. Concurrency {shape.concurrency}, Ready Vote cap 8.")
     if shape == FULL:
+        if compact_overlap:
+            emit("\nCompact overlap enabled. mixed_lock_detail uses teams_view=summary. "
+                 "Lifecycle totals include these GETs and all 10,000 later full detail reads. "
+                 "Only the compact replay is outside totals.")
         emit("\nEach dedicated profile wave targets all 8,960 roster members in 10,000 logical reads. "
              "CPU shows time-weighted means (valid/whole intervals, covered seconds). "
              "Per-core busy includes steal. Process 100% is one CPU core. "
@@ -1486,7 +1520,7 @@ async def exercise(shape: Shape, scratch: Path, server: ServerSamples) -> None:
             raise RuntimeError("Fixture cleanup failed")
 
 
-async def run() -> None:
+async def run(*, compact_overlap=False) -> None:
     from python_packages.platform_infra.db import dispose_engine
     from python_packages.platform_infra.redis import dispose_redis_clients
 
@@ -1514,7 +1548,7 @@ async def run() -> None:
         try:
             await ready(api, worker)
             for shape in (SMOKE, FULL):
-                await exercise(shape, scratch, server)
+                await exercise(shape, scratch, server, compact_overlap=compact_overlap and shape == FULL)
                 if api.poll() is not None or worker.poll() is not None or not reader.is_alive():
                     raise RuntimeError("Service stopped during load")
         finally:
@@ -1525,7 +1559,7 @@ async def run() -> None:
 if __name__ == "__main__":
     try:
         configure()
-        asyncio.run(run())
+        asyncio.run(run(compact_overlap=compact_overlap_requested(sys.argv[1:])))
     except BaseException as exc:
         emit(failure_summary(exc))
         raise

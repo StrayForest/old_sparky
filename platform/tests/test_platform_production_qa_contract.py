@@ -809,6 +809,7 @@ class ProductionQaContractTests(unittest.TestCase):
         with self.subTest("hosted lifecycle settings are closed before service startup"):
             from python_packages.platform_infra.config import get_settings
 
+            self._check_compact_dispatch()
             with patch.dict(os.environ, {}, clear=True), self.assertRaises(RuntimeError):
                 hosted_load.configure()
             with patch.dict(os.environ, hosted_load.HOSTED, clear=True), patch.object(
@@ -848,6 +849,10 @@ class ProductionQaContractTests(unittest.TestCase):
                 asyncio.run(self._check_hosted_http(adapter))
                 asyncio.run(self._check_detail_headers())
                 asyncio.run(self._check_hosted_steps(adapter))
+                compact = hosted_load.build_qa(
+                    hosted_load.FULL, Path(tempfile.gettempdir()), hosted_load.ServerSamples(), compact_overlap=True,
+                )
+                asyncio.run(self._check_detail_replay(compact, compact_overlap=True))
                 asyncio.run(self._check_hosted_guards(adapter))
 
         for shape, users, teams, matches in (
@@ -1038,6 +1043,33 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertNotIn("50001", text)
         self.assertIn("API unavailable", cpu.summary(2, 4))
         self.assertIn("cores unavailable", cpu.summary(2.1, 3.9))
+
+    def _check_compact_dispatch(self):
+        import yaml
+
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/platform-tournament-load.yml"
+        spec = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        triggers = spec.get("on", spec.get(True))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"compact_overlap"})
+        self.assertIs(inputs["compact_overlap"]["default"], False)
+        self.assertEqual(inputs["compact_overlap"]["type"], "boolean")
+        self.assertEqual(spec["permissions"], {"contents": "read"})
+        job = spec["jobs"]["lifecycle"]
+        dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'"
+        self.assertIn(dispatch, job["if"])
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+        step = job["steps"][-1]
+        self.assertEqual(step["env"]["COMPACT_OVERLAP"], "${{ " + dispatch + " && inputs.compact_overlap == true }}")
+        self.assertNotIn("${{", step["run"])
+        self.assertIn('if [[ "$COMPACT_OVERLAP" == true ]]; then', step["run"])
+        self.assertIn("set -- --compact-overlap", step["run"])
+        self.assertIn('tools.platform_tournament_load "$@"', step["run"])
+        self.assertFalse(hosted_load.compact_overlap_requested([]))
+        self.assertTrue(hosted_load.compact_overlap_requested(["--compact-overlap"]))
+        for invalid in (["true"], ["--compact-overlap=false"], ["--compact-overlap", "--other"]):
+            with self.assertRaises(ValueError):
+                hosted_load.compact_overlap_requested(invalid)
 
     async def _check_detail_headers(self):
         from python_packages.platform_infra import performance
@@ -1513,7 +1545,7 @@ class ProductionQaContractTests(unittest.TestCase):
             },
         }
 
-    async def _check_detail_replay(self, adapter):
+    async def _check_detail_replay(self, adapter, *, compact_overlap=False):
         import httpx
 
         for invalidate in (
@@ -1533,6 +1565,7 @@ class ProductionQaContractTests(unittest.TestCase):
 
         release = asyncio.Event()
         calls, public = [], []
+        retried = False
         detail = "/tournaments/private/workspace?participants_limit=0&participants_offset=0&workspace_view=detail"
         compact = self._compact_workspace()
         client = await adapter.new_client()
@@ -1544,6 +1577,7 @@ class ProductionQaContractTests(unittest.TestCase):
             return {"payload": {"status": "locked"}}
 
         async def read(item, *, expected_team_count=None, return_payload=False):
+            self.assertEqual(return_payload, compact_overlap or adapter.current_phase == "mixed_compact_detail")
             self.assertEqual(expected_team_count, None if return_payload else 64)
             payload = await adapter.request_as(
                 client, item["user"], "GET", detail + "&include_current_user=false", expected=200,
@@ -1554,12 +1588,19 @@ class ProductionQaContractTests(unittest.TestCase):
                 return payload
 
         async def send(_client, request, **kwargs):
+            nonlocal retried
             phase = request.headers["x-platform-qa-phase"]
-            summary = phase == "mixed_compact_detail"
+            summary = compact_overlap or phase == "mixed_compact_detail"
             path = "/api/v1" + detail + ("&teams_view=summary" if summary else "") + "&include_current_user=false"
             self.assertEqual(request.url.raw_path, path.encode())
             if summary:
                 self.assertEqual(request.headers["accept"], "application/json")
+            if (
+                compact_overlap and phase == "mixed_compact_detail"
+                and "private-two" in request.headers["cookie"] and not retried
+            ):
+                retried = True
+                return httpx.Response(503, json={}, request=request)
             calls.append((phase, request.headers["cookie"], hosted_load.time.monotonic()))
             timing = {"mixed_lock_detail": 18000, "mixed_control_detail": 2500, "mixed_compact_detail": 1500}[phase]
             return httpx.Response(200, json=compact if summary else {}, request=request, headers={
@@ -1578,30 +1619,49 @@ class ProductionQaContractTests(unittest.TestCase):
             patch.object(adapter.system_sampler, "sample", new=AsyncMock()),
         ):
             try:
-                await adapter.run_lifecycle_phase("assignment_lock", lambda: adapter.lifecycle_lock_wave(
+                _, checked = await adapter.run_lifecycle_phase("assignment_lock", lambda: adapter.lifecycle_lock_wave(
                     [{"slug": slug, "id": slug} for slug in users], lock, None, read, users,
                 ))
             finally:
                 await client.aclose()
-        self.assertEqual([call[0] for call in calls], (
-            ["mixed_lock_detail"] * 2 + ["mixed_control_detail"] * 2 + ["mixed_compact_detail"] * 2
-        ))
-        self.assertEqual([call[1] for call in calls[:2]] * 3, [call[1] for call in calls])
+        self.assertEqual(checked, set() if compact_overlap else {"one", "two"})
+        phases = ["mixed_lock_detail", "mixed_compact_detail"]
+        if not compact_overlap:
+            phases.insert(1, "mixed_control_detail")
+        self.assertEqual([call[0] for call in calls], [phase for phase in phases for _ in range(2)])
+        self.assertEqual([call[1] for call in calls[:2]] * len(phases), [call[1] for call in calls])
         self.assertIs(adapter.http_metrics, measurements)
         self.assertEqual(len(measurements.samples), initial + 2)
-        self.assertIn("mixed_control_detail (outside totals)", public[-2])
         self.assertIn("mixed_compact_detail (outside totals)", public[-1])
         summary = " ".join(adapter.diagnostics)
-        self.assertIn("Paired mixed minus control validated", summary)
         self.assertIn("/18.00/", summary)
-        self.assertIn("body bytes p95 2 (n=2)", summary)
         comparison = adapter.diagnostics[-1]
-        self.assertIn("Paired control minus compact validated", comparison)
-        self.assertIn("timings 2/2", comparison)
-        self.assertIn("/2.50/0.10/0.60/0.40/", comparison)
+        self.assertIn("timings 1/2" if compact_overlap else "timings 2/2", comparison)
         self.assertIn("/1.50/0.10/0.60/0.40/", comparison)
-        self.assertIn(f"body bytes p95 {len(httpx.Response(200, json=compact).content)} (n=2)", comparison)
+        sizes = f"body bytes p95 {len(httpx.Response(200, json=compact).content)} (n=2)"
+        self.assertIn(sizes, comparison)
         self.assertNotIn("private", summary + "".join(public))
+        if compact_overlap:
+            self.assertTrue(retried)
+            self.assertIn("| 3 | 1 | 1 |", public[-1])
+            self.assertIn("Paired compact overlap minus compact replay validated", comparison)
+            self.assertIn("/18.00/0.10/0.60/0.40/", comparison)
+            self.assertEqual(summary.count(sizes), 2)
+            self.assertNotIn("mixed_control_detail", "".join(public))
+            no_reads = AsyncMock()
+            _, checked = await adapter.lifecycle_lock_wave(
+                [{"slug": "private"}], lock, None, no_reads, users,
+            )
+            await adapter.replay_details()
+            self.assertEqual(checked, set())
+            no_reads.assert_not_awaited()
+            self.assertIn("No matched comparison", adapter.diagnostics[-1])
+        else:
+            self.assertIn("mixed_control_detail (outside totals)", public[-2])
+            self.assertIn("Paired mixed minus control validated", summary)
+            self.assertIn("body bytes p95 2 (n=2)", summary)
+            self.assertIn("Paired control minus compact validated", comparison)
+            self.assertIn("/2.50/0.10/0.60/0.40/", comparison)
 
     async def _check_hosted_http(self, adapter):
         import httpx

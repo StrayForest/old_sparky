@@ -63,14 +63,37 @@ responses are outstanding. Compare read counts, percentiles and the duration
 of the lock wave together. The overlap window varies with lock completion.
 
 The [next isolated run](https://github.com/StrayForest/old_sparky/actions/runs/53147826050/attempts/1)
-in `westcentralus` recorded 76 overlapping detail GETs at about 250 ms p95.
-Driver loop lag p95 rose from about 0.7 to 58 ms and the longest observed
+in `westcentralus` recorded 76 overlapping detail GETs at 249.66 ms p95.
+Driver loop lag p95 rose from about 0.7 to 57.84 ms and the longest observed
 driver collection from 9 to 237 ms. Different runners, sample sizes and
 overlap windows prevent attributing the difference to admission.
 Use the [matched post-lock replays](../docs/isolated-tournament-load.md#full-wave-diagnostics)
 to compare individual reads on one VM. Compare paired API, SQL, HTTP and
 validation durations and decoded body bytes for full and compact detail.
-Check launch lag and cache warming. Only full reads overlap the locks.
+Check launch lag and cache warming. By default only full reads overlap the
+locks. A separate manual `dev` run with `compact_overlap=true` pairs compact
+reads during outstanding locks with the same viewers' compact replays.
+
+The 1 January 2027 `centralus` run for PR #489 tested merge
+`4b238c1c2bdb3a883afd810362c63bfdd3ae3572` from source head
+`4226bfd28948769d0904c1fef8a91dc4dcd6fd2d`. It retained 76 of 76 timed pairs
+for each comparison. [Hosted run](https://github.com/StrayForest/old_sparky/actions/runs/53163359782/attempts/1)
+
+| Time (ms) | Full during lock | Full replay | Compact replay |
+| --- | ---: | ---: | ---: |
+| Validated read p50 / p95 | 18.19 / 52.75 | 13.03 / 19.00 | 11.06 / 14.70 |
+| API p95 | 47.22 | 16.56 | 12.76 |
+| DB pool checkout p95 | 12.39 | 0.76 | 0.74 |
+| SQL p95 | 21.13 | 8.79 | 7.75 |
+| Serialization p95 | 0.78 | 0.70 | 0.21 |
+
+Decoded response body p95 fell from 89,554 bytes in the full replay to
+15,626 in the compact replay. SQL statement count p95 was 3 and 5,
+respectively. Launch lag p95 relative to the original schedule was 50.28 ms
+for the full replay and 47.28 ms for compact. Fixed replay order can warm
+caches. Driver loop lag p95 was 1.80 ms on this VM, so the two runs cannot
+isolate a change in server latency. Compact ran after lock traffic on the
+isolated API, leaving its concurrent and live-site latencies unmeasured.
 
 The [original `centralus` run](https://github.com/StrayForest/old_sparky/actions/runs/53113979220/attempts/1)
 exercised 20 rollback-only locks in batches of 1, 5, 10 and 20.

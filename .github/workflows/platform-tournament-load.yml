@@ -7,6 +7,11 @@ on:
       - .github/workflows/platform-tournament-load.yml
       - platform/tools/platform_tournament_load.py
   workflow_dispatch:
+    inputs:
+      compact_overlap:
+        description: Compare compact detail reads during roster locks with a compact replay
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,6 +57,8 @@ jobs:
         run: platform/tools/platform_install_ci_python.sh
       - name: Run smoke and full tournament lifecycle
         working-directory: platform
+        env:
+          COMPACT_OVERLAP: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.compact_overlap == true }}
         run: |
           set -euo pipefail
           umask 077
@@ -59,8 +66,12 @@ jobs:
           trap 'rm -rf -- "$private"' EXIT
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "Tested SHA $GITHUB_SHA"
+          set --
+          if [[ "$COMPACT_OVERLAP" == true ]]; then
+            set -- --compact-overlap
+          fi
           env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$private" TMPDIR="$private" \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
             /usr/bin/timeout --signal=TERM --kill-after=60s 165m \
-            .venv_platform/bin/python -B -m tools.platform_tournament_load \
+            .venv_platform/bin/python -B -m tools.platform_tournament_load "$@" \
             3> >(tee -a "$GITHUB_STEP_SUMMARY") >"$private/runner.log" 2>&1

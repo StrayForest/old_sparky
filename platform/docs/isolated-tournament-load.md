@@ -16,27 +16,48 @@ capacity or browser-rendering evidence.
 A same-repository PR targeting `dev` runs this job when the workflow or
 adapter changes. It tests the PR merge commit. A newer run for the same
 ref cancels its predecessor. Once the workflow is on the default branch,
-start a fresh run on `dev` with no inputs. The following dispatch creates
-synthetic records in disposable services.
+start a fresh run on `dev`. Each dispatch creates synthetic records in
+disposable services. PRs and dispatches without inputs measure full rosters
+during lock. For a separate [compact comparison](#full-wave-diagnostics),
+use the optional boolean `compact_overlap` on a manual `dev` run only.
+Choose one command and wait for it to finish before starting another run.
 
 ```bash
 repo=StrayForest/old_sparky
 workflow=platform-tournament-load.yml
 gh workflow run "$workflow" --repo "$repo" --ref dev
+```
+
+For the compact comparison, use this dispatch instead.
+
+```bash
+repo=StrayForest/old_sparky
+workflow=platform-tournament-load.yml
+gh workflow run "$workflow" --repo "$repo" --ref dev -f compact_overlap=true
+```
+
+Find the run for the chosen dispatch.
+
+```bash
 gh run list --repo "$repo" --workflow "$workflow" --event workflow_dispatch \
   --branch dev --limit 5 --json databaseId,headSha,createdAt,url
 ```
 
-Select the exact run from the dispatch or PR checks. Verify its event,
-attempt and head SHA. For a PR, the log's tested SHA identifies the checked
-out merge commit separately from the source head.
+Select the exact run and attempt from the dispatch or PR checks. Verify its
+event, source head SHA and conclusion. For a PR, confirm its number and head
+in `pull_requests`, then record the log's `Tested SHA` separately as the
+checked-out merge commit.
+For a manual comparison, require the intended `dev` SHA in both fields and
+the requested mode in the step summary. Discard mismatched evidence.
 
 ```bash
 repo=StrayForest/old_sparky
 run_id='<exact-run-id>'
-gh run view "$run_id" --repo "$repo" --json event,headSha,attempt,url
-gh run watch "$run_id" --repo "$repo" --exit-status
-gh run view "$run_id" --repo "$repo" --log
+attempt='<exact-attempt>'
+gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt" \
+  --jq '{id,run_attempt,event,head_sha,status,conclusion,html_url,pull_requests:[.pull_requests[] | {number,head_sha:.head.sha,base_sha:.base.sha}]}'
+gh run view "$run_id" --repo "$repo" --attempt "$attempt" --log \
+  | rg -o 'Tested SHA [0-9a-f]{40}$'
 ```
 
 ## Scope and acceptance
@@ -114,7 +135,7 @@ connections and lock waiters. All processes share the runner.
 
 ## Full-wave diagnostics
 
-The full wave reorders existing reads. Each successful lock can advance up
+By default the full wave reorders existing reads. Each successful lock can advance up
 to four detail reads for its own tournament while peer locks remain
 outstanding. Check the same team and member counts as in the later detail
 phase and skip only those validated users there. The first viewer stays
@@ -134,11 +155,22 @@ Require the requested tournament's ready bracket at revision 1 with 64
 distinct teams in seed order, empty member arrays and no matches in the
 compact response. The full response still requires 448 members.
 
-Both replays preserve the original start order and wait at least the original
+With `compact_overlap=true`, the full wave uses the same compact query and
+checks for both `mixed_lock_detail` and its single `mixed_compact_detail`
+replay. Require the summary to say `Compact overlap enabled`. The smoke
+wave, lock POSTs and terminal checks stay unchanged. All 10,000 viewers
+still undergo full roster validation after lock. For N overlapping reads
+(0–76), lifecycle totals therefore include N extra GETs and exclude the N
+compact replays. The default excludes 2N replays. Both modes issue 10,000
+full roster reads and 2N additional requests across these windows before
+retries. N varies with lock completion. Zero overlap gives no comparison.
+
+All replays preserve the original start order and wait at least the original
 gap from the preceding actual launch. A late launch shifts later reads.
-Check launch lag and sampler and GC overlaps across the three windows.
+Check launch lag and sampler and GC overlaps across the measured windows.
 Each replay counts physical requests outside the lifecycle HTTP totals and
-reports p95 decoded response body bytes for successful 200s. Compression
+reports p95 decoded response body bytes for successful 200s. The compact
+comparison also reports this size during lock, excluding POSTs. Compression
 can change bytes on the wire. Failed validation or exhausted retries stop
 the run. Replays extend wall time and may warm caches for later phases.
 
@@ -151,9 +183,11 @@ intervals still include retries. Zero timed pairs provide no API comparison.
 API time ends at response start. The difference from HTTP time also covers
 queueing before middleware, body delivery and driver scheduling. SQL,
 connection hold and workspace stages overlap. Compute paired differences
-before taking percentiles, first mixed minus full control, then full control
-minus compact. The compact replay runs last without lock traffic. These
-measurements cannot establish compact latency during lock contention.
+before taking percentiles. The default compares mixed minus full control,
+then full control minus compact. Only the opt-in run compares compact
+reads during outstanding locks with the same viewers' compact replays.
+Use that within-run comparison to limit runner differences. Cache warming
+and scheduling effects can still affect the result.
 
 ### Profile coverage and resource windows
 
