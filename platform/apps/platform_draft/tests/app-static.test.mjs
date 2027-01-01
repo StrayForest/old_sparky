@@ -31,6 +31,8 @@ test("the shared shell keeps the inline wordmark and labeled site link outside t
   assert.doesNotMatch(header, /<button|<nav|<svg|<img/u);
   assert.match(stylesSource, /\.draft-brand__identity \{[^}]*align-items: baseline/u);
   assert.doesNotMatch(stylesSource, /\.draft-brand\b[^{}]*\{[^}]*display: none/u);
+  assert.match(stylesSource, /\.app-shell\s*\{[^}]*width: min\(1544px, 93vw\)[^}]*margin: 0 auto/u);
+  assert.doesNotMatch(stylesSource, /(?:#app|\.draft-brand)\s*\{[^}]*\s(?:width|margin|margin-inline|padding-inline):/u);
 });
 
 test("setup and lobby select local illustrations by panel shape and preserve their proportions", async () => {

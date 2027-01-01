@@ -53,8 +53,7 @@ h1 { font-size: clamp(26px, 2.25vw, 35px); letter-spacing: -.035em; line-height:
 h2 { font-size: 18px; letter-spacing: -.025em; line-height: 1.25; }
 h2 > svg, .heading button { color: var(--primary); }
 small, .heading > span, .hint, .legend { color: var(--muted); font-size: 13px; font-weight: 500; }
-.app-shell { width: min(100%, 1880px); margin: 0 auto; padding: 18px clamp(12px, 2vw, 28px) 28px; }
-#app { width: min(1544px, 93vw); max-width: 100%; margin: auto; }
+.app-shell { width: min(1544px, 93vw); max-width: 100%; margin: 0 auto; padding-block: 18px 28px; }
 .draft-brand {
   display: flex;
   align-items: center;
@@ -358,7 +357,7 @@ button, .primary-button { justify-content: center; font-weight: 600; }
 }
 @media (max-width: 1050px) {
   :root { --gap: 12px; --pad: 15px; }
-  #app { width: 96vw; }
+  .app-shell { width: 96vw; }
   .tower > div { gap: 9px; padding: 12px; font-size: 19px; }
   .lobby-team > div { padding-block: 7px; }
   .tower .badge { font-size: 28px; }
@@ -387,14 +386,14 @@ button, .primary-button { justify-content: center; font-weight: 600; }
   .clock { width: 130px; }
 }
 @media (max-width: 820px) {
-  .app-shell { padding: 8px 8px 18px; }
-  .draft-brand { min-height: 44px; margin: 0 4px 8px; }
+  .app-shell { padding-block: 8px 18px; }
+  .draft-brand { min-height: 44px; margin-bottom: 8px; }
   .draft-brand__name { font-size: 15px; }
   .draft-brand__section { font-size: 10px; }
 }
 @media (max-width: 650px) {
   :root { --gap: 10px; --pad: 13px; }
-  #app { width: calc(100vw - 24px); }
+  .app-shell { width: calc(100vw - 24px); }
   .titlebar { gap: 12px; margin-bottom: 14px; }
   h1 { font-size: 25px; }
   h2 { font-size: 16px; }

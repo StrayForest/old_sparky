@@ -14,15 +14,19 @@ import styles from "./tournament-workspace.module.css";
 
 type RegistrationState = ReturnType<typeof useTournamentRegistration>;
 
+function hasStageDate(value?: string | null): value is string {
+  return Boolean(value && Number.isFinite(Date.parse(value)));
+}
+
 export function stageDate(value?: string | null, compact = false, end?: string) {
-  if (!value || !Number.isFinite(Date.parse(value))) return t("cup.noDate");
+  if (!hasStageDate(value)) return t("cup.noDate");
   const date = new Date(value);
   const zone = { timeZone: "Europe/Moscow" };
   const day = new Intl.DateTimeFormat("ru-RU", {
     ...zone, day: compact ? "2-digit" : "numeric", month: compact ? "2-digit" : "long"
   });
   const time = new Intl.DateTimeFormat("ru-RU", { ...zone, hour: "2-digit", minute: "2-digit" });
-  const until = end && Number.isFinite(Date.parse(end)) ? new Date(end) : null;
+  const until = hasStageDate(end) ? new Date(end) : null;
   const last = until && day.format(until) !== day.format(date) ? day.format(until) + " " : "";
   return day.format(date) + " " + time.format(date)
     + (until ? "–" + last + time.format(until) : "") + " " + t("cup.zone");
@@ -91,11 +95,13 @@ function RegistrationConfirmation({
           <h2 id="registration-title">{t(leaving ? "cup.leaveTitle" : "cup.joinTitle")}</h2>
           <button type="button" aria-label={t("common.close")} onClick={dismiss}><X size={20} /></button>
         </header>
-        <div><b>{detail.title}</b><span>{stageDate(detail.startsAtIso)}</span></div>
+        <div>
+          <b>{detail.title}</b>
+          {hasStageDate(detail.startsAtIso) && <span>{stageDate(detail.startsAtIso)}</span>}
+        </div>
         <div className={styles.player} aria-busy={profile === undefined}>
           {profile ? <ProfileCard profile={profile} /> : profile === null ? <p role="status">{t("bracket.playerUnavailable")}</p> : null}
         </div>
-        <p>{leaving ? t("cup.leaveInfo") : t("cup.confirmInfo") + " " + stageDate(detail.schedule?.checkInStartsAt, false, detail.schedule?.checkInEndsAt)}</p>
         <footer>
           <button type="button" onClick={dismiss}>{t("common.back")}</button>
           <button type="button" onClick={() => { panel.current?.close(); confirm(); }} className={styles.primary} disabled={profile === undefined}>

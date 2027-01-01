@@ -35,6 +35,8 @@ advertising consent. Session cookies and request protections remain in use.
 The [public Draft tool](../apps/platform_draft/README.md) at `/draft` starts
 with Frost on the left and Rain on the right. Every screen shows the inline
 OLD SPARKY DRAFT wordmark and a «← На Old Sparky» link to the main site.
+The wordmark and return link align with the left and right edges of the
+Draft workspace at every screen size.
 In setup and in the lobby each team panel selects a portrait, square,
 landscape or wide illustration to match its shape. The artwork scales
 proportionally to fill the panel.
@@ -222,7 +224,9 @@ exceptions live in the [security audit](application-security-audit.md).
   GETs. It creates no account, access record, claim, membership or participant
   row; joining remains an authenticated write with its own workflow checks.
 - Registration and withdrawal each open a confirmation dialog with the
-  signed-in player's current card. Only confirmation submits the action.
+  tournament name, start time when scheduled, the signed-in player's current
+  card and action buttons. The participation rules explain Ready Check outside
+  the dialogs. Only confirmation submits the action.
   Where participant reads are allowed, the tournament header shows the first
   five active registrations ordered by creation time and ID. The detail
   and bracket board workspaces supply their IDs and avatar URLs

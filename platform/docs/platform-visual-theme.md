@@ -94,10 +94,13 @@ The separate match view is read-only. “К сетке” restores the previous 
 expanded state. “В сетке” centers the opened match in the same display
 mode. Keep the score between the two team crests. Link each crest
 directly to its roster, show the reserve separately and offer a
-return to the originating match. Keep the rank beside each player, including
-the reserve. Show available roles and hero portraits inline, wrapping them
-below the name on narrow rows. Reuse the [profile card](../apps/platform_web/components/profile/editor/player-card.tsx)
-beside the lineup or above it on narrow screens. Reserve space while reading
+return to the originating match. Align names, ranks, up to three square hero
+portraits and roles in the same columns for starters and reserves. Keep
+Carry and Semi-Carry in the first row, Support and Semi-Support in the
+second. Leave unused positions empty. On narrow screens place portraits
+and roles below the name and rank. Opening the [profile card](../apps/platform_web/components/profile/editor/player-card.tsx)
+hides the lineup's portraits and roles while keeping names and ranks aligned.
+Place the card beside the lineup or above it on narrow screens. Reserve space while reading
 the selected profile and honor reduced motion when revealing it.
 Filtering the directory closes the player card and shows only a
 matching roster. An empty result clears both. On phones, switch between

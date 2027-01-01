@@ -441,6 +441,14 @@ test("authorized player card stays scoped and contains no account email", async 
   await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
   let rosterReads = 0;
   const profiles: string[] = [];
+  const roles = [
+    ["Semi-Support", "Support", "Carry", "Semi-Carry"], ["Carry", "Semi-Carry"], ["Support"],
+    ["Support", "Semi-Carry", "Semi-Support"], ["Semi-Carry"], [], ["Semi-Support", "Support"]
+  ];
+  const pools = [
+    ["Kelvin", "Haze", "Warden", "Ivy"], ["Ivy", "Dynamo", "Viscous"], ["Vindicta", "Seven", "Infernus"],
+    ["Haze", "Kelvin", "Lady Geist"], ["Abrams", "Lash", "Ivy"], ["Dynamo"], ["Ivy", "Haze", "Warden"]
+  ];
   await page.route("**/night-veil-open-5/bracket?*", async (route) => {
     const query = new URL(route.request().url()).searchParams;
     expect(query.get("teams_view")).toBe("full");
@@ -448,10 +456,18 @@ test("authorized player card stays scoped and contains no account email", async 
     rosterReads++;
     const response = await route.fetch();
     const payload = await response.json();
-    for (const member of payload.teams[0].members) {
-      member.roles = member.is_substitute ? ["Support"] : ["Carry", "Semi-Carry"];
-      member.heroes = member.is_substitute ? ["Ivy"] : ["Kelvin", "Haze", "Vindicta"];
+    for (const [index, member] of payload.teams[0].members.entries()) {
+      member.roles = roles[index];
+      member.heroes = pools[index];
+      member.avatar_url = `/assets/heroes/${pools[index][0]}.png`;
+      if (index === 3) Object.assign(member, { handle: "LongPlayerNameWithoutSpaces", rank: "Ascendant", subrank: 6 });
     }
+    await route.fulfill({ response, json: payload });
+  });
+  await page.route("**/night-veil-open-5/profiles/u_shadow", async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    payload.deadlock_profile.roles = roles[0];
     await route.fulfill({ response, json: payload });
   });
   page.on("request", (request) => {
@@ -466,12 +482,49 @@ test("authorized player card stays scoped and contains no account email", async 
   const squad = page.locator(".bracket-squad");
   const captain = squad.getByRole("button", { name: /ShadowHawk/ });
   const bench = squad.getByRole("button", { name: /Comet/ });
-  await expect(captain.locator(".roster-role")).toHaveText(["Carry", "Semi-Carry"]);
+  await expect(captain.locator(".roster-role")).toHaveText(["Carry", "Semi-Carry", "Support", "Semi-Support"]);
   await expect(captain.locator(".roster-gameplay img")).toHaveCount(3);
   await expect(captain).toContainText("Oracle V");
-  await expect(bench.locator(".roster-role")).toHaveText("Support");
+  await expect(bench.locator(".roster-role")).toHaveText(["Support", "Semi-Support"]);
   await expect(bench.getByRole("img", { name: "Ivy" })).toBeVisible();
   await expect(bench).toContainText("Oracle IV");
+  const rows = squad.locator("button[aria-expanded]");
+  const longRank = rows.nth(3).locator(".roster-rank");
+  await expect(longRank).toHaveText("Ascendant VI");
+  const rankFits = () => longRank.evaluate((node) => node.scrollWidth <= node.clientWidth + 1);
+  expect(await rankFits()).toBe(true);
+  const columns = () => rows.evaluateAll((items) => items.map((item) => {
+    const row = item.getBoundingClientRect();
+    const rank = item.querySelector(".roster-rank")!.getBoundingClientRect();
+    const name = item.querySelector(".roster-person")!.getBoundingClientRect();
+    return [name.left - row.left, rank.left - row.left, row.height];
+  }));
+  const closed = await columns();
+  expect(closed).toHaveLength(7);
+  expect(closed.every(([name, rank, height]) => name === closed[0][0] && rank === closed[0][1] && height === closed[0][2])).toBe(true);
+  const cells = await rows.evaluateAll((items) => items.map((item) => {
+    const row = item.getBoundingClientRect();
+    const slots = Array.from(item.querySelectorAll(".roster-roles > span"), (slot) => {
+      const box = slot.getBoundingClientRect();
+      return { role: slot.textContent, x: box.left - row.left, y: box.top - row.top };
+    });
+    const hero = item.querySelector(".roster-heroes img")!.getBoundingClientRect();
+    return { slots, hero: [hero.left - row.left, hero.width, hero.height], overflow: item.scrollWidth - item.clientWidth };
+  }));
+  const [carry, semi, support, secondary] = cells[0].slots;
+  expect([support.x, secondary.x, carry.y, support.y]).toEqual([carry.x, semi.x, semi.y, secondary.y]);
+  expect(carry.x).toBeLessThan(semi.x);
+  expect(carry.y).toBeLessThan(support.y);
+  expect(cells[0].hero[1]).toBeCloseTo(cells[0].hero[2], 0);
+  for (const [index, cell] of cells.entries()) {
+    expect(cell.overflow).toBeLessThanOrEqual(1);
+    expect(cell.hero).toEqual(cells[0].hero);
+    expect(cell.slots).toEqual(cells[0].slots.map((slot) => ({
+      ...slot, role: roles[index].includes(slot.role!) ? slot.role : ""
+    })));
+  }
+  const panel = page.locator(".bracket-team-layout > section");
+  await panel.screenshot({ scale: "css", path: testInfo.outputPath("roster-closed.png") });
   expect(rosterReads).toBe(1);
   expect(profiles).toEqual([]);
   if (!testInfo.project.use.hasTouch) {
@@ -484,6 +537,13 @@ test("authorized player card stays scoped and contains no account email", async 
   expect(profiles).toEqual(["/api/v1/tournaments/night-veil-open-5/profiles/u_shadow"]);
   await expect(page.locator(".roster-player .profile-card")).toBeInViewport({ ratio: 0.8 });
   await expect(page.locator(".roster-player .profile-card")).not.toContainText("@example.test");
+  await expect(squad.locator(".profile-card-roles span")).toHaveText(await captain.locator(".roster-role").allTextContents());
+  expect(await rankFits()).toBe(true);
+  await expect(squad.locator(".roster-gameplay img:visible, .roster-role:visible")).toHaveCount(0);
+  const opened = await columns();
+  expect(opened.map((row) => row.slice(0, 2))).toEqual(closed.map((row) => row.slice(0, 2)));
+  if (await panel.evaluate((node) => node.clientWidth > 550)) expect(opened).toEqual(closed);
+  await panel.screenshot({ scale: "css", animations: "disabled", path: testInfo.outputPath("roster-open.png") });
   await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-player.png") });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.route("**/night-veil-open-5/profiles/u_comet", (route) => route.fulfill({ json: {
@@ -495,6 +555,11 @@ test("authorized player card stays scoped and contains no account email", async 
   await expect(reserve.locator(".profile-card-name a")).toHaveText("Comet");
   await expect(reserve).toBeInViewport({ ratio: 0.8 });
   await expect(reserve).not.toContainText("concealed");
+  await bench.locator(":scope > svg:last-child").click();
+  await expect(squad.locator(".roster-player")).toHaveCount(0);
+  await expect(bench.locator(".roster-heroes")).toBeVisible();
+  expect(await columns()).toEqual(closed);
+  expect(rosterReads).toBe(1);
 });
 
 test("keyboard selection cancels another row's pending hover without aborting the focused profile", async ({ page }) => {

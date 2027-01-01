@@ -4960,6 +4960,14 @@ test("auth buttons remain disabled while one delayed mutation is in flight", asy
   expect(csrfTokenRequests).toEqual([]);
 });
 
+async function expectTournamentConfirmation(dialog: Locator) {
+  await expect(dialog.locator(".profile-card-name")).toContainText("lisalexy");
+  await expect(dialog).toContainText("Night Veil Open #5");
+  await expect(dialog).toContainText("7 июня 20:30 МСК");
+  await expect(dialog.locator("section > p")).toHaveCount(0);
+  await expect(dialog).not.toContainText(/По расписанию|Без подтверждения|Место освободится|Повторно подать заявку/);
+}
+
 for (const empty of [true, false]) {
   test(empty ? "empty registration preview grows on join" : "withdrawal promotes the sixth active registration", async ({ page }, testInfo) => {
     const url = "http://127.0.0.1:3100";
@@ -4997,7 +5005,8 @@ for (const empty of [true, false]) {
       await page.screenshot({ scale: "css", path: testInfo.outputPath("avatar-preview.png") });
       const leave = page.locator("#stage-detail").getByRole("button", { name: "Отменить регистрацию" });
       await leave.click();
-      await expect(dialog.locator(".profile-card-name")).toContainText("lisalexy");
+      await expectTournamentConfirmation(dialog);
+      await page.screenshot({ scale: "css", path: testInfo.outputPath("withdrawal-dialog.png") });
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
       await expect(leave).toBeFocused();
@@ -5109,7 +5118,7 @@ test("registration and check-in actions work before teams are formed", async ({ 
   await page.getByRole("button", { name: "Зарегистрироваться" }).click();
   const dialog = page.getByRole("dialog", { name: "Регистрация на турнир" });
   await expect(dialog.getByRole("heading")).toBeVisible();
-  await expect(dialog.locator(".profile-card-name")).toContainText("lisalexy");
+  await expectTournamentConfirmation(dialog);
   await expect(dialog.locator(".profile-card-heroes span")).toHaveCount(3);
   await expect(dialog).not.toContainText("@example.com");
   expect(await dialog.evaluate((node) => node.matches(":modal") && node.contains(document.activeElement))).toBe(true);
@@ -5188,6 +5197,7 @@ test("tournament detail aligns its sections and keeps match formats with the bra
   await tabs.getByRole("tab", { name: "Обзор" }).press("End");
   await expect(panel).toHaveAccessibleName("Правила");
   await expect(panel.getByRole("heading", { level: 3 })).toHaveCount(4);
+  await expect(panel).toContainText("Подтвердите участие на этой странице.");
   await expect(panel).toContainText("До полуфинала — BO3, полуфинал — BO3, финал — BO3");
   await page.goBack();
   await expect(panel).toHaveAccessibleName("Обзор");

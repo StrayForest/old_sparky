@@ -1,4 +1,4 @@
-import { Bolt, ChevronLeft, ChevronRight, Crown, GitFork, Search, Eye, Feather, Flame, Gem, Shield, Star, Sun, Triangle, UserRound, Users } from "lucide-react";
+import { ArrowRightLeft, Bolt, ChevronLeft, ChevronRight, Crown, GitFork, Search, Eye, Feather, Flame, Gem, Shield, Star, Sun, Triangle, UserRound, Users } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useI18n } from "@/components/i18n-provider";
@@ -14,14 +14,17 @@ import type { Bracket, Team, TeamMember } from "@/lib/types";
 const symbols = [Bolt, Sun, Flame, Triangle, Eye, Feather, Gem, Crown, Shield, Star];
 
 function MemberGameplay({ member }: { member: TeamMember }) {
-  const roles = roleOptions.filter((role) => member.roles?.includes(role));
-  if (!roles.length && !member.heroes?.length) return null;
+  if (!member.roles?.length && !member.heroes?.length) return null;
   return <span className="roster-gameplay">
-    {roles.map((role) => <span className="roster-role" key={role} title={role}>
-      <RoleIcon role={role} size={15} />{role}
-    </span>)}
-    {member.heroes?.map((hero) => <DeadlockHeroImage key={hero} heroName={hero}
-      alt={hero} title={hero} width={30} height={30} />)}
+    <span className="roster-heroes">
+      {member.heroes?.slice(0, 3).map((hero) => <DeadlockHeroImage key={hero} heroName={hero}
+        alt={hero} title={hero} width={39} height={39} />)}
+    </span>
+    <span className="roster-roles">
+      {roleOptions.map((role) => member.roles?.includes(role)
+        ? <span className="roster-role" key={role}><RoleIcon role={role} size={14} />{role}</span>
+        : <span aria-hidden="true" key={role} />)}
+    </span>
   </span>;
 }
 
@@ -180,16 +183,20 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
                         if (member.userId === userId) card.close();
                         else card.open(member.userId);
                       }}>
-                      {member.avatarUrl
-                        ? <CspImage alt="" width={32} height={32} src={member.avatarUrl} /> : <UserRound size={32} />}
-                      <span className="roster-name">{member.handle}{selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>
-                      {member.isCaptain && <Crown size={16} aria-label={t("bracket.captain")} />}
-                      <MemberGameplay member={member} />
-                      {member.rank && <small><CspImage alt="" width={28} height={28}
+                      <span className="roster-person">
+                        {member.avatarUrl
+                          ? <CspImage alt="" width={38} height={38} src={member.avatarUrl} /> : <UserRound size={38} />}
+                        {member.isCaptain && <Crown size={18} aria-label={t("bracket.captain")} />}
+                        {member.isSubstitute && <ArrowRightLeft size={18} aria-hidden="true" />}
+                        <span className="roster-name" title={member.handle}>{member.handle}</span>
+                        {selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}
+                      </span>
+                      {member.rank && <small className="roster-rank"><CspImage alt="" width={31} height={31}
                         src={deadlockRankIconPath(member.rank)}
                         onError={(event) => { event.currentTarget.src = deadlockRankPlaceholderPath; }} />
                         {member.rank} {member.subrank}</small>}
-                      {member.userId === userId ? <ChevronLeft size={16} /> : <ChevronRight size={16} />}
+                      <MemberGameplay member={member} />
+                      {member.userId === userId ? <ChevronLeft size={17} /> : <ChevronRight size={17} />}
                     </button>)}
                   </div>;
                 })}
