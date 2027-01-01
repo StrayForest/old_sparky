@@ -51,6 +51,27 @@ for (const membership of ["disqualified", "withdrawn", "eliminated", "reserve", 
   });
 }
 
+test("the four-team bracket fits around the center of the play area", async ({ page }) => {
+  await page.goto("/tournaments/bracket-manager-smoke/bracket");
+  const shell = page.getByTestId("bracket-shell");
+  await expect(shell).toHaveAttribute("data-measured", "true");
+  await expect(shell.getByTestId("bracket-match")).toHaveCount(3);
+  const offset = () => shell.evaluate((el) => {
+    const cards = Array.from(el.querySelectorAll('[data-testid="bracket-match"]'), (card) => card.getBoundingClientRect());
+    const bounds = el.getBoundingClientRect();
+    const top = el.querySelector(".bracket-heads")!.getBoundingClientRect().bottom;
+    const bottom = bounds.top + el.clientTop + el.clientHeight;
+    return Math.max(
+      Math.abs(Math.min(...cards.map((card) => card.left)) + Math.max(...cards.map((card) => card.right))
+        - 2 * (bounds.left + el.clientLeft) - el.clientWidth),
+      Math.abs(Math.min(...cards.map((card) => card.top)) + Math.max(...cards.map((card) => card.bottom)) - top - bottom)
+    ) / 2;
+  });
+  await expect.poll(offset).toBeLessThanOrEqual(1);
+  await page.getByRole("button", { name: "Отдалить" }).click();
+  await expect.poll(offset).toBeLessThanOrEqual(1);
+});
+
 test.describe("server-rendered manager bracket", () => {
   test.use({ javaScriptEnabled: false });
 
@@ -350,6 +371,7 @@ test("inline editors apply a round, a match override and intermediate series poi
   const card = cards.first();
   const schedule = page.getByTestId("bracket-schedule-mode");
   await schedule.click();
+  await expect(page.locator(".bracket-workline")).toHaveCount(0);
   await expect(page.locator(".bracket-round .bracket-pencil")).toHaveCount(2);
   await page.locator(".bracket-round .bracket-pencil").first().click();
   await page.getByLabel("Дата раунда 1").fill("2099-07-26");
@@ -369,6 +391,7 @@ test("inline editors apply a round, a match override and intermediate series poi
   await expect(page.locator(".bracket-pencil")).toHaveCount(0);
   const score = page.getByTestId("bracket-score-mode");
   await score.click();
+  await expect(page.locator(".bracket-workline")).toHaveCount(0);
   await card.locator(".bracket-pencil").click();
   await card.getByRole("spinbutton").first().fill("3");
   await expect(card.locator(".bracket-accept")).toBeDisabled();
@@ -403,6 +426,7 @@ test("match is read-only and emblems navigate to a searchable roster", async ({ 
   await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-match.png") });
   await spotlight.getByRole("button", { name: "Состав команды Aqua Wardens" }).click();
   await expect(page.getByText("Замена", { exact: true })).toBeVisible();
+  await expect(page.locator(".roster-gameplay")).toHaveCount(0);
   if (await page.locator(".all-teams").isVisible()) await page.locator(".all-teams").click();
   await page.getByLabel("Название команды").fill("Neon");
   await page.locator(".bracket-team-list button").click();
@@ -415,10 +439,49 @@ test("match is read-only and emblems navigate to a searchable roster", async ({ 
 
 test("authorized player card stays scoped and contains no account email", async ({ page }, testInfo) => {
   await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
+  let rosterReads = 0;
+  const profiles: string[] = [];
+  await page.route("**/night-veil-open-5/bracket?*", async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get("teams_view")).toBe("full");
+    expect(query.get("team_id")).toBe("2");
+    rosterReads++;
+    const response = await route.fetch();
+    const payload = await response.json();
+    for (const member of payload.teams[0].members) {
+      member.roles = member.is_substitute ? ["Support"] : ["Carry", "Semi-Carry"];
+      member.heroes = member.is_substitute ? ["Ivy"] : ["Kelvin", "Haze", "Vindicta"];
+    }
+    await route.fulfill({ response, json: payload });
+  });
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/v1/tournaments/night-veil-open-5/profiles/")) profiles.push(path);
+  });
   await page.goto("/tournaments/night-veil-open-5/bracket");
-  await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
-  await page.locator(".bracket-squad").getByRole("button", { name: /ShadowHawk/ }).click();
+  const teamButton = page.getByRole("button", { name: "Состав команды Neon Revenants" });
+  await expect(teamButton).toBeEnabled();
+  if (testInfo.project.name === "wide-1300") await teamButton.press("Enter");
+  else await teamButton.click();
+  const squad = page.locator(".bracket-squad");
+  const captain = squad.getByRole("button", { name: /ShadowHawk/ });
+  const bench = squad.getByRole("button", { name: /Comet/ });
+  await expect(captain.locator(".roster-role")).toHaveText(["Carry", "Semi-Carry"]);
+  await expect(captain.locator(".roster-gameplay img")).toHaveCount(3);
+  await expect(captain).toContainText("Oracle V");
+  await expect(bench.locator(".roster-role")).toHaveText("Support");
+  await expect(bench.getByRole("img", { name: "Ivy" })).toBeVisible();
+  await expect(bench).toContainText("Oracle IV");
+  expect(rosterReads).toBe(1);
+  expect(profiles).toEqual([]);
+  if (!testInfo.project.use.hasTouch) {
+    if (testInfo.project.name === "wide-1300") await captain.focus();
+    else await captain.hover();
+    await expect.poll(() => profiles).toEqual(["/api/v1/tournaments/night-veil-open-5/profiles/u_shadow"]);
+  }
+  await captain.click();
   await expect(page.getByTestId("gameplay-frozen")).toBeVisible();
+  expect(profiles).toEqual(["/api/v1/tournaments/night-veil-open-5/profiles/u_shadow"]);
   await expect(page.locator(".roster-player .profile-card")).toBeInViewport({ ratio: 0.8 });
   await expect(page.locator(".roster-player .profile-card")).not.toContainText("@example.test");
   await page.screenshot({ scale: "css", fullPage: true, path: testInfo.outputPath("inline-player.png") });

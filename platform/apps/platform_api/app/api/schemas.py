@@ -1364,6 +1364,8 @@ class TournamentBracketTeamMemberResponse(BaseModel):
     subrank: int | None = None
     is_captain: bool = False
     is_substitute: bool = False
+    roles: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    heroes: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TournamentBracketTeamResponse(BaseModel):

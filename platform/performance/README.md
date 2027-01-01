@@ -62,6 +62,15 @@ starts up to four serial reads after each successful lock while other lock
 responses are outstanding. Compare read counts, percentiles and the duration
 of the lock wave together. The overlap window varies with lock completion.
 
+The [next isolated run](https://github.com/StrayForest/old_sparky/actions/runs/53147826050/attempts/1)
+in `westcentralus` recorded 76 overlapping detail GETs at about 250 ms p95.
+Driver loop lag p95 rose from about 0.7 to 58 ms and the longest observed
+driver collection from 9 to 237 ms. Different runners, sample sizes and
+overlap windows prevent attributing the difference to admission.
+Use the [matched post-lock control](../docs/isolated-tournament-load.md#full-wave-diagnostics)
+to compare individual reads on one VM. Inspect paired API, SQL, HTTP and
+validation durations, launch lag and cache warming before drawing conclusions.
+
 The same run exercised 20 rollback-only locks in batches of 1, 5, 10 and 20.
 Service time through flush at p95 was 277.08, 248.97, 698.52 and 2,113.07 ms
 respectively. Total elapsed time including setup and verification was 2.324,

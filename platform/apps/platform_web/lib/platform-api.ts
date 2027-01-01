@@ -33,6 +33,7 @@ import type {
   PlatformTournamentDeadlockAutoAssignmentState,
   PlatformTournamentDeadlockReadyCheckState,
   PlatformTournamentDeadlockReadyVote,
+  PlatformTournamentInvite,
   PlatformStatsOverview,
   PlatformStatsRankBucket,
   PlatformTournamentScopedProfile,
@@ -122,6 +123,8 @@ type SsrWorkspaceDiagnostics = {
 
 type ApiTeamMember = {
   user_id: string;
+  roles?: string[] | null;
+  heroes?: string[] | null;
   handle?: string | null;
   display_name?: string | null;
   avatar_url?: string | null;
@@ -1340,6 +1343,17 @@ export async function suggestTournamentInviteCode(): Promise<TournamentInviteCod
   return platformApiRequest<TournamentInviteCodeAvailability>("/tournaments/invites/suggest-code");
 }
 
+export async function getOrganizerInvite(slug: string, tournamentId: string, signal: AbortSignal) {
+  const invites = await platformApiRequest<PlatformTournamentInvite[]>(
+    `/tournaments/${encodeURIComponent(slug)}/invites`, { signal }
+  );
+  // The organizer endpoint returns newest first. Keep management metadata out of the workspace.
+  const invite = invites.find((item) => item.tournament_id === tournamentId && item.is_active
+    && !item.revoked_at && (item.expires_at === null || Date.parse(item.expires_at) > Date.now())
+    && tournamentInviteCodePattern.test(item.code));
+  return invite ? { code: invite.code, expiresAt: invite.expires_at } : null;
+}
+
 export async function checkTournamentInviteCode(code: string): Promise<TournamentInviteCodeAvailability> {
   return platformApiRequest<TournamentInviteCodeAvailability>(
     `/tournaments/invites/code-status?code=${encodeURIComponent(code)}`
@@ -1840,6 +1854,8 @@ function mapTeam(item: ApiTeam): Team {
 function mapTeamMember(item: ApiTeamMember): TeamMember {
   return {
     userId: item.user_id,
+    roles: item.roles ?? undefined,
+    heroes: item.heroes ?? undefined,
     handle: item.handle ?? item.display_name ?? "Игрок",
     avatarUrl: item.avatar_url ?? null,
     rank: item.rank ?? null,

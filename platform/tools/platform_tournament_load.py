@@ -6,6 +6,7 @@ import asyncio
 from bisect import bisect_right
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager, ExitStack, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import gc
@@ -228,9 +229,12 @@ def require_complete(shape: Shape, observed: dict[str, int], report: dict) -> No
 
 @contextmanager
 def service(role: str, *args: str, stderr=None):
+    env = {**os.environ, "PLATFORM_RUNTIME_SERVICE": role}
+    if role == "api":
+        env["PLATFORM_HOSTED_DETAIL_TIMINGS"] = "1"
     child = subprocess.Popen(
         [sys.executable, "-B", "-m", *args],
-        env={**os.environ, "PLATFORM_RUNTIME_SERVICE": role},
+        env=env,
         start_new_session=True,
         stderr=stderr,
     )
@@ -566,7 +570,7 @@ class CpuWindows:
         return ", ".join(parts)
 
     @contextmanager
-    def window(self, name, diagnostics, *, step=None):
+    def window(self, name, diagnostics, *, step=None, reads=None):
         from tools.platform_production_qa import percentile
 
         loop = asyncio.get_running_loop()
@@ -630,6 +634,12 @@ class CpuWindows:
                     f" launch delays overlapping sampler/loop GC {overlaps(samplers, launches)}/"
                     f"{overlaps(pauses, launches)} of {len(launches)} positive."
                 )
+            if reads is not None:
+                spans = [(read.start, read.end) for read in reads if read.end]
+                overlap += (
+                    f" Validated detail reads overlapping sampler/loop GC {overlaps(samplers, spans)}/"
+                    f"{overlaps(pauses, spans)} of {len(spans)}."
+                )
             diagnostics.append(
                 f"{name} window {end - start:.2f}s. Driver CPU {used:.3f}s, "
                 f"loop lag p95/max ms {delay} (n={len(lag)}). "
@@ -652,6 +662,48 @@ def latency_summary(samples: list[float]) -> str:
         return "unavailable"
     values = (sum(samples) / len(samples), *(percentile(samples, p) for p in (50, 90, 95, 99)), max(samples))
     return "/".join(f"{value:.2f}" for value in values)
+
+
+@dataclass
+class DetailRead:
+    item: dict = field(repr=False)
+    start: float = 0
+    end: float = 0
+    attempts: int = 0
+    http_ms: float = 0
+    api: tuple = ()
+
+    def response(self, elapsed, header):
+        self.http_ms = elapsed * 1000
+        # Retain no request identifiers, raw headers or unbounded values.
+        if self.attempts == 1 and header and re.fullmatch(r"[0-9]{1,9}(?:,[0-9]{1,9}){8}", header):
+            *times, count = map(int, header.split(","))
+            self.api = (*(t / 1000 for t in times), count)
+
+    @property
+    def duration(self):
+        return 1000 * (self.end - self.start)
+
+
+def detail_comparison(mixed, controls):
+    from tools.platform_production_qa import percentile
+
+    paired = [(a, b) for a, b in zip(mixed, controls, strict=True) if a.api and b.api]
+    parts = [
+        f"Single-attempt detail pairs with API timings {len(paired)}/{len(mixed)}.",
+        "p95 ms for HTTP / API through headers / checkout / hold / SQL / auth / base / bracket / serialization "
+        "/ SQL count / HTTP minus API / validation after HTTP.",
+    ]
+    for label, reads in zip(("mixed", "control"), zip(*paired, strict=True), strict=False):
+        values = [(r.http_ms, *r.api, r.http_ms - r.api[0], r.duration - r.http_ms) for r in reads]
+        parts.append(f"{label} " + "/".join(
+            f"{percentile(list(column), 95):.2f}" for column in zip(*values, strict=True)
+        ) + ".")
+    if paired:
+        parts.append("Paired mixed minus control validated ms " + latency_summary([
+            a.duration - b.duration for a, b in paired
+        ]) + ".")
+    return " ".join(parts)
 
 
 async def compare_guards(tournament_ids, diagnostics, *, after_lock):
@@ -1058,21 +1110,29 @@ class BracketStep:
 
 def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     import httpx
-    from tools.platform_production_qa import ProductionQa
+    from tools.platform_production_qa import HttpMetricsRecorder, ProductionQa
 
     failures = TransportFailures()
     pending_scores = set()
     step = None
     cpu = CpuWindows()
+    current_detail = ContextVar("current_detail", default=None)
+    mixed = []
+    replay_read = None
 
     class HostedClient(httpx.AsyncClient):
         async def request(self, *args, **kwargs):
             phase_failures = failures
             started = time.monotonic()
+            detail = current_detail.get()
+            if detail is not None:
+                detail.attempts += 1
             if step is not None:
                 step.attempts += 1
             try:
                 response = await super().request(*args, **kwargs)
+                if detail is not None and response.status_code == 200:
+                    detail.response(time.monotonic() - started, response.headers.get("x-platform-detail-us"))
                 if step is not None and response.status_code != 200:
                     step.errors += 1
                 return response
@@ -1086,11 +1146,21 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
         score_client = None
         diagnostics = []
 
+        async def measured_detail(self, read, operation):
+            token = current_detail.set(read)
+            try:
+                read.start = time.monotonic()
+                await operation(read.item, expected_team_count=shape.teams)
+                read.end = time.monotonic()
+            finally:
+                current_detail.reset(token)
+
         async def lifecycle_lock_wave(self, tournaments, lock, bounded_map, read_detail, tournament_users):
+            nonlocal replay_read
             if shape != FULL:
                 return await super().lifecycle_lock_wave(tournaments, lock, bounded_map, read_detail, tournament_users)
             remaining = len(tournaments)
-            post_durations, durations, checked = [], [], set()
+            post_durations, checked = [], set()
 
             async def lock_then_read(tournament):
                 nonlocal remaining
@@ -1103,11 +1173,9 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     for user in tournament_users[tournament["slug"]][1:5]:
                         if not remaining:
                             break
-                        begin = time.monotonic()
-                        await read_detail(
-                            {"tournament": tournament, "user": user}, expected_team_count=shape.teams,
-                        )
-                        durations.append((time.monotonic() - begin) * 1000)
+                        read = DetailRead({"tournament": tournament, "user": user})
+                        mixed.append(read)
+                        await self.measured_detail(read, read_detail)
                         checked.add(user["id"])
                 return result
 
@@ -1120,9 +1188,54 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             self.diagnostics.append(
                 f"Lock POSTs {len(post_durations)}, interval ms {latency_summary(post_durations)}. "
                 f"Detail reads started while other lock responses were outstanding: {len(checked)}. "
-                f"Validated-read interval ms {latency_summary(durations)}."
+                f"Validated-read interval ms {latency_summary([read.duration for read in mixed])}."
             )
+            if mixed and all(row["payload"].get("status") == "locked" for row in results):
+                replay_read = read_detail
             return results, checked
+
+        async def replay_details(self):
+            nonlocal replay_read, failures
+            if replay_read is None:
+                return
+            operation, replay_read = replay_read, None
+            original, self.http_metrics = self.http_metrics, HttpMetricsRecorder()
+            failures = TransportFailures()
+            controls = []
+            started = time.monotonic()
+            complete = False
+            try:
+                # All lock POSTs and their real GETs have drained. Keep the
+                # same validation, transport and retries outside all counters.
+                with self.phase("mixed_control_detail"), cpu.window(
+                    "mixed_control_detail", self.diagnostics, reads=controls,
+                ):
+                    async with asyncio.TaskGroup() as group:
+                        for index, read in enumerate(mixed):
+                            if index:
+                                gap = read.start - mixed[index - 1].start
+                                await asyncio.sleep(max(0, controls[-1].start + gap - time.monotonic()))
+                            control = DetailRead(read.item)
+                            controls.append(control)
+                            group.create_task(self.measured_detail(control, operation))
+                            await asyncio.sleep(0)
+                complete = True
+                delays = [
+                    1000 * ((b.start - controls[0].start) - (a.start - mixed[0].start))
+                    for a, b in zip(mixed, controls, strict=True)
+                ]
+                self.diagnostics.append(
+                    f"Matched post-lock control {len(controls)} validated, launch lag ms {latency_summary(delays)}. "
+                    f"Validated-read interval ms {latency_summary([read.duration for read in controls])}. "
+                    + detail_comparison(mixed, controls)
+                )
+            finally:
+                mixed.clear()
+                metrics, self.http_metrics = self.http_metrics, original
+                emit(phase_row(
+                    "mixed_control_detail (outside totals)", time.monotonic() - started,
+                    metrics.summary(), complete, transport=failures.summary(),
+                ))
 
         async def lifecycle_initial_reads(self, items, read, bounded_map):
             if shape != FULL:
@@ -1253,7 +1366,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                         "mass_join", "assignment_publish", "assignment_lock",
                         "post_assignment_detail_read", "completed_state_read_storm",
                     }):
-                        with cpu.window(name, self.diagnostics):
+                        with cpu.window(name, self.diagnostics, reads=mixed if name == "assignment_lock" else None):
                             return await operation()
                     return await operation()
                 except Exception:
@@ -1264,7 +1377,7 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     raise
 
             try:
-                return await super().run_lifecycle_phase(name, run_wave)
+                result = await super().run_lifecycle_phase(name, run_wave)
             finally:
                 phase = self.lifecycle_phase_metrics.get(name)
                 http = phase["http"] if phase else self.http_metrics.summary(phases={name})
@@ -1277,6 +1390,9 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     status = safe_status(diagnostics[0].get("status")) if diagnostics else 0
                     reason = safe_error_class("unexpected_status", status=status) if status else "incomplete"
                     emit(f"\nFailed phase {name}, {reason}, unexpected HTTP status {status or 'unavailable'}")
+            if name == "assignment_lock":
+                await self.replay_details()
+            return result
 
         async def cleanup_targeted(self):
             try:

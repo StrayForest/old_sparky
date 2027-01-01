@@ -2,7 +2,7 @@
 
 - Status: Active runbook
 - Owner: Platform maintainers
-- Last reviewed: 2026-12-27
+- Last reviewed: 2027-01-01
 
 Use the [hosted workflow](../../.github/workflows/platform-tournament-load.yml)
 to exercise the [tournament lifecycle](operations-runbook.md) on a fresh
@@ -123,6 +123,27 @@ these reads. Use the separate lock POST intervals for client lock latency.
 The API lock sample excludes the detail reads. The separate read
 intervals show overlap with outstanding client calls. They cannot establish
 simultaneous SQL execution.
+
+After all lock POSTs and their reads drain, `mixed_control_detail` repeats
+each validated `mixed_lock_detail` GET once with the same viewer, tournament,
+client, retry policy and roster checks. The control preserves start order
+and waits at least the original gap from the preceding actual launch.
+A late launch shifts later reads. Check launch lag and the sampler and GC
+overlaps alongside both windows. The control row counts its own physical
+requests outside the lifecycle HTTP totals. It can extend wall time and
+warm the next phase. Failed validation or exhausted retries stop the run.
+
+For these two markers only, the disposable test API returns numeric timings
+on successful workspace GETs. Response headers bind timings to each read
+without recording a correlation ID. Compare the paired sample size with
+the number of validated reads. A retry or missing or invalid timing on
+either side excludes that pair from the timing comparison. The validated
+intervals still include retries. Zero timed pairs provide no API comparison.
+API time ends at response start. The difference from HTTP time also covers
+queueing before middleware, body delivery and driver scheduling. SQL,
+connection hold and workspace stages overlap. The paired difference uses
+each mixed duration minus its control before taking percentiles. The
+control always runs second and can benefit from warmed caches.
 
 ### Profile coverage and resource windows
 

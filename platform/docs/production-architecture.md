@@ -198,8 +198,8 @@ then returns it with `Cache-Control: private, no-store` and no ETag. Terminal ca
 The board replaces the graph and clears its GET validator only at the next revision for the same tournament.
 A legacy response, invalid graph or conflict triggers one summary GET. The board ignores stale reads and never resubmits an edit.
 
-Only `detail` and `bracket` workspace queries include Ready Check data. Authenticated workspace and conditional reads join the active viewer's unique
-roster slot. The team key and substitute flag belong to the viewer's response and ETag. The shared bracket contains neither viewer field.
+Only `detail` and `bracket` include Ready Check data. Authenticated workspace preflight uses `json_array_length` for the eligible count, leaving player IDs in PostgreSQL.
+Authenticated workspace and conditional reads join the viewer's unique slot. The response and ETag include their team key and substitute flag. The shared bracket contains neither.
 
 The site requests `workspace_view=detail&teams_view=summary`. After registration closes, it reads ordered team columns without matches or roster members.
 The default detail view retains full rosters for existing clients. The two representations use distinct validators. Both `detail` and `bracket_board`
@@ -212,14 +212,13 @@ Only user IDs and ready avatar URLs leave the projection. Media resolution uses 
 contains at most five entries. Conditional reads follow the workspace version, so an avatar-only change may require an unconditional read.
 
 The team directory requests `GET /api/v1/tournaments/{slug}/bracket?teams_view=full&team_id={team_key}`.
-The existing bracket authorization and invite checks run before the team-specific ETag comparison. A selected roster uses only the tournament's team key and
-matching slot rows. Rank and role come from the roster, names and media from live profiles. This response omits matches and the global seed is null.
-An unknown key returns an empty team list. The selected roster and compact detail bypass full-graph cache entries and recheck the tournament version
-before returning their projections. Profile cards remain separate authenticated reads and never use invite codes. The registration dialog loads the signed-in
-player's identity and gameplay concurrently and prewarms the CSRF token. Tournament creation starts the same single-flight token read alongside the
-final invite check after local validation. A known conflict blocks submission. The authenticated create request still enforces code uniqueness when the
-availability check is unavailable. The [browser measurements](../performance/README.md#tournament-request-and-rendering-diagnostic)
-separate visible feedback from mutation completion and navigation.
+The selected team has no matches or global seed. Unknown keys return no teams. Rank, captain and reserve flags come from roster slots, names and media from live profiles.
+After bracket and invite checks, current session roles and membership authorize roles and heroes only for active players, the organizer and admins. The member
+query joins the card's source round and yes vote, falling back to live gameplay. Shared graphs and bearer access alone never include these fields.
+Signed-in ETags hash the authorized selection including live values. Selected rosters and compact detail bypass full-graph caches and recheck tournament version.
+Profile cards require separate authentication. Registration loads identity and gameplay concurrently and prewarms CSRF. After local validation, creation starts the
+same single-flight token read alongside the final invite check. Known conflicts block submission. Creation enforces uniqueness even if that check is unavailable.
+The [browser measurements](../performance/README.md#tournament-request-and-rendering-diagnostic) separate feedback from completion and navigation.
 
 After a match mutation the API refreshes the catalog card. The next authorized viewer read builds only the requested bracket summary, full
 bracket or detail projection for that revision. Cold summary requests select ordered match and team columns without loading match or team ORM entities,

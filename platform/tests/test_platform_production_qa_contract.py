@@ -846,6 +846,7 @@ class ProductionQaContractTests(unittest.TestCase):
 
                 self.assertIn('"--keep-alive", "5"', inspect.getsource(hosted_load.run))
                 asyncio.run(self._check_hosted_http(adapter))
+                asyncio.run(self._check_detail_headers())
                 asyncio.run(self._check_hosted_steps(adapter))
                 asyncio.run(self._check_hosted_guards(adapter))
 
@@ -1038,6 +1039,48 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertIn("API unavailable", cpu.summary(2, 4))
         self.assertIn("cores unavailable", cpu.summary(2.1, 3.9))
 
+    async def _check_detail_headers(self):
+        from python_packages.platform_infra import performance
+
+        async def app(_scope, _receive, send):
+            performance.record_workspace_stage("workspace_bracket", 0.002)
+            await send({"type": "http.response.start", "status": 200})
+
+        async def header(environment="test", enabled="1", marker="mixed_lock_detail", method="GET",
+                         route="/api/v1/tournaments/{slug}/workspace"):
+            scope = {
+                "type": "http", "method": method, "path": "/api/v1/tournaments/private/workspace",
+                "route": SimpleNamespace(path=route),
+                "headers": [(b"x-platform-qa-phase", marker.encode())],
+            }
+            send = AsyncMock()
+            with (
+                patch.dict(os.environ, PLATFORM_RUNTIME_SERVICE="api", PLATFORM_HOSTED_DETAIL_TIMINGS=enabled),
+                patch.object(performance, "get_settings", return_value=SimpleNamespace(
+                    platform_perf_log_enabled=True, platform_environment=environment,
+                )),
+                patch.object(performance.RequestPerformanceMiddleware, "_log_if_slow"),
+            ):
+                await performance.RequestPerformanceMiddleware(app)(scope, None, send)
+            return dict(send.await_args.args[0].get("headers", ())).get(b"x-platform-detail-us")
+
+        for marker in ("mixed_lock_detail", "mixed_control_detail"):
+            value = await header(marker=marker)
+            self.assertRegex(value, rb"^[0-9]+,0,0,0,0,0,2000,0,0$")
+        self.assertIsNotNone(await header(route="/{slug}/workspace"))
+        self.assertIsNone(await header(route="/{slug}/profiles/{user_id}"))
+        self.assertIsNone(await header(environment="production"))
+        self.assertIsNone(await header(enabled="0"))
+        self.assertIsNone(await header(marker="post_assignment_detail_read"))
+        self.assertIsNone(await header(method="POST"))
+        for bad in ("1,2,3", "100,0,0,0,0,0,0,nan,3", "100,0,0,0,0,0,0,0,3000000000"):
+            row = hosted_load.DetailRead({}, attempts=1)
+            row.response(1, bad)
+            self.assertFalse(row.api)
+        retried = hosted_load.DetailRead({}, attempts=2)
+        retried.response(1, "100,0,0,0,0,0,0,0,3")
+        self.assertFalse(retried.api)
+
     async def _check_hosted_steps(self, adapter):
         self.assertEqual(sum(row[2] for row in hosted_load.BRACKET_STEPS), 10_000)
         self.assertEqual(
@@ -1177,6 +1220,11 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertEqual(checked, [2])
         self.assertEqual(covered, {2})
         self.assertIn("Lock POSTs 2, interval ms", adapter.diagnostics[-1])
+        with patch.object(hosted_load, "emit"):
+            await adapter.replay_details()
+        self.assertEqual(checked, [2, 2])
+        self.assertIn("timings 0/1", adapter.diagnostics[-1])
+        await self._check_detail_replay(adapter)
 
         launches, markers = [], []
 
@@ -1452,6 +1500,61 @@ class ProductionQaContractTests(unittest.TestCase):
         plan["Execution Time"] = float("nan")
         with self.assertRaisesRegex(RuntimeError, "plan metric"):
             hosted_load.activation_plan_summary([plan], inserted=0)
+
+    async def _check_detail_replay(self, adapter):
+        import httpx
+
+        release = asyncio.Event()
+        calls, public = [], []
+        client = await adapter.new_client()
+        adapter.session_tokens_by_user_id.update({"one": "private-one", "two": "private-two"})
+
+        async def lock(cup):
+            if cup["slug"] == "peer":
+                await asyncio.wait_for(release.wait(), 1)
+            return {"payload": {"status": "locked"}}
+
+        async def read(item, *, expected_team_count):
+            self.assertEqual(expected_team_count, 64)
+            await adapter.request_as(client, item["user"], "GET", "/tournaments/private/workspace", expected=200)
+            if item["user"]["id"] == "two":
+                release.set()
+
+        async def send(_client, request, **kwargs):
+            phase = request.headers["x-platform-qa-phase"]
+            calls.append((phase, request.headers["cookie"], hosted_load.time.monotonic()))
+            timing = "18000" if phase == "mixed_lock_detail" else "2500"
+            return httpx.Response(200, json={}, request=request, headers={
+                "x-platform-detail-us": f"{timing},0,0,0,0,0,0,0,3",
+            })
+
+        users = {"private": [{"id": name} for name in ("skip", "one", "two")], "peer": []}
+        measurements = adapter.http_metrics
+        initial = len(measurements.samples)
+        adapter.tournament_ids = list(range(20))
+        with (
+            patch.object(httpx.AsyncClient, "send", autospec=True, side_effect=send),
+            patch.object(hosted_load, "compare_guards", new_callable=AsyncMock),
+            patch.object(hosted_load, "compare_activations", new_callable=AsyncMock),
+            patch.object(hosted_load, "emit", side_effect=public.append),
+            patch.object(adapter.system_sampler, "sample", new=AsyncMock()),
+        ):
+            try:
+                await adapter.run_lifecycle_phase("assignment_lock", lambda: adapter.lifecycle_lock_wave(
+                    [{"slug": slug} for slug in users], lock, None, read, users,
+                ))
+            finally:
+                await client.aclose()
+        self.assertEqual([call[0] for call in calls], ["mixed_lock_detail"] * 2 + ["mixed_control_detail"] * 2)
+        self.assertEqual([call[1] for call in calls[:2]], [call[1] for call in calls[2:]])
+        self.assertIs(adapter.http_metrics, measurements)
+        self.assertEqual(len(measurements.samples), initial + 2)
+        self.assertIn("mixed_control_detail (outside totals)", public[-1])
+        summary = adapter.diagnostics[-1]
+        self.assertIn("timings 2/2", summary)
+        self.assertIn("/18.00/", summary)
+        self.assertIn("/2.50/", summary)
+        self.assertNotIn("private", summary + "".join(public))
 
     async def _check_hosted_http(self, adapter):
         import httpx

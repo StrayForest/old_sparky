@@ -3,13 +3,27 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useI18n } from "@/components/i18n-provider";
 import { CspImage } from "@/components/media/csp-image";
+import { DeadlockHeroImage } from "@/components/media/deadlock-hero-image";
 import { ProfileCard } from "@/components/profile/editor/player-card";
+import { RoleIcon } from "@/components/profile/editor/profile-editor-shared";
 import { usePlayerCard } from "@/components/profile/editor/use-player-card";
-import { deadlockRankIconPath, deadlockRankPlaceholderPath } from "@/lib/deadlock";
+import { deadlockRankIconPath, deadlockRankPlaceholderPath, roleOptions } from "@/lib/deadlock";
 import { getTournamentBracket } from "@/lib/platform-api";
-import type { Bracket, Team } from "@/lib/types";
+import type { Bracket, Team, TeamMember } from "@/lib/types";
 
 const symbols = [Bolt, Sun, Flame, Triangle, Eye, Feather, Gem, Crown, Shield, Star];
+
+function MemberGameplay({ member }: { member: TeamMember }) {
+  const roles = roleOptions.filter((role) => member.roles?.includes(role));
+  if (!roles.length && !member.heroes?.length) return null;
+  return <span className="roster-gameplay">
+    {roles.map((role) => <span className="roster-role" key={role} title={role}>
+      <RoleIcon role={role} size={15} />{role}
+    </span>)}
+    {member.heroes?.map((hero) => <DeadlockHeroImage key={hero} heroName={hero}
+      alt={hero} title={hero} width={30} height={30} />)}
+  </span>;
+}
 
 export function TeamCrest({ team }: { team?: Team | null }) {
   const identity = team?.seed ?? (team?.id ? Array.from(team.id).reduce((sum, char) => sum + char.charCodeAt(0), 0) : 0);
@@ -56,9 +70,27 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
   const profile = card.selected?.profile;
   const rosterKey = JSON.stringify([selected?.id, members.map((member) => member.userId)]);
   const closeCard = useEffectEvent(card.close);
+  const hoverTimer = useRef<number | null>(null);
 
-  // Invalidate both an open card and a profile prepared by hover or focus.
-  useEffect(() => () => closeCard(), [rosterKey]);
+  function cancelHover() {
+    if (hoverTimer.current !== null) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = null;
+  }
+  function prepare(id: string) {
+    cancelHover();
+    if (!userId && actorUserId) card.prepare(id);
+  }
+  // An incoming lineup can appear below a stationary cursor. Warm only on
+  // deliberate movement and dwell, once until the pointer leaves the row.
+  function hover(event: React.PointerEvent, id: string) {
+    if (userId || !actorUserId || hoverTimer.current !== null || event.pointerType !== "mouse"
+      || event.buttons || !(event.movementX || event.movementY)) return;
+    hoverTimer.current = window.setTimeout(() => card.prepare(id), 100);
+  }
+  useEffect(() => () => {
+    cancelHover();
+    closeCard();
+  }, [rosterKey, actorUserId, slug]);
 
   useEffect(() => {
     if (!missingId) return;
@@ -139,13 +171,15 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
                     {rows.map((member) => <button type="button" key={member.userId}
                       aria-expanded={member.userId === userId}
                       aria-busy={member.userId === userId && profile === undefined}
-                      onPointerEnter={() => { if (!userId && actorUserId) card.prepare(member.userId); }}
-                      onFocus={() => { if (!userId && actorUserId) card.prepare(member.userId); }}
+                      onPointerMove={(event) => hover(event, member.userId)}
+                      onPointerLeave={cancelHover} onPointerCancel={cancelHover}
+                      onPointerDown={() => prepare(member.userId)} onFocus={() => prepare(member.userId)}
                       onClick={() => member.userId === userId ? card.close() : card.open(member.userId)}>
                       {member.avatarUrl
                         ? <CspImage alt="" width={32} height={32} src={member.avatarUrl} /> : <UserRound size={32} />}
-                      <span>{member.handle}{selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>
+                      <span className="roster-name">{member.handle}{selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>
                       {member.isCaptain && <Crown size={16} aria-label={t("bracket.captain")} />}
+                      <MemberGameplay member={member} />
                       {member.rank && <small><CspImage alt="" width={28} height={28}
                         src={deadlockRankIconPath(member.rank)}
                         onError={(event) => { event.currentTarget.src = deadlockRankPlaceholderPath; }} />

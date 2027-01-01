@@ -1187,6 +1187,8 @@ const translations: Record<string, string> = {
     "tournament.inviteClaimFailed": "Не удалось открыть турнир.",
     "tournament.copyInvite": "Скопировать инвайт-код",
     "tournament.inviteCopied": "Инвайт-код скопирован",
+    "tournament.inviteLoadFailed": "Не удалось загрузить код приглашения.",
+    "tournament.noActiveInvite": "Нет действующего кода приглашения.",
     "tournament.inviteCode": "Инвайт-код",
     "tournament.inviteCreated": "Приглашение создано.",
     "tournament.inviteCreationFailed": "Не удалось создать приглашение.",

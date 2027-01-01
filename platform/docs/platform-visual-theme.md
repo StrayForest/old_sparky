@@ -55,7 +55,10 @@ Overview, Teams, Bracket and Rules. Show the tabs and mini-map in the left
 rail from 1080 px. On narrower screens, use horizontal tabs and open the
 map from the zoom toolbar. Keep the four stage choices, selected stage
 details and tournament conditions together on Overview. Align each time
-with its stage title. Keep the two intermediate match formats text-only.
+with its stage title. Label the team capacity “Макс. команд” until teams
+form, then show the actual count under “Команды”. Keep the two intermediate
+match formats text-only. Explain elimination and series lengths in Rules,
+without repeating them in the match-start step.
 Show up to five overlapping circular registration avatars beside the count
 and an ellipsis when more players have registered. Open the registration
 and withdrawal dialogs over the tournament. Escape and Back dismiss either
@@ -72,9 +75,9 @@ Use the [board](../apps/platform_web/components/bracket/bracket-board.tsx)
 in the Bracket tab for both viewing and management. On direct entry and
 reload, show a single server-rendered board and hydrate it in place with
 the tournament shell. Keep edits disabled until the board is interactive.
-Align the round labels
-and format badges with their columns. Center the selected branch and connect
-the match frames at each zoom level. Keep search and manager actions above
+Align the round labels and format badges with their columns. Center a fitting
+tree between the round labels and zoom toolbar. Center the selected branch
+in taller trees. Connect the match frames at each zoom level. Keep search and manager actions above
 the canvas, zoom and round navigation below. Limit scrolling to the canvas
 or the relevant list and preserve the controls in expanded view.
 
@@ -91,7 +94,9 @@ The separate match view is read-only. “К сетке” restores the previous 
 expanded state. “В сетке” centers the opened match in the same display
 mode. Keep the score between the two team crests. Link each crest
 directly to its roster, show the reserve separately and offer a
-return to the originating match. Reuse the [profile card](../apps/platform_web/components/profile/editor/player-card.tsx)
+return to the originating match. Keep the rank beside each player, including
+the reserve. Show available roles and hero portraits inline, wrapping them
+below the name on narrow rows. Reuse the [profile card](../apps/platform_web/components/profile/editor/player-card.tsx)
 beside the lineup or above it on narrow screens. Reserve space while reading
 the selected profile and honor reduced motion when revealing it.
 Filtering the directory closes the player card and shows only a

@@ -7,6 +7,7 @@ const apiPort = 3199;
 const webBaseUrl = "http://127.0.0.1:3101";
 const publicTournamentSlug = "lean-detail-cup";
 const readyTournamentSlug = "lean-ready-cup";
+const organizerTournamentSlug = "organizer-test-cup";
 const privateBearerSlug = "private-bearer-cup";
 const privateBearerCode = "VALIDBEARER26";
 const expiredBearerCode = "EXPIREDBEARER26";
@@ -364,6 +365,43 @@ test("registered detail uses compact workspace state and ready vote avoids full 
   await expectNoHorizontalOverflow(page);
 });
 
+test("the organizer can copy an active code after start without adding it to links", async ({ page }) => {
+  await page.context().addCookies([
+    { name: "deadlock_platform_session", value: "lean-detail-session", url: webBaseUrl },
+    { name: "lean-detail-smoke", value: "1", url: webBaseUrl }
+  ]);
+  const invite = { tournament_id: `t_${organizerTournamentSlug}`, revoked_at: null, expires_at: "2099-07-20T15:00:00Z" };
+  let requests = 0;
+  await page.route(`**/api/v1/tournaments/${organizerTournamentSlug}/invites`, async (route) => {
+    requests++;
+    await route.fulfill({ json: [
+      { ...invite, code: revokedBearerCode, is_active: false, revoked_at: "2026-07-20T15:00:00Z" },
+      { ...invite, code: expiredBearerCode, is_active: false, expires_at: "2026-07-20T15:00:00Z" },
+      { ...invite, code: privateBearerCode, is_active: requests < 4 }
+    ] });
+  });
+  const path = `/tournaments/${organizerTournamentSlug}`;
+  const code = page.getByTestId("tournament-detail-invite-code");
+  await page.goto(path);
+  await expect(page.getByTestId("stage-0")).toHaveAttribute("aria-current", "step");
+  await expect(code).toContainText(privateBearerCode);
+  await page.reload();
+  await expect(page.getByTestId("stage-3")).toHaveAttribute("aria-current", "step");
+  await expect(code).toContainText(privateBearerCode);
+  await page.getByTestId("stage-0").click();
+  await page.getByTestId("stage-3").click();
+  await expect(code).toContainText(privateBearerCode);
+  await expect(page.getByRole("tab", { name: "Сетка" })).toHaveAttribute("href", path + "/bracket");
+  expect(requests).toBe(2);
+  await page.reload();
+  await expect(code).toContainText(privateBearerCode);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Нет действующего кода приглашения.")).toBeVisible();
+  await expect(code).toHaveCount(0);
+  expect(requests).toBe(4);
+  await expectNoHorizontalOverflow(page);
+});
+
 test("active private members use the exact query-free bracket route", async ({ page }) => {
   await blockNextRoutePrefetch(page);
   await page.context().addCookies([{
@@ -395,6 +433,8 @@ test("active private members use the exact query-free bracket route", async ({ p
   }]);
   await expect.poll(() => safeBearerStatusSnapshot()).toEqual([{ inviteCodePresented: true, status: 200 }]);
   await waitForWorkspaceQuiescence(page, registrationButton);
+  await expect(page.getByTestId("tournament-detail-invite-code")).toHaveCount(0);
+  expect(apiRequests.some((request) => request.endsWith("/invites"))).toBe(false);
 
   const bracketLink = page.getByRole("tab", { name: "Сетка" });
   await expect(bracketLink).toBeVisible();
@@ -494,6 +534,7 @@ test("anonymous bearer and invite soft navigation keep the exact code across det
 
   const detailResponse = await page.goto(detailPath);
   expect(detailResponse?.status()).toBe(200);
+  await expect(page.getByTestId("tournament-detail-invite-code")).toContainText(privateBearerCode);
   await expect(page.getByTestId("tournament-read-only-registration")).toBeVisible();
   await expect(page.getByTestId("tournament-read-only-workflow")).toBeVisible();
   for (const stage of ["stage-0", "stage-1"]) {
@@ -827,15 +868,16 @@ function workspacePayload(
     name: isReady ? "Lean Ready Cup" : "Lean Detail Cup",
     description: "Lean tournament detail smoke tournament.",
     visibility: isPrivateTournament ? "private" : "public",
-    status: isReady ? "registration_closed" : "registration_open",
+    status: slug === organizerTournamentSlug && workspaceRequests.length > 1
+      ? "in_progress" : isReady ? "registration_closed" : "registration_open",
     format_slug: "solo",
-    organizer_user_id: "user-organizer",
+    organizer_user_id: slug === organizerTournamentSlug ? actorUserId : "user-organizer",
     organizer_display_name: "Roster Organizer",
     participant_count: 26,
     max_participants: 64,
     current_user_participant_status: isPrivateTournament
       ? (inactiveParticipant ? "withdrawn" : activePrivateMember ? "registered" : null)
-      : authenticated ? "registered" : null,
+      : authenticated && slug !== organizerTournamentSlug ? "registered" : null,
     starts_at: "2026-07-20T18:00:00Z",
     registration_closes_at: "2026-07-20T16:00:00Z",
     ready_check_starts_at: "2026-07-20T16:05:00Z",

@@ -490,7 +490,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onV
   const editing = target && matches.find((match) => target === `match-${match.id}`);
   const heading = editing ? t("bracket.match", { number: numbers.get(editing.id) })
     : titles[rounds.findIndex((round) => target === `round-${round}`)];
-  const instructions = !heading ? t(mode === "schedule" ? "bracket.instructionsTime" : "bracket.instructionsScore")
+  const instructions = !heading ? ""
     : mode === "schedule" ? `${heading} · ${t("bracket.moscow")}`
     : `${heading} · ${editing?.matchFormat.toUpperCase()}${editing === final ? " · " + t("bracket.finalNotice") : ""}`;
   const focus = numbers.get(selected.id)! - 1;
@@ -582,7 +582,7 @@ function Grid({ bracket, slug, inviteCode, rail, teamId, ownTeamId, focusId, onV
         {results.length ? results.map(({ index, names }) => <button key={index} type="button"
           onClick={() => jump(matches[index])}>#{index + 1} {names}</button>) : t("bracket.noResults")}
       </div>}
-      {editor.mode && <div className="bracket-workline">
+      {editor.mode && (notice || instructions) && <div className="bracket-workline">
         <span role="status">{notice || instructions}</span><div ref={setWorkline} />
       </div>}
       {error && <div className="bracket-error" role="alert">{error}</div>}
@@ -686,10 +686,11 @@ function layout(model: ReturnType<typeof graph>, size: { width: number; height: 
   const base = Math.max(0, Math.min(current - 1, groups.length - 3));
   const row = groups[current].indexOf(selected);
   const paired = current === base + 1 && groups[current].length % 2 === 0 && size.height >= 366 * scale;
-  const axis = (paired ? (row - row % 2 + 1) : row + .5) / groups[current].length;
   const pitch = groups.map((_, i) => 121 * scale * 2 ** Math.max(0, Math.min(2, i - base)));
   const heights = groups.map((group, i) => group.length * pitch[i]);
   const height = Math.max(size.height, ...heights);
+  // When the whole tree fits, selecting a semifinal must not move the final off center.
+  const axis = height === size.height ? .5 : (paired ? (row - row % 2 + 1) : row + .5) / groups[current].length;
   const center = Math.max(size.height / 2, Math.min(height - size.height / 2, axis * height));
   const bands = heights.map((h) => ({
     height: h,

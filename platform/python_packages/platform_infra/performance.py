@@ -5,6 +5,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from functools import wraps
 import logging
+import os
 import re
 from time import perf_counter
 from typing import Any, Iterator, Literal
@@ -758,6 +759,13 @@ class RequestDispatchMiddleware:
 class RequestPerformanceMiddleware:
     def __init__(self, app: Any) -> None:
         self.app = app
+        # Set only by the disposable API launcher, never by a request.
+        self._hosted_detail = (
+            os.environ.get("PLATFORM_HOSTED_DETAIL_TIMINGS") == "1"
+            and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("PLATFORM_RUNTIME_SERVICE") == "api"
+        )
         # One middleware instance is created per API process. Count every
         # completed HTTP request while request_perf logging is enabled so
         # successful fast requests are sampled without consulting identity,
@@ -852,6 +860,28 @@ class RequestPerformanceMiddleware:
                     metrics.lifecycle_timing.advance(perf_counter())
                     metrics.lifecycle_timing.phase = "send"
                 status_code = int(message.get("status") or status_code)
+                if (
+                    self._hosted_detail and getattr(settings, "platform_environment", "") == "test"
+                    and metrics is not None and metrics.method == "GET" and status_code == 200
+                    and qa_phase in {"mixed_lock_detail", "mixed_control_detail"}
+                    and getattr(scope.get("route"), "path", "") in {
+                        "/{slug}/workspace", "/api/v1/tournaments/{slug}/workspace",
+                    }
+                ):
+                    # Attach only durations through response start and a count.
+                    # The caller can match its own response without a trace ID.
+                    durations = (
+                        perf_counter() - metrics.started_at,
+                        metrics.pool_checkout_wait_seconds, metrics.pool_connection_hold_seconds,
+                        metrics.sql_time_seconds,
+                        *(metrics.workspace_stage_seconds.get(key, 0.0) for key in (
+                            "workspace_auth", "workspace_tournament_base", "workspace_bracket", "workspace_serialization",
+                        )),
+                    )
+                    timings = ",".join([*(str(round(t * 1e6)) for t in durations), str(metrics.sql_query_count)])
+                    message = {**message, "headers": [
+                        *(message.get("headers") or []), (b"x-platform-detail-us", timings.encode("ascii")),
+                    ]}
                 if metrics is not None and metrics.redis_read_model_events:
                     headers = list(message.get("headers") or [])
                     outcome_header = ",".join(

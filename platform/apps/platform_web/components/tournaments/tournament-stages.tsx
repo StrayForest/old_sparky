@@ -196,8 +196,6 @@ export function TournamentStages({ detail, current, state, team, personal, onTea
         {team ? <button type="button" onClick={onTeam}>{t("cup.roster")}</button> : null}
       </>
     );
-  } else {
-    copy = formatRule(detail);
   }
   const alert = state.errorStep === (step === 0 ? "registration" : step === 1 ? "ready" : null) ? state.error : null;
   return (

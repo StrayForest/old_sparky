@@ -180,6 +180,13 @@ async def load_ready_profile_snapshot(
     return snapshot
 
 
+def roster_profile_source(tournament_id: ColumnElement[str]):
+    """Share the player card's round selection with the selected roster."""
+    return _snapshot_query(tournament_id, TournamentDeadlockReadyRound.id).add_columns(
+        TournamentDeadlockReadyRound.profile_snapshot
+    ).subquery()
+
+
 def _ready_user_profile_statement() -> Select:
     tournament_id = bindparam("tournament_id", type_=String(36))
     # The JSONB key is text, while the vote's user_id is varchar.

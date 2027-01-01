@@ -103,6 +103,8 @@ export type TeamMember = {
   userId: string;
   handle: string;
   avatarUrl: string | null;
+  roles?: string[];
+  heroes?: string[];
   rank: string | null;
   subrank: string;
   isCaptain: boolean;

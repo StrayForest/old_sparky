@@ -1141,6 +1141,10 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             200,
         )
         self.assertEqual(ready_state_payload["active_round"]["ready_count"], 14)
+        workspace = self._assert_status(await players[1]["client"].get(
+            f"/api/v1/tournaments/{slug}/workspace?workspace_view=detail&participants_limit=0&include_current_user=false",
+        ), 200)
+        self.assertEqual(workspace["ready_check"]["active_round"]["eligible_participant_count"], 14)
 
         preview_payload = self._assert_status(
             await organizer["client"].get(
@@ -1439,6 +1443,56 @@ class PlatformDeadlockApiFlowTests(PlatformIsolatedAsyncioTestCase):
             for team in bracket_payload["teams"]
             for member in team["members"]
         ]
+        self.assertTrue(all({"roles", "heroes"}.isdisjoint(member) for member in roster_members))
+        first = bracket_payload["teams"][0]
+        selected_url = f"/api/v1/tournaments/{slug}/bracket?teams_view=full&team_id={first['id']}"
+        selected = self._assert_status(await players[1]["client"].get(selected_url), 200)
+        members = selected["teams"][0]["members"]
+        self.assertEqual([m["user_id"] for m in members], [m["user_id"] for m in first["members"]])
+        self.assertEqual(len(members), 7)
+        for member in members:
+            self.assertEqual(member["roles"], ["Carry", "Semi-Carry", "Support", "Semi-Support"])
+            self.assertEqual(member["heroes"], ["Abrams", "Kelvin", "Seven"])
+            self.assertTrue({"dream_slots", "steam_id", "contact_email", "discord_account"}.isdisjoint(member))
+        outsider_roster = self._assert_status(await outsider["client"].get(selected_url), 200)
+        self.assertTrue(all({"roles", "heroes"}.isdisjoint(m) for m in outsider_roster["teams"][0]["members"]))
+
+        # Exercise the real joined projection with a changed live profile,
+        # a non-yes vote and a legacy round, rolling back all fixture edits.
+        async with session_factory()() as db_session:
+            async def reserve_gameplay():
+                _, rows = await tournament_routes.load_bracket_roster_rows(
+                    db_session, tournament_id=locked_tournament_payload["id"],
+                    team_key=first["id"], include_gameplay=True,
+                )
+                row = next(r for r in rows if r.roster_role == "substitute")
+                return row.roles, row.heroes
+
+            reserve = next(m for m in members if m["is_substitute"])
+            await db_session.execute(update(DeadlockProfile).where(
+                DeadlockProfile.user_id == reserve["user_id"],
+            ).values(roles=["Support"], pool=["Kelvin"]))
+            self.assertEqual(await reserve_gameplay(), (reserve["roles"], reserve["heroes"]))
+            async with db_session.begin_nested() as trial:
+                await db_session.execute(update(TournamentDeadlockReadyVote).where(
+                    TournamentDeadlockReadyVote.round_id == ready_start_payload["id"],
+                    TournamentDeadlockReadyVote.user_id == reserve["user_id"],
+                ).values(choice="no"))
+                self.assertEqual(await reserve_gameplay(), (["Support"], ["Kelvin"]))
+                await trial.rollback()
+            await db_session.execute(update(TournamentDeadlockReadyRound).where(
+                TournamentDeadlockReadyRound.id == ready_start_payload["id"],
+            ).values(profile_snapshot=None))
+            self.assertEqual(await reserve_gameplay(), (["Support"], ["Kelvin"]))
+            for value, expected in (([], 0), (None, 0), ({"first": True}, 1), ("abc", 3), (-1, 0)):
+                await db_session.execute(update(TournamentDeadlockReadyRound).where(
+                    TournamentDeadlockReadyRound.id == ready_start_payload["id"],
+                ).values(eligible_user_ids=value))
+                snapshot = await tournament_routes.workspace_base_preflight(
+                    db_session, slug=slug, user_id=players[1]["user_id"],
+                )
+                self.assertEqual(snapshot.ready_check.round.eligible_participant_count, expected)
+            await db_session.rollback()
         avatar_member = next(
             member
             for member in roster_members

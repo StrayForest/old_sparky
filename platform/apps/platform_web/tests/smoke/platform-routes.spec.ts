@@ -2701,6 +2701,18 @@ test("home hierarchy collapses without overflow on configured viewports", async 
   }
 });
 
+test("before teams form, Overview shows the team limit and reserves the format explanation for Rules", async ({ page }) => {
+  await authenticateTestUser(page, [{ name: "teams-pending-smoke", value: "1" }]);
+  await page.goto("/tournaments/citadel-clash-3");
+  await expect(page.getByRole("tabpanel").locator("dl dt").first()).toHaveText("Макс. команд");
+  await expect(page.getByTestId("team-limit-value")).toHaveText("16");
+  await page.getByTestId("stage-3").click();
+  await expect(page.getByTestId("stage-3")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#stage-detail")).not.toContainText("Проигравшая команда выбывает");
+  await page.getByRole("tab", { name: "Правила" }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("Проигравшая команда выбывает");
+});
+
 test("bracket route does not fabricate teams when the API returns an empty bracket", async ({ page }) => {
   await page.goto("/tournaments/citadel-clash-3/bracket");
 

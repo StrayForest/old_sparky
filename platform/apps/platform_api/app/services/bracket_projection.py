@@ -6,12 +6,15 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import bindparam, select
+from sqlalchemy import JSON, and_, bindparam, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.platform_api.app.services.deadlock_ready_profiles import roster_profile_source
 from python_packages.platform_domain.tournaments import format_final_round
 from python_packages.platform_infra.models import (
+    DeadlockProfile,
     PlayerProfile,
+    TournamentDeadlockReadyVote,
     TournamentMatch,
     TournamentTeam,
     TournamentTeamMember,
@@ -70,6 +73,8 @@ class BracketRosterMember(NamedTuple):
     profile_display_name: str | None
     user_display_name: str
     avatar_asset_id: str | None
+    roles: list[str] | None = None
+    heroes: list[str] | None = None
 
 
 # The tuples are the column allowlists and define the result order. Preserve
@@ -105,6 +110,25 @@ _MEMBERS = (
     .where(TournamentTeamMember.tournament_id == bindparam("summary_tournament_id"))
     .order_by(TournamentTeamMember.team_id, TournamentTeamMember.slot_number)
 )
+# A missing YES leaves the snapshot key NULL. Manual and legacy rounds
+# have no snapshot. Both cases use live gameplay, as the player card does.
+_SOURCE = roster_profile_source(bindparam("summary_tournament_id"))
+_VOTE = TournamentDeadlockReadyVote
+_FROZEN = _SOURCE.c.profile_snapshot[_VOTE.user_id]
+_SELECTED_MEMBERS = (
+    _MEMBERS
+    .outerjoin(DeadlockProfile, DeadlockProfile.user_id == PlayerProfile.user_id)
+    .outerjoin(_SOURCE, true())
+    .outerjoin(_VOTE, and_(
+        _VOTE.round_id == _SOURCE.c.id,
+        _VOTE.user_id == PlayerProfile.user_id,
+        _VOTE.choice == "yes",
+    ))
+    .add_columns(
+        func.coalesce(_FROZEN["roles"].cast(JSON), DeadlockProfile.roles),
+        func.coalesce(_FROZEN["pool"].cast(JSON), DeadlockProfile.pool),
+    )
+)
 
 
 async def load_bracket_roster_rows(
@@ -112,7 +136,10 @@ async def load_bracket_roster_rows(
     *,
     tournament_id: str,
     team_key: str | None = None,
+    include_gameplay: bool = False,
 ) -> tuple[list[BracketRosterTeam], list[BracketRosterMember]]:
+    if include_gameplay and team_key is None:
+        raise ValueError("Gameplay requires a selected team")
     params = {"summary_tournament_id": tournament_id}
     statement = _ROSTER_TEAMS
     if team_key is not None:
@@ -120,10 +147,10 @@ async def load_bracket_roster_rows(
     teams = [BracketRosterTeam(*row) for row in await db_session.execute(statement, params)]
     if not teams:
         return [], []
-    members = await db_session.execute(
-        _MEMBERS if team_key is None else _MEMBERS.where(TournamentTeamMember.team_id == teams[0].id),
-        params,
-    )
+    statement = _SELECTED_MEMBERS if include_gameplay else _MEMBERS
+    if team_key is not None:
+        statement = statement.where(TournamentTeamMember.team_id == teams[0].id)
+    members = await db_session.execute(statement, params)
     return teams, [BracketRosterMember(*row) for row in members]
 
 

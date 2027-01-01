@@ -240,9 +240,12 @@ exceptions live in the [security audit](application-security-audit.md).
   but remain denied on all other private tournament surfaces. Closed and
   completed tournaments remain readable with a valid code; writes remain
   governed by their workflow state.
-- Workspace responses omit a default/discovered invite code. When a request
-  supplies a valid code, the response may echo only that exact validated code;
-  it never returns a different first unrevoked invite. Invite
+- Workspace responses omit a default invite code. Private bearer reads may
+  echo only the exact validated code. Active members use code-free navigation.
+  When no code was echoed, the organizer's Overview reads
+  `GET /api/v1/tournaments/{slug}/invites` and shows the newest active code
+  for copying, including after play begins. This display does not put the
+  organizer's code in navigation links or workspace requests. Invite
   `max_uses`/`use_count`/`remaining_uses` fields are compatibility metadata,
   not bearer authorization or consumption state.
 - If the tournament detail workspace returns `401` or `403` during server
@@ -314,7 +317,10 @@ exceptions live in the [security audit](application-security-audit.md).
 - The Teams tab opens the selected roster from the workspace or requests
   `GET /api/v1/tournaments/{slug}/bracket?teams_view=full&team_id={team_id}`
   under the same bracket read permissions. The selected response omits
-  matches. The player panel uses the profile editor's card with the
+  matches. For viewers authorized to see tournament player cards, this
+  selected-team read also supplies roles and heroes for starters and
+  reserves using the same snapshot and fallback rules as the cards.
+  Summary reads stay compact. The player panel uses the profile editor's card with the
   authorized tournament data and visible Discord and Telegram handles.
 - Admin and superadmin users can resume manual tournament test fixtures through
   `/api/v1/admin/tournament-tests`. A fixture starts with open registration;

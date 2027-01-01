@@ -345,6 +345,7 @@ from python_packages.platform_infra.security import (
     get_authenticated_session,
     get_authenticated_session_for_tournament_read,
     get_optional_authenticated_session,
+    load_tournament_read_session,
 )
 from python_packages.platform_infra.performance import (
     current_request_metrics,
@@ -714,7 +715,7 @@ class WorkspaceReadyRoundSnapshot:
     id: int
     tournament_id: str
     status: str
-    eligible_user_ids: list[str]
+    eligible_participant_count: int
     initiated_by_user_id: str | None
     created_at: datetime
     closed_at: datetime | None
@@ -1045,7 +1046,7 @@ def _ready_check_state_response_from_preflight(
         id=round_row.id,
         tournament_id=round_row.tournament_id,
         status=round_row.status,
-        eligible_participant_count=len(list(round_row.eligible_user_ids or [])),
+        eligible_participant_count=round_row.eligible_participant_count,
         ready_count=preflight.ready_count,
         declined_count=preflight.declined_count,
         initiated_by_user_id=round_row.initiated_by_user_id,
@@ -1329,7 +1330,14 @@ def _build_workspace_base_preflight_stmt(*, include_ready_check: bool = True) ->
         ready_round.id.label("workspace_ready_round_id"),
         ready_round.tournament_id.label("workspace_ready_round_tournament_id"),
         ready_round.status.label("workspace_ready_round_status"),
-        ready_round.eligible_user_ids.label("workspace_ready_round_eligible_user_ids"),
+        # Only the count crosses the wire for arrays. Legacy objects and
+        # strings retain their length. NULL and invalid scalars count as zero.
+        case(
+            (func.json_typeof(ready_round.eligible_user_ids) == "array",
+             func.to_json(func.json_array_length(ready_round.eligible_user_ids))),
+            (func.json_typeof(ready_round.eligible_user_ids).in_(("object", "string")),
+             ready_round.eligible_user_ids),
+        ).label("workspace_ready_round_eligibility"),
         ready_round.initiated_by_user_id.label("workspace_ready_round_initiated_by_user_id"),
         ready_round.created_at.label("workspace_ready_round_created_at"),
         ready_round.closed_at.label("workspace_ready_round_closed_at"),
@@ -1421,14 +1429,13 @@ async def workspace_base_preflight(
         if row["workspace_commitment_id"] is not None
         else None
     )
+    eligibility = row["workspace_ready_round_eligibility"] if include_ready_check else None
     ready_round = (
         WorkspaceReadyRoundSnapshot(
             id=int(row["workspace_ready_round_id"]),
             tournament_id=str(row["workspace_ready_round_tournament_id"]),
             status=str(row["workspace_ready_round_status"]),
-            eligible_user_ids=list(
-                row["workspace_ready_round_eligible_user_ids"] or []
-            ),
+            eligible_participant_count=eligibility if type(eligibility) is int else len(eligibility or []),
             initiated_by_user_id=row[
                 "workspace_ready_round_initiated_by_user_id"
             ],
@@ -2455,6 +2462,8 @@ def serialize_deadlock_bracket_teams(
                         subrank=roster_member.subrank,
                         is_captain=roster_member.roster_role == "captain",
                         is_substitute=roster_member.roster_role == "substitute",
+                        roles=roster_member.roles if isinstance(roster_member, BracketRosterMember) else None,
+                        heroes=roster_member.heroes if isinstance(roster_member, BracketRosterMember) else None,
                     )
                 )
         serialized_teams.append(
@@ -3097,13 +3106,12 @@ async def build_tournament_bracket_response(
     if has_participant_record is None:
         has_participant_record = False
         if auth_session is not None:
-            has_participant_record = (
-                await participant_for_user(
-                    db_session,
-                    tournament_id=tournament.id,
-                    user_id=auth_session.user.id,
-                )
-            ) is not None
+            participant = await participant_for_user(
+                db_session, tournament_id=tournament.id, user_id=auth_session.user.id,
+            )
+            has_participant_record = participant is not None and (
+                team_key is None or participant.status in ACTIVE_PARTICIPANT_STATUSES
+            )
     ensure_tournament_workspace_visible(
         tournament,
         auth_session=auth_session,
@@ -3122,6 +3130,7 @@ async def build_tournament_bracket_response(
             match_rows = []
             team_rows, team_member_rows = await load_bracket_roster_rows(
                 db_session, tournament_id=tournament.id, team_key=team_key,
+                include_gameplay=can_manage or (auth_session is not None and has_participant_record),
             )
             member_profiles = await resolve_bracket_member_profiles(
                 db_session,
@@ -5309,6 +5318,10 @@ async def _render_tournament_bracket(
     invite_code: str | None,
     use_read_model_cache: bool,
 ) -> TournamentBracketResponse | Response:
+    if team_id is not None and auth_session is not None:
+        # A cached optional session can carry old roles. A selected roster
+        # follows the same current authority as a tournament player card.
+        auth_session = await load_tournament_read_session(request, db_session)
     tournament = await get_tournament_or_404(db_session, slug)
     # The dependency rejects inactive retained members and validates bearer
     # syntax/rate limits, but it deliberately lets an authenticated outsider
@@ -5319,7 +5332,7 @@ async def _render_tournament_bracket(
     has_participant_record = False
     if (
         auth_session is not None
-        and tournament.visibility == "invite_only"
+        and (tournament.visibility == "invite_only" or team_id is not None)
         and auth_session.user.id != tournament.organizer_user_id
         and not auth_session_has_admin_role(auth_session)
     ):
@@ -5328,7 +5341,9 @@ async def _render_tournament_bracket(
             tournament_id=tournament.id,
             user_id=auth_session.user.id,
         )
-        has_participant_record = _viewer_has_membership(tournament, auth_session, participant_record)
+        has_participant_record = (
+            participant_record is not None and participant_record.status in ACTIVE_PARTICIPANT_STATUSES
+        )
     has_valid_invite_code = await valid_invite_code_for_tournament(
         db_session,
         tournament=tournament,
@@ -5347,9 +5362,8 @@ async def _render_tournament_bracket(
     if team_id is not None and teams_view != "full":
         raise HTTPException(status_code=422, detail="A team selection requires teams_view=full.")
 
-    # The validator represents the bracket's authorization-independent
-    # structural payload. Authorization is checked above on every request;
-    # identity/role values must not become an access-control input to ETag.
+    # The shared bracket validator covers structural data. An authenticated
+    # selection can change with live gameplay or access at the same revision.
     etag = _representation_etag(
         "bracket",
         tournament.id,
@@ -5365,9 +5379,11 @@ async def _render_tournament_bracket(
         # Identity and gzip have the same structural validator but distinct
         # wire bytes. A conditional request still skips graph construction.
         etag = f"W/{etag}"
-    not_modified = _not_modified(request, etag=etag)
-    if not_modified is not None:
-        return not_modified
+    personalized = team_id is not None and auth_session is not None
+    if not personalized:
+        not_modified = _not_modified(request, etag=etag)
+        if not_modified is not None:
+            return not_modified
     bracket = await build_tournament_bracket_response(
         db_session,
         tournament=tournament,
@@ -5378,6 +5394,13 @@ async def _render_tournament_bracket(
         team_key=team_id,
         use_read_model_cache=use_read_model_cache,
     )
+    if personalized:
+        payload = bracket.model_dump_json()
+        etag = _representation_etag(etag, payload)
+        not_modified = _not_modified(request, etag=etag)
+        if not_modified is not None:
+            return not_modified
+        return Response(content=payload, media_type="application/json", headers=_conditional_headers(etag))
     if encoding != "identity":
         return encoded_bracket_summary(
             bracket,

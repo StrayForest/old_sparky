@@ -12,6 +12,7 @@ import { CspImage } from "@/components/media/csp-image";
 import { PreparedMedia } from "@/components/media/prepared-media";
 import { deadlockRankIconPath } from "@/lib/deadlock";
 import { translate as t } from "@/lib/i18n";
+import { getOrganizerInvite } from "@/lib/platform-api";
 import { isActiveParticipantStatus, participantLimit, ranks } from "@/lib/tournament-model";
 import type { Registration, TournamentDetail } from "@/lib/types";
 import { useTournamentRegistration } from "./tournament-registration-actions";
@@ -46,10 +47,53 @@ function roundSummary(detail: TournamentDetail) {
   return (final && labels[last - active.roundNumber]) || t("bracket.round", { round: active.roundNumber });
 }
 
-function Overview({ detail }: { detail: TournamentDetail }) {
+function InviteCode({ code }: { code: string }) {
+  return <CopyButton showCode value={code} className="tournament-invite-code"
+    testId="tournament-detail-invite-code" label={t("tournament.copyInvite")} copiedLabel={t("tournament.inviteCopied")} />;
+}
+
+function OrganizerInvite({ slug, id }: { slug: string; id: string }) {
+  const [attempt, setAttempt] = useState(0);
+  const [code, setCode] = useState<string | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: number | undefined;
+    function refresh() {
+      setCode(undefined);
+      setAttempt((value) => value + 1);
+    }
+    void getOrganizerInvite(slug, id, controller.signal).then((invite) => {
+      if (controller.signal.aborted) return;
+      setCode(invite?.code ?? null);
+      window.addEventListener("focus", refresh);
+      if (invite?.expiresAt) {
+        const expiry = Date.parse(invite.expiresAt);
+        function checkExpiry() {
+          const remaining = expiry - Date.now();
+          if (remaining <= 0) refresh();
+          else timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+        }
+        checkExpiry();
+      }
+    }).catch(() => { if (!controller.signal.aborted) setCode("failed"); });
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", refresh);
+      window.clearTimeout(timer);
+    };
+  }, [slug, id, attempt]);
+  if (code === "failed") return <small role="alert">{t("tournament.inviteLoadFailed")}{" "}
+    <button type="button" onClick={() => { setCode(undefined); setAttempt(attempt + 1); }}>{t("common.retry")}</button>
+  </small>;
+  if (code === null) return <small role="status">{t("tournament.noActiveInvite")}</small>;
+  return code ? <InviteCode code={code} /> : null;
+}
+
+function Overview({ detail, actorUserId }: { detail: TournamentDetail; actorUserId: string | null }) {
   const available = ranks.filter((rank) => !detail.allowedRanks.length || detail.allowedRanks.includes(rank.code)).reverse();
+  const teamsLabel = detail.formedTeamsCount ? "cup.teams" : "tournament.teamLimit";
   const facts = [
-    { icon: ShieldCheck, label: "cup.teams", value: format.format(detail.formedTeamsCount ?? detail.teamsCount) },
+    { icon: ShieldCheck, label: teamsLabel, value: format.format(detail.formedTeamsCount || detail.teamsCount) },
     { icon: null, label: "cup.early", value: detail.matchFormat.toUpperCase() },
     { icon: null, label: "bracket.semi", value: detail.semifinalFormat.toUpperCase() },
     { icon: Trophy, label: "cup.final", value: detail.finalFormat.toUpperCase() }
@@ -59,10 +103,9 @@ function Overview({ detail }: { detail: TournamentDetail }) {
       <div>
         <div className={styles.aboutTitle}>
           <h2>{t("cup.about")}</h2>
-          {detail.inviteCode ? (
-            <CopyButton showCode value={detail.inviteCode} className="tournament-invite-code"
-              testId="tournament-detail-invite-code" label={t("tournament.copyInvite")} copiedLabel={t("tournament.inviteCopied")} />
-          ) : null}
+          {detail.inviteCode ? <InviteCode code={detail.inviteCode} />
+            : actorUserId && actorUserId === detail.organizerUserId
+              ? <OrganizerInvite key={`${detail.id}:${actorUserId}`} slug={detail.slug} id={detail.id} /> : null}
         </div>
         {detail.description ? <p className="tournament-description-text">{detail.description}</p> : null}
       </div>
@@ -70,7 +113,7 @@ function Overview({ detail }: { detail: TournamentDetail }) {
         {facts.map(({ icon: Icon, label, value }) => (
           <div key={label}>
             <dt>{Icon && <Icon size={20} aria-hidden="true" />}{t(label)}</dt>
-            <dd data-testid={label === "cup.teams" ? "team-limit-value" : undefined}>{value}</dd>
+            <dd data-testid={label === teamsLabel ? "team-limit-value" : undefined}>{value}</dd>
           </div>
         ))}
       </dl>
@@ -279,7 +322,7 @@ export function TournamentDetailView({ tournament, actorUserId, boardEntry }: {
               ) : null}
               <TournamentStages detail={detail} current={current} state={state} personal={personal} team={team} loadedAt={loadedAt}
                 StatusIcon={PersonalIcon} onTeam={goTeam} onBoard={() => navigate("bracket", { teamId: team?.id })} />
-              <Overview detail={detail} />
+              <Overview detail={detail} actorUserId={actorUserId} />
             </>
           ) : tab === "rules" ? <Rules detail={detail} /> : (
             <Board slug={detail.slug} initialBracket={detail.bracket} inviteCode={detail.inviteCode ?? undefined}

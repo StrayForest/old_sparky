@@ -141,6 +141,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             self.assertIsNone(payload.teams[0].seed)
             member = payload.teams[0].members[0]
             self.assertEqual((member.handle, member.rank, member.is_captain), ("player", "Oracle", True))
+            self.assertTrue({"roles", "heroes"}.isdisjoint(member.model_dump()))
             version.assert_awaited_once_with(db, "cup", tournament_routes.tournament_state_version(tournament))
             for view in ("summary", "full"):
                 self.assertNotEqual(etag, tournament_routes._representation_etag(
@@ -165,6 +166,67 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             self.assertIn(value, statement.compile().params.values())
             self.assertNotIn("tournament_matches", sql)
             self.assertNotIn("contact", sql)
+
+        # A stale optional-auth admin must not grant gameplay via a bearer.
+        stale = SimpleNamespace(user=SimpleNamespace(id="viewer"), role_slugs={"admin"})
+        fresh = SimpleNamespace(user=stale.user, role_slugs=set())
+        participant = SimpleNamespace(status="confirmed")
+        base = ("team-row", "reserve", "substitute", "Oracle", 2, "player", None, "User", None)
+        team = [("5", "Five", "captain", 123, 42, "team-row")]
+        db.execute.side_effect = [
+            team, [(*base, ["Support"], ["Kelvin"])],
+            team, [(*base, ["Support"], ["Kelvin"])],
+            team, [(*base, ["Carry"], ["Seven"])],
+            team, [base],
+            team, [base],
+        ]
+
+        async def selected(tag=""):
+            return await tournament_routes.get_tournament_bracket(
+                slug="cup", request=Request({"type": "http", "headers": [(b"if-none-match", tag.encode())]}),
+                response=Response(), auth_session=stale, db_session=db,
+                teams_view="full", team_id="5", invite_code="ABCDEFGHIJ",
+            )
+
+        with (
+            patch.object(tournament_routes, "load_tournament_read_session", return_value=fresh),
+            patch.object(tournament_routes, "participant_for_user", return_value=participant),
+            patch.object(tournament_routes, "valid_invite_code_for_tournament", return_value=True) as invite,
+            patch.object(tournament_routes, "ensure_current_tournament_version"),
+            patch.object(tournament_routes, "read_model_read_or_build") as shared,
+        ):
+            result = await selected(etag)
+            member = json.loads(result.body)["teams"][0]["members"][0]
+            self.assertEqual((member["roles"], member["heroes"], member["is_substitute"]),
+                             (["Support"], ["Kelvin"], True))
+            sql = str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+            for name in ("profile_snapshot", "source_ready_round_id", "tournament_deadlock_ready_votes",
+                         "deadlock_profiles.roles", "deadlock_profiles.pool", "tournament_team_members.team_id ="):
+                self.assertIn(name, sql)
+            for name in ("contact", "dream_slots", "playtime", "email"):
+                self.assertNotIn(name, sql)
+            tag = result.headers["etag"]
+            self.assertNotEqual(tag, etag)
+            self.assertEqual((await selected(tag)).status_code, 304)
+            changed = await selected(tag)
+            self.assertNotEqual(changed.headers["etag"], tag)
+            participant.status = "withdrawn"
+            redacted = await selected(changed.headers["etag"])
+            self.assertEqual(redacted.status_code, 200)
+            self.assertTrue({"roles", "heroes"}.isdisjoint(json.loads(redacted.body)["teams"][0]["members"][0]))
+            self.assertNotIn("profile_snapshot", str(db.execute.await_args.args[0]))
+            # Direct builder callers can omit the prechecked membership.
+            fresh.role_slugs = {"moderator"}
+            direct = await tournament_routes.build_tournament_bracket_response(
+                db, tournament=tournament, auth_session=fresh, has_valid_invite_code=True, team_key="5",
+            )
+            self.assertTrue({"roles", "heroes"}.isdisjoint(direct.teams[0].members[0].model_dump()))
+            self.assertNotIn("profile_snapshot", str(db.execute.await_args.args[0]))
+            invite.return_value = False
+            with self.assertRaises(HTTPException) as denied:
+                await selected(tag)
+            self.assertEqual(denied.exception.status_code, 403)
+            shared.assert_not_awaited()
 
     async def _check_compact_detail(self) -> None:
         db = AsyncMock()
@@ -757,6 +819,9 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
         self.assertIn("commitment_period && platform.tournaments.commitment_period", sql)
         self.assertIn("workspace_participant_status", sql)
         self.assertIn("workspace_ready_round_id", sql)
+        self.assertIn("json_array_length(", sql)
+        self.assertIn("json_typeof(", sql)
+        self.assertNotIn("eligible_user_ids AS workspace_ready_round_", sql)
         self.assertNotIn("SELECT platform.tournaments.id, platform.tournaments.slug", sql)
         self.assertIn("JOIN platform.users", sql)
         self.assertIn("LEFT OUTER JOIN platform.player_profiles", sql)
@@ -1137,7 +1202,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
             id=11,
             tournament_id="tournament-1",
             status="active",
-            eligible_user_ids=["user-1"],
+            eligible_participant_count=500,
             initiated_by_user_id="organizer-1",
             created_at=created_at,
             closed_at=None,
@@ -1246,6 +1311,7 @@ class PlatformTournamentWorkspaceHotPathTests(PlatformIsolatedAsyncioTestCase):
 
         self.assertEqual(result.status_code, 200)
         workspace_response = serialized.call_args.args[0]
+        self.assertEqual(workspace_response.ready_check.active_round.eligible_participant_count, 500)
         self.assertEqual(workspace_response.ready_check.active_round.ready_count, 37)
         self.assertEqual(workspace_response.ready_check.active_round.declined_count, 4)
         self.assertEqual(workspace_response.ready_check.active_round.current_user_choice, "yes")
