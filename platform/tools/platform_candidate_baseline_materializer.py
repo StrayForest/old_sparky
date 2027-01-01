@@ -24,7 +24,7 @@ from tools.platform_p12_predecessor_attestation import (
 )
 from tools.platform_incident_deploy_baseline import (
     E61_INCIDENT_KEYS, IncidentBaselineError, load_r2a9_predecessor,
-    load_r4ed_predecessor, load_ra8b_predecessor, load_rc7_predecessor,
+    load_r4ed_predecessor, load_r893_predecessor, load_ra8b_predecessor, load_rc7_predecessor,
 )
 (active_raw, github_output, workflow_mode, incident_proof_path,
  incident_proof_authenticated, incident_proof_sha256, target_sha, consumer_run_id,
@@ -72,10 +72,13 @@ try:
     r2a9_incident = load_r2a9_predecessor(
         value, consumer, env=os.environ, mode=workflow_mode, host_tools_sha=host_tools_sha,
     )
+    r893_incident = load_r893_predecessor(
+        value, consumer, env=os.environ, mode=workflow_mode, host_tools_sha=host_tools_sha,
+    )
     rc7_incident = load_rc7_predecessor(
         value, consumer, env=os.environ, mode=workflow_mode, host_tools_sha=host_tools_sha,
     )
-    if any(item is not None for item in (r4ed_incident, rc7_incident, ra8b_incident, r2a9_incident)):
+    if any(item is not None for item in (r4ed_incident, rc7_incident, ra8b_incident, r2a9_incident, r893_incident)):
         ancestry = subprocess.run(
             ["git", "-C", str(Path.cwd() / "target-source"), "rev-list",
              "--first-parent", "--max-count=8193", target_sha],
@@ -87,6 +90,8 @@ try:
                 raise IncidentBaselineError("ra8b_first_parent_invalid")
             if r2a9_incident is not None:
                 raise IncidentBaselineError("r2a9_first_parent_invalid")
+            if r893_incident is not None:
+                raise IncidentBaselineError("r893_first_parent_invalid")
             if rc7_incident is not None:
                 raise IncidentBaselineError("rc7_first_parent_invalid")
             raise IncidentBaselineError("r4ed_first_parent_invalid")
@@ -521,6 +526,9 @@ with Path(github_output).open("a", encoding="utf-8") as output:
                       ("r2a9_predecessor", "true" if r2a9_incident is not None else "false"),
                       ("r2a9_release_artifact_id", r2a9_incident["release_artifact_id"] if r2a9_incident else ""),
                       ("r2a9_release_archive_sha256", r2a9_incident["release_archive_sha256"] if r2a9_incident else ""),
+                      ("r893_predecessor", "true" if r893_incident is not None else "false"),
+                      ("r893_release_artifact_id", r893_incident["release_artifact_id"] if r893_incident else ""),
+                      ("r893_release_archive_sha256", r893_incident["release_archive_sha256"] if r893_incident else ""),
                       ("rc7_predecessor", "true" if rc7_incident is not None else "false"),
                       ("rc7_release_artifact_id", rc7_incident["release_artifact_id"] if rc7_incident else ""),
                       ("rc7_release_archive_sha256", rc7_incident["release_archive_sha256"] if rc7_incident else ""),

@@ -23,6 +23,12 @@ from tools import platform_ci_classifier as ci_classifier
 from tools import platform_workflow_provenance as provenance
 
 
+_RELEASE_TIMING = {
+    incident.R2A9_PROFILE: incident.R2A9_RELEASE_TIMING,
+    incident.R893_PROFILE: incident.R893_RELEASE_TIMING,
+}
+
+
 def _consumer() -> dict[str, str]:
     return {
         "target_sha": "a" * 40,
@@ -954,7 +960,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         }
         incident.validate_f39_active_baseline(active, recovered_result)
 
-        for profile in (incident.RC7_PROFILE, incident.RA8B_PROFILE, incident.R2A9_PROFILE):
+        for profile in (incident.RC7_PROFILE, incident.RA8B_PROFILE, incident.R2A9_PROFILE, incident.R893_PROFILE):
             with self.subTest(profile=profile.name):
                 self._assert_recovered_host(profile)
 
@@ -969,7 +975,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             "baseline_release_slug": profile.previous_release_slug,
         }
         options = {"host_tools_sha": profile.verifier_host_tools_sha, "profile": profile}
-        if profile in (incident.RA8B_PROFILE, incident.R2A9_PROFILE):
+        if profile in (incident.RA8B_PROFILE, incident.R2A9_PROFILE, incident.R893_PROFILE):
             # Never include the real operation ID. Only the matching synthetic result may pass.
             with self.assertRaisesRegex(incident.IncidentBaselineError, f"{profile.name}_host_output_invalid"):
                 incident.validate_frozen_host_readonly_proof(host, **options)
@@ -1195,6 +1201,9 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             (incident.R2A9_PROFILE, incident.load_r2a9_predecessor,
              "2a9e17dd6d5cb24e3deec6b252908b00443d576f", 18231683674,
              "52730588491", "163207624151", "52728920801", "52730158911", "52730250406"),
+            (incident.R893_PROFILE, incident.load_r893_predecessor,
+             "893d65cb1f03e6910fecfe8bf4f4a5d5349da545", 18399521966,
+             "53134487318", "164540286990", "53133496583", "53134283959", "53134320830"),
         ):
             with self.subTest(profile=profile.name):
                 self.assertEqual(profile.source_sha, source)
@@ -1205,14 +1214,23 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
                 self.assertEqual(profile.autodeploy_run_id, auto)
                 self.assertEqual(profile.backup_run_id, backup)
                 self._assert_recovered_proof(profile, loader)
-                if profile is incident.R2A9_PROFILE:
+                if profile is incident.R893_PROFILE:
+                    self.assertEqual(profile.release_slug, "gha-53134487318-1-893d65cb1f03")
+                    self.assertEqual(profile.previous_source_sha, "6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f")
+                    self.assertEqual(profile.previous_release_slug, "gha-53058530331-1-6fe4d7017c3e")
+                    self.assertEqual(profile.failed_step_number, 26)
+                    self.assertEqual(profile.verifier_host_tools_sha, "06f091310f276bcd1cea6a430a3bfad72b49ad74")
+                    self.assertEqual(profile.incident_host_tools_sha, profile.verifier_host_tools_sha)
+                if profile in (incident.R2A9_PROFILE, incident.R893_PROFILE):
                     self.assertEqual(profile.security_job_count, 26)
-                    self._assert_r2a9_acceptance()
+                    self._assert_recovered_acceptance(profile)
 
-    def _assert_r2a9_acceptance(self) -> None:
-        p = incident.R2A9_PROFILE
-        host = dict(incident.R2A9_HOST_DIGESTS)
-        baseline_archive = "148a685a5c17e4d726fbfaa1d4e8c75eab2766656448a28f7e4a82986edba010"
+    def _assert_recovered_acceptance(self, p: incident.FrozenIncidentProfile) -> None:
+        host = dict(incident._RECOVERED_HOST_DIGESTS[p])
+        baseline_archive = {
+            incident.R2A9_PROFILE: "148a685a5c17e4d726fbfaa1d4e8c75eab2766656448a28f7e4a82986edba010",
+            incident.R893_PROFILE: "b44f5b0a3a0db3f98c615aaabed062c431650d71ffbb75fde4505d65e651b0a5",
+        }[p]
         baseline = {
             "source_sha": p.previous_source_sha, "release_slug": p.previous_release_slug,
             "artifact_sha256": baseline_archive, "release_json_sha256": host["baseline_release_json_sha256"],
@@ -1236,6 +1254,31 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             ))
 
         target = gate(candidate)
+        prior = gate(baseline)
+        if p is incident.R893_PROFILE:
+            inventory = "6772f82d2e6345d36653e43e2a4c9bfbfaea8598d9a86678deae57a061945194"
+            migration = {
+                "baseline_head": "20261231_0062", "candidate_head": "20261231_0062",
+                "baseline_revisions_sha256": inventory, "candidate_revisions_sha256": inventory,
+                "revision_count": 63,
+            }
+            compatibility = {
+                "schema_version": 1, "kind": "platform-candidate-baseline-compatibility", "status": "passed",
+                "baseline": baseline, "candidate": candidate, "alembic": migration,
+                "checks": {"authenticated_archive_metadata": "passed", "release_manifest_identity": "passed",
+                           "single_alembic_head": "passed", "exact_revision_inventory": "passed"},
+            }
+            self._assert_receipt_substitutions(p, host, target, prior, compatibility, (
+                (compatibility, {"schema_version": 2}), (compatibility, {"runtime": {}}),
+                (candidate, {"source_sha": p.previous_source_sha}), (baseline, {"run_id": p.deploy_run_id}),
+                (migration, {"revision_count": 62}), (migration, {"candidate_head": "20261228_0061"}),
+                (migration, {"baseline_head": "20261228_0061", "candidate_head": "20261228_0061"}),
+                (migration, {"baseline_revisions_sha256": "5" * 64, "candidate_revisions_sha256": "5" * 64}),
+                (prior, {"schema_version": 2}), (target, {"schema_version": 2}),
+                (prior, {"security_provenance_digest": "9" * 64}),
+            ))
+            return
+
         binding = {
             "workflow_run_id": p.deploy_run_id, "workflow_run_attempt": "1", "database_oid": 777,
             "database_name": "platformdb_test", "database_schema": "platform",
@@ -1244,7 +1287,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         binding_sha = hashlib.sha256(incident._canonical(
             {**binding, "schema": "platformdb-test-binding-v1"},
         ).rstrip(b"\n")).hexdigest()
-        prior = dict(gate(baseline), schema_version=2, database_oid=777, database_binding_sha256=binding_sha)
+        prior.update(schema_version=2, database_oid=777, database_binding_sha256=binding_sha)
         runtime = {
             **binding, "database_binding_sha256": binding_sha, "schema_version": 1,
             "kind": "platform-candidate-baseline-runtime-compatibility", "status": "passed",
@@ -1274,11 +1317,25 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             "baseline": baseline, "candidate": candidate, "alembic": migration, "runtime": runtime,
             "checks": dict(candidate_receipt.COMPATIBILITY_V2_CHECKS),
         }
+        self._assert_receipt_substitutions(p, host, target, prior, compatibility, (
+            (compatibility, {"schema_version": 1}), (candidate, {"source_sha": p.previous_source_sha}),
+            (baseline, {"run_id": p.deploy_run_id}), (migration, {"baseline_revisions_sha256": "5" * 64}),
+            (migration["added_revision"], {"sha256": "b" * 64}),
+            (migration["added_revision"], {"down_revision": ["20261228_0059"]}),
+            (runtime, {"baseline_acceptance_receipt_sha256": "6" * 64}),
+            (runtime, {"post_migration_head": "20261228_0060"}), (runtime, {"database_oid": 778}),
+            (runtime, {"journeys": []}), (runtime, {"workflow_run_id": p.previous_run_id}),
+            (prior, {"database_binding_sha256": "d" * 64}), (target, {"schema_version": 2}),
+        ))
 
+    def _assert_receipt_substitutions(self, p, host, target, prior, compatibility, substitutions):
         def validate():
             # Rebind ZIP, receipt and runtime hashes even for invalid inputs,
             # so refusal must come from the semantic checks.
-            compatibility["runtime_proof_sha256"] = hashlib.sha256(incident._canonical(runtime)).hexdigest()
+            if p is incident.R2A9_PROFILE:
+                compatibility["runtime_proof_sha256"] = hashlib.sha256(
+                    incident._canonical(compatibility["runtime"]),
+                ).hexdigest()
             target_raw, prior_raw, compat_raw = map(incident._canonical, (target, prior, compatibility))
             target_zip = _zip_payload({"gate-receipt.json": target_raw})
             prior_zip = _zip_payload({"gate-receipt.json": prior_raw, "compatibility-receipt.json": compat_raw})
@@ -1297,27 +1354,17 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
                 baseline_receipt_sha256=hashlib.sha256(prior_raw).hexdigest(),
                 baseline_compatibility_receipt_sha256=hashlib.sha256(compat_raw).hexdigest(),
             )
-            with mock.patch.object(incident, "R2A9_PROFILE", profile):
+            with mock.patch.object(incident, f"{p.name.upper()}_PROFILE", profile):
                 return incident._validate_frozen_acceptance_artifacts(api, host, profile=profile)
 
         self.assertEqual(validate(), (host["candidate_receipt_sha256"], host["baseline_receipt_sha256"],
-                                      baseline_archive))
-        for doc, key, wrong in (
-            (compatibility, "schema_version", 1), (candidate, "source_sha", p.previous_source_sha),
-            (baseline, "run_id", p.deploy_run_id), (migration, "baseline_revisions_sha256", "5" * 64),
-            (migration["added_revision"], "sha256", "b" * 64),
-            (migration["added_revision"], "down_revision", ["20261228_0059"]),
-            (runtime, "baseline_acceptance_receipt_sha256", "6" * 64),
-            (runtime, "post_migration_head", "20261228_0060"), (runtime, "database_oid", 778),
-            (runtime, "journeys", []), (runtime, "workflow_run_id", p.previous_run_id),
-            (prior, "database_binding_sha256", "d" * 64), (target, "schema_version", 2),
-        ):
-            with self.subTest(substitution=key), mock.patch.dict(doc, {key: wrong}):
+                                      prior["artifact_sha256"]))
+        for doc, changes in substitutions:
+            with self.subTest(substitution=tuple(changes)), mock.patch.dict(doc, changes):
                 with self.assertRaises(incident.IncidentBaselineError):
                     validate()
 
-    def _assert_r2a9_materialization(self, active, consumer, env, expected):
-        p = incident.R2A9_PROFILE
+    def _assert_recovered_materialization(self, p, loader, active, consumer, env, expected):
         other, _, fake, _, _ = _e61_cli_fixture(verifier_sha=p.verifier_host_tools_sha)
         fake.auto_workflow["id"] = 340729517
         fake.runs[other.autodeploy_run_id]["workflow_id"] = 340729517
@@ -1325,6 +1372,15 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         fake.runs[p.deploy_run_id] = dict(failed, id=int(p.deploy_run_id), head_sha=p.source_sha)
         fake.runs[other.deploy_run_id] = dict(failed, status="in_progress", conclusion=None)
         jobs = _f39_deploy_jobs()
+        skipped_proofs = ("a8b", "c7", "4ed", "1e61")
+        if p is incident.R893_PROFILE:
+            skipped_proofs = ("2a9", *skipped_proofs)
+            jobs.append({
+                "id": 164540183087, "name": "Cover production / Guard maintenance route",
+                "run_attempt": 1, "status": "completed", "conclusion": "success",
+                "steps": [{"name": "Apply exact maintenance policy", "status": "completed", "conclusion": "success"}],
+            })
+            self.assertEqual(len(jobs), 20)
         ids = {
             p.failed_job_name: p.failed_job_id,
             "Build deterministic host-tools bundle in CI": int(p.host_handoff_producer_job_id),
@@ -1333,7 +1389,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         for job in jobs:
             job.update(run_id=int(p.deploy_run_id), head_sha=p.source_sha, id=ids.get(job["name"], job["id"]))
             if job["name"] == "Verify and seal exact target and baseline archives":
-                for label in ("a8b", "c7", "4ed", "1e61"):
+                for label in skipped_proofs:
                     job["steps"].append({
                         "name": f"Authenticate exact {label} predecessor baseline proof",
                         "status": "completed", "conclusion": "skipped",
@@ -1354,7 +1410,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         for pin in (
             p.security_route, p.security_runtime, p.backup_artifact, p.deploy_input, p.host_handoff,
             p.host_bundle, p.release_artifact, p.target_acceptance, p.baseline_acceptance, p.candidate_handoff,
-            p.previous_release_artifact, incident.R2A9_RELEASE_TIMING,
+            p.previous_release_artifact, _RELEASE_TIMING[p],
         ):
             source = p.previous_source_sha if pin.run_id == p.previous_run_id else p.source_sha
             fake.artifacts.setdefault(pin.run_id, []).append(
@@ -1367,18 +1423,26 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         with mock.patch.object(incident, "_api", return_value=fake), mock.patch.object(
             incident, "_RECOVERED_JOB_DIGESTS", {p: synthetic},
         ):
-            self.assertEqual(incident.load_r2a9_predecessor(active, consumer, **options), expected)
+            self.assertEqual(loader(active, consumer, **options), expected)
             qa = next(j for j in jobs if j["name"] == "Dispatch automatic post-deploy live QA")
             with mock.patch.dict(qa, conclusion="success"), self.assertRaises(incident.IncidentBaselineError):
-                incident.load_r2a9_predecessor(active, consumer, **options)
+                loader(active, consumer, **options)
             with mock.patch.dict(fake.runs[p.deploy_run_id], run_attempt=2), self.assertRaises(
                 incident.IncidentBaselineError,
             ):
-                incident.load_r2a9_predecessor(active, consumer, **options)
+                loader(active, consumer, **options)
+            if p is incident.R893_PROFILE:
+                guard = jobs[-1]
+                for changes in ({"id": 1}, {"conclusion": "skipped"}, {"head_sha": p.previous_source_sha}):
+                    with mock.patch.dict(guard, changes), self.assertRaises(incident.IncidentBaselineError):
+                        loader(active, consumer, **options)
+                jobs.pop()
+                with self.assertRaises(incident.IncidentBaselineError):
+                    loader(active, consumer, **options)
 
     def _assert_recovered_proof(self, profile: incident.FrozenIncidentProfile, loader) -> None:
         consumer = _consumer()
-        if profile is incident.R2A9_PROFILE:
+        if profile in _RELEASE_TIMING:
             other = incident.E61_PROFILE
             consumer.update(target_sha=other.source_sha, deploy_run_id=other.deploy_run_id,
                             security_run_id=other.security_run_id, autodeploy_run_id=other.autodeploy_run_id)
@@ -1408,10 +1472,8 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
             frozen[f"{field}_artifact_id"] = str(pin.artifact_id)
             frozen[f"{field}_artifact_digest"] = pin.digest
         frozen.update(incident._RECOVERED_HOST_DIGESTS[profile])
-        if profile is incident.RA8B_PROFILE:
-            frozen["host_readonly_output_sha256"] = incident.RA8B_HOST_OUTPUT_SHA256
-        if profile is incident.R2A9_PROFILE:
-            frozen["host_readonly_output_sha256"] = incident.R2A9_HOST_OUTPUT_SHA256
+        if profile in (incident.RA8B_PROFILE, incident.R2A9_PROFILE, incident.R893_PROFILE):
+            frozen["host_readonly_output_sha256"] = getattr(incident, f"{profile.name.upper()}_HOST_OUTPUT_SHA256")
         frozen["release_archive_sha256"] = frozen.pop("archive_sha256")
         sealed = incident.build_frozen_proof(consumer, frozen, profile=profile)
         self.assertEqual(incident.validate_frozen_proof(sealed, consumer, profile=profile), sealed)
@@ -1439,8 +1501,8 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
                 f"{profile.name.upper()}_BASELINE_PROOF_AUTHENTICATED": "true",
                 f"{profile.name.upper()}_BASELINE_PROOF_SHA256": hashlib.sha256(raw).hexdigest(),
             }
-            if profile is incident.R2A9_PROFILE:
-                self._assert_r2a9_materialization(active, consumer, env, frozen)
+            if profile in _RELEASE_TIMING:
+                self._assert_recovered_materialization(profile, loader, active, consumer, env, frozen)
             for mode, overrides in (
                 ("baseline-reconcile", {}), ("recovery-deploy", {}), ("deploy", {"pending_operation": True}),
                 ("deploy", {"source_sha": "e" * 40}), ("deploy", {"release_slug": profile.previous_release_slug}),
@@ -1472,7 +1534,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
                     incident.validate_frozen_proof(
                         dict(sealed, incident={**frozen, key: "f" * 64}), consumer, profile=profile,
                     )
-            if profile in (incident.RA8B_PROFILE, incident.R2A9_PROFILE):
+            if profile in (incident.RA8B_PROFILE, incident.R2A9_PROFILE, incident.R893_PROFILE):
                 with self.assertRaises(incident.IncidentBaselineError):
                     incident.validate_frozen_proof(
                         dict(sealed, incident={**frozen, "host_readonly_output_sha256": "f" * 64}),
@@ -1843,6 +1905,7 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         for profile, job_id in (
             (incident.RC7_PROFILE, 160906777095), (incident.RA8B_PROFILE, 162145057885),
             (incident.R2A9_PROFILE, 163197677039),
+            (incident.R893_PROFILE, 164537662886),
         ):
             with self.subTest(profile=profile.name):
                 self._assert_recovered_history(profile, dict(backup, id=job_id))
@@ -1865,14 +1928,21 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         ):
             source = profile.previous_source_sha if pin.run_id == profile.previous_run_id else profile.source_sha
             rows.setdefault(pin.run_id, []).append(_e61_artifact_row(pin, run_id=pin.run_id, source_sha=source))
-        if profile is incident.R2A9_PROFILE:
+        if profile in _RELEASE_TIMING:
             rows[profile.deploy_run_id].append(_e61_artifact_row(
-                incident.R2A9_RELEASE_TIMING, run_id=profile.deploy_run_id, source_sha=profile.source_sha,
+                _RELEASE_TIMING[profile], run_id=profile.deploy_run_id, source_sha=profile.source_sha,
             ))
         api = mock.Mock()
         api.backup_artifacts.side_effect = rows.__getitem__
         incident._revalidate_recovered_artifacts(api, profile=profile)
-        if profile is incident.R2A9_PROFILE:
+        if profile in _RELEASE_TIMING:
+            artifacts = rows[profile.deploy_run_id]
+            self.assertEqual(len(artifacts), 8)
+            for index in range(len(artifacts)):
+                with self.subTest(missing=artifacts[index]["name"]), mock.patch.dict(
+                    rows, {profile.deploy_run_id: artifacts[:index] + artifacts[index + 1:]},
+                ), self.assertRaises(incident.IncidentBaselineError):
+                    incident._revalidate_recovered_artifacts(api, profile=profile)
             for name in ("live-qa", "actual-deployment-reconciliation", "unexpected"):
                 rows[profile.deploy_run_id].append({"name": f"platform-{name}-{profile.deploy_run_id}-1"})
                 with self.subTest(extra=name), self.assertRaises(incident.IncidentBaselineError):
@@ -1928,13 +1998,14 @@ class IncidentDeployBaselineContractTests(unittest.TestCase):
         frozen = {
             (profile.source_sha, int(profile.security_run_id), int(profile.security_attempt))
             for profile in incident.FROZEN_PROFILES.values()
-            if profile is not incident.R2A9_PROFILE
+            if profile not in (incident.R2A9_PROFILE, incident.R893_PROFILE)
         }
         frozen.add((incident.INCIDENT_SOURCE_SHA, int(incident.SECURITY_RUN_ID), int(incident.SECURITY_RUN_ATTEMPT)))
         self.assertEqual(provenance.FROZEN_SECURITY_ATTEMPTS, frozen)
         self.assertEqual(len(frozen), 6)
-        self.assertEqual(len(incident.FROZEN_PROFILES), 6)
+        self.assertEqual(len(incident.FROZEN_PROFILES), 7)
         self.assertNotIn((incident.R2A9_PROFILE.source_sha, 52728920801, 1), frozen)
+        self.assertNotIn((incident.R893_PROFILE.source_sha, 53133496583, 1), frozen)
         self.assertEqual(len(provenance.RECOVERY_REQUIRED_SECURITY_JOBS | provenance.RECOVERY_SKIPPED_SECURITY_JOBS), 26)
         self.assertEqual(len(provenance.FROZEN_REQUIRED_SECURITY_JOBS | provenance.RECOVERY_SKIPPED_SECURITY_JOBS), 24)
         self.assertEqual(

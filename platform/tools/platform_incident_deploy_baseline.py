@@ -743,17 +743,111 @@ R2A9_RELEASE_TIMING = _pin(
     "sha256:0ea34a3728356d1717064e3e05cad51fbfd5ee52d6b4fe91c79ebca9544eca04", 935,
 )
 
+R893_HOST_TOOLS_SHA = "06f091310f276bcd1cea6a430a3bfad72b49ad74"
+R893_PROFILE = FrozenIncidentProfile(
+    name="r893", source_sha="893d65cb1f03e6910fecfe8bf4f4a5d5349da545",
+    deploy_run_id="53134487318", deploy_attempt="1",
+    release_slug="gha-53134487318-1-893d65cb1f03",
+    failed_job_id=164540286990, failed_job_name="Deploy production",
+    failed_step="Run production preflight or deployment", failed_step_number=26,
+    security_run_id="53133496583", security_attempt="1",
+    security_route=_pin("53133496583", 18399555985,
+        "platform-ci-route-53133496583-1",
+        "sha256:ecba9961a74bd00192c72f09865b6f26a474f1ad49d977cdd8992f2a06721fed",
+        600),
+    security_runtime=_pin("53133496583", 18399485922,
+        "platform-release-runtime-proof-53133496583-1",
+        "sha256:7940918db9046bd40124fea035f548d7abb1b9837324aff64c37aa679c4f0a1b",
+        2_394),
+    security_job_count=26, autodeploy_run_id="53134283959", autodeploy_attempt="1",
+    backup_run_id="53134320830", backup_attempt="1", backup_job_id=164537662886,
+    backup_artifact=_pin("53134320830", 18399223174,
+        "platform-backup-success-53134320830-1",
+        "sha256:9380bdf5b5afc428c76eec6dfa0652d6e556a475cbdca76ccd16ed61a2d6d277",
+        986),
+    deploy_input=_pin("53134487318", 18398788408,
+        "platform-production-deploy-input-53134487318-1",
+        "sha256:216f4eab399fc29ca804c9b3c746362617d08845d433d14aca5b2e4e0c383320",
+        419),
+    host_handoff=_pin("53134487318", 18398239889,
+        "platform-host-tools-handoff-53134487318-1",
+        "sha256:9dd0f021219ce1202798ce4c08c93bee73db153431ae9e4658a6eecfd3cdf13b",
+        745),
+    host_handoff_producer_job_id="164538305287", host_verifier_job_id="164538371429",
+    host_bundle=_pin("53134487318", 18399307267,
+        "platform-host-tools-bundle-53134487318-1",
+        "sha256:0b89debe3f7e734917140b834ca5d8d0827789cd1c67de6a299853652cd00949",
+        515_616, 8 * 1024 * 1024),
+    release_artifact=_pin("53134487318", 18399521966,
+        "platform-release-artifact-53134487318-1",
+        "sha256:3026e0b075ab937403a9aef291c8f21849e2793563aaabbc9bc37fcfba6b0a6f",
+        79_575_072, MAX_RELEASE_ARTIFACT_BYTES),
+    target_acceptance=_pin("53134487318", 18400330417,
+        "platform-candidate-acceptance-53134487318-1",
+        "sha256:c61a4c13c71f8bc75ba1fc208c24164220f4069174c823d541fa4c714da4f39e",
+        1_024),
+    baseline_acceptance=_pin("53134487318", 18399763645,
+        "platform-baseline-candidate-acceptance-53134487318-1",
+        "sha256:d5cf53e89034a1196c5091a967e0e7a01e024e924d69e5b782be2a2341cc4887",
+        1_852),
+    candidate_handoff=_pin("53134487318", 18400141238,
+        "platform-candidate-acceptance-inputs-53134487318-1",
+        "sha256:de163c395eb22df7e4740878d8658731830b7d08a6902352033af96cb358fd3e",
+        159_191_445, 256 * 1024 * 1024),
+    previous_source_sha="6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f",
+    previous_release_slug="gha-53058530331-1-6fe4d7017c3e", previous_run_id="53058530331",
+    previous_release_artifact=_pin("53058530331", 18367424558,
+        "platform-release-artifact-53058530331-1",
+        "sha256:a5f2595445711be62b8e320c626e3e6b9c67f82a612814d55658aab119de26d3",
+        79_566_491, MAX_RELEASE_ARTIFACT_BYTES),
+    incident_host_tools_sha=R893_HOST_TOOLS_SHA, verifier_host_tools_sha=R893_HOST_TOOLS_SHA,
+    proof_kind="platform-incident-active-baseline-r893-input",
+    proof_member="r893-baseline-input.json",
+    proof_artifact_prefix="platform-incident-active-baseline-r893-",
+    proof_steps=("Verify exact active 893 baseline on the live host",
+                 "Create exact 893 predecessor baseline proof",
+                 "Publish exact 893 predecessor baseline proof"),
+    sealer_auth_step="Authenticate exact 2a9 predecessor baseline proof",
+    sealer_auth_conclusion="skipped",
+    incident_keys=F39_INCIDENT_KEYS,
+)
+R893_JOB_DIGESTS = MappingProxyType({
+    "security": "323753e790df96a8cdd2ce4187d8118d729987d4dd32f185f8cbb45c02022894",
+    "auto": "b3b388650d73d838a0f3e315c031f64924e0f887d805a8546a2d766cc9bd53fb",
+    "backup": "77cc57eabfff4493f3f7da9ef8f933e0703b92fe494a94698f8caee54f260d27",
+    "deploy": "3674bebbe3e8ca23c170fa84f83f754ae335f339d53a3fe3b02f211694ed9d63",
+})
+R893_HOST_DIGESTS = MappingProxyType({
+    "release_json_sha256": "64b5afe00955332c00cea1da82b1820d1f13d2bc6d044a42cc9fa7c7140382df",
+    "archive_sha256": "df778cd8e96f786a2a265b851dad4980160905cc277d10f28a239af9dcb5d3bb",
+    "baseline_release_json_sha256": "83c3f9a772a6640412953cc1f9fc82869b31d24cf553bc2138f959ead9ae588d",
+    "candidate_unit_config_sha256": "a02c80eb06d6d7220150d3b037a92246a8370196f588839160aaaa071b1134b5",
+    "candidate_receipt_sha256": "8845d088a41141b596745576a4aadb5f6bc8b661db3abb65cbd322c8192d3034",
+    "baseline_receipt_sha256": "dea5b1e42e08d26019ff1b01bbf6cf927733864f8c43f201ec0ab9c8f94ded37",
+    "baseline_compatibility_receipt_sha256": "8712f4459698e78cdb7e3fbb3c74ddf298657179056444428ff68aa99d7dec19",
+    "host_proof_sha256": "386e9505ab19333d4addec2f45bb054506063650c209b038eff295e9169ed11a",
+    "opened_receipt_sha256": "2fa4445b4ceb4d1b3875c72b08b1f34ac4bbf73fc7f3578e687fba2e527fbd06",
+})
+R893_HOST_OUTPUT_SHA256 = "0f5616f20e170e4ce313bc52eb06ee2bfdf808b3281ea9e4705ebb21cafe1c64"
+R893_RELEASE_TIMING = _pin(
+    "53134487318", 18399038808, "platform-release-timing-53134487318-1",
+    "sha256:41164ff45fd277bd14f477bfdcde1fbd5d0e371dace225b9306c250a7fa93dbe", 895,
+)
+
 _RECOVERED_JOB_DIGESTS = MappingProxyType({
     RC7_PROFILE: RC7_JOB_DIGESTS, RA8B_PROFILE: RA8B_JOB_DIGESTS, R2A9_PROFILE: R2A9_JOB_DIGESTS,
+    R893_PROFILE: R893_JOB_DIGESTS,
 })
 _RECOVERED_HOST_DIGESTS = MappingProxyType({
     RC7_PROFILE: RC7_HOST_DIGESTS, RA8B_PROFILE: RA8B_HOST_DIGESTS, R2A9_PROFILE: R2A9_HOST_DIGESTS,
+    R893_PROFILE: R893_HOST_DIGESTS,
 })
 
 FROZEN_PROFILES = MappingProxyType({
     "f39": F39_PROFILE, "e61": E61_PROFILE, "r4ed": R4ED_PROFILE, "rc7": RC7_PROFILE,
     "ra8b": RA8B_PROFILE,
     "r2a9": R2A9_PROFILE,
+    "r893": R893_PROFILE,
 })
 
 
@@ -768,6 +862,8 @@ def _profile_for_command(command: str) -> FrozenIncidentProfile | None:
         return FROZEN_PROFILES["ra8b"]
     if command in {"create-r2a9-proof", "verify-r2a9-proof-artifact"}:
         return FROZEN_PROFILES["r2a9"]
+    if command in {"create-r893-proof", "verify-r893-proof-artifact"}:
+        return FROZEN_PROFILES["r893"]
     if command in {"create-r4ed-proof", "verify-r4ed-proof-artifact"}:
         return FROZEN_PROFILES["r4ed"]
     return None
@@ -947,6 +1043,8 @@ def validate_frozen_host_readonly_proof(
         raise IncidentBaselineError("ra8b_host_output_invalid")
     if profile is R2A9_PROFILE and hashlib.sha256(_canonical(value)).hexdigest() != R2A9_HOST_OUTPUT_SHA256:
         raise IncidentBaselineError("r2a9_host_output_invalid")
+    if profile is R893_PROFILE and hashlib.sha256(_canonical(value)).hexdigest() != R893_HOST_OUTPUT_SHA256:
+        raise IncidentBaselineError("r893_host_output_invalid")
     return dict(value)
 
 
@@ -1125,6 +1223,8 @@ def validate_frozen_proof(
         fixed["host_readonly_output_sha256"] = RA8B_HOST_OUTPUT_SHA256
     if profile is R2A9_PROFILE:
         fixed["host_readonly_output_sha256"] = R2A9_HOST_OUTPUT_SHA256
+    if profile is R893_PROFILE:
+        fixed["host_readonly_output_sha256"] = R893_HOST_OUTPUT_SHA256
     if profile.nested_proof_pin is not None:
         fixed.update({
             "verifier_host_tools_sha": profile.verifier_host_tools_sha,
@@ -1427,9 +1527,12 @@ def _validate_frozen_deploy_jobs(
         if not isinstance(name, str) or name in by_name:
             raise IncidentBaselineError(f"{prefix}_deploy_jobs_ambiguous")
         by_name[name] = row
-    if set(by_name) != set(_DEPLOY_JOB_OUTCOMES):
+    outcomes = _DEPLOY_JOB_OUTCOMES
+    if profile is R893_PROFILE:
+        outcomes = outcomes | {"Cover production / Guard maintenance route": "success"}
+    if set(by_name) != set(outcomes):
         raise IncidentBaselineError(f"{prefix}_deploy_job_inventory_invalid")
-    for name, conclusion in _DEPLOY_JOB_OUTCOMES.items():
+    for name, conclusion in outcomes.items():
         job = by_name[name]
         if job.get("status") != "completed" or job.get("conclusion") != conclusion:
             raise IncidentBaselineError(f"{prefix}_deploy_job_outcome_invalid")
@@ -1484,7 +1587,11 @@ def _validate_frozen_deploy_jobs(
         _assert_step(sealer, "Authenticate exact 4ed predecessor baseline proof", "skipped")
     if profile is RA8B_PROFILE:
         _assert_step(sealer, "Authenticate exact 1e61 predecessor baseline proof", "skipped")
-    if profile is R2A9_PROFILE:
+    if profile is R893_PROFILE:
+        cover = _job_by_id(rows, 164540183087, "Cover production / Guard maintenance route")
+        _assert_step(cover, "Apply exact maintenance policy", "success")
+        _assert_step(sealer, "Authenticate exact a8b predecessor baseline proof", "skipped")
+    if profile in (R2A9_PROFILE, R893_PROFILE):
         _assert_step(sealer, "Authenticate exact c7 predecessor baseline proof", "skipped")
         _assert_step(sealer, "Authenticate exact 1e61 predecessor baseline proof", "skipped")
         _assert_step(failed, "Upload opened-release reconciliation evidence", "skipped")
@@ -1721,6 +1828,11 @@ def _validate_frozen_acceptance_artifacts(
             or checks != {"authenticated_archive_metadata": "passed", "release_manifest_identity": "passed",
                           "single_alembic_head": "passed", "exact_revision_inventory": "passed"}):
         raise IncidentBaselineError(f"{prefix}_baseline_compatibility_result_invalid")
+    if profile is R893_PROFILE and (
+        alembic["baseline_head"] != "20261231_0062" or alembic["revision_count"] != 63
+        or alembic["baseline_revisions_sha256"] != "6772f82d2e6345d36653e43e2a4c9bfbfaea8598d9a86678deae57a061945194"
+    ):
+        raise IncidentBaselineError("r893_baseline_migration_invalid")
     return target_receipt_sha, baseline_receipt_sha, baseline_archive_sha
 
 
@@ -2012,8 +2124,8 @@ def authenticate_frozen_incident_and_build_fields(
         api, run_id=F39_DEPLOY_RUN_ID,
         name=f"platform-actual-deployment-reconciliation-{F39_DEPLOY_RUN_ID}-{F39_DEPLOY_ATTEMPT}",
     )
-    if profile is R2A9_PROFILE:
-        _validate_r2a9_deploy_artifacts(api)
+    if profile in _RECOVERED_TIMING:
+        _validate_deploy_artifact_inventory(api, profile=profile)
 
     manifest_digest = route_manifest.get("digest")
     if not isinstance(manifest_digest, str) or _HEX_RE.fullmatch(manifest_digest) is None:
@@ -2504,23 +2616,26 @@ def _verify_frozen_current_artifact(
     _atomic_private_write(args.output_proof, proof_raw)
 
 
-def _validate_r2a9_deploy_artifacts(api: GitHubBackupProofApi) -> None:
+_RECOVERED_TIMING = MappingProxyType({R2A9_PROFILE: R2A9_RELEASE_TIMING, R893_PROFILE: R893_RELEASE_TIMING})
+
+
+def _validate_deploy_artifact_inventory(api: GitHubBackupProofApi, *, profile: FrozenIncidentProfile) -> None:
     """Close the failed child's inventory, including timing and no success or QA receipt."""
-    p = R2A9_PROFILE
-    pins = (p.deploy_input, p.host_handoff, p.host_bundle, p.release_artifact,
-            p.target_acceptance, p.baseline_acceptance, p.candidate_handoff, R2A9_RELEASE_TIMING)
-    rows = api.backup_artifacts(p.deploy_run_id)
+    timing_pin = _RECOVERED_TIMING[profile]
+    pins = (profile.deploy_input, profile.host_handoff, profile.host_bundle, profile.release_artifact,
+            profile.target_acceptance, profile.baseline_acceptance, profile.candidate_handoff, timing_pin)
+    rows = api.backup_artifacts(profile.deploy_run_id)
     if len(rows) != len(pins) or any(not isinstance(row, dict) for row in rows):
-        raise IncidentBaselineError("r2a9_deploy_artifact_inventory_invalid")
+        raise IncidentBaselineError(f"{profile.name}_deploy_artifact_inventory_invalid")
     for pin in pins:
         matches = [row for row in rows if row.get("id") == pin.artifact_id]
         if len(matches) != 1 or matches[0].get("name") != pin.name:
-            raise IncidentBaselineError("r2a9_deploy_artifact_inventory_invalid")
-    timing = _artifact(api, run_id=p.deploy_run_id, artifact_id=R2A9_RELEASE_TIMING.artifact_id,
-                       name=R2A9_RELEASE_TIMING.name, digest=R2A9_RELEASE_TIMING.digest,
-                       expected_size=R2A9_RELEASE_TIMING.size, source_sha=p.source_sha)
+            raise IncidentBaselineError(f"{profile.name}_deploy_artifact_inventory_invalid")
+    timing = _artifact(api, run_id=profile.deploy_run_id, artifact_id=timing_pin.artifact_id,
+                       name=timing_pin.name, digest=timing_pin.digest,
+                       expected_size=timing_pin.size, source_sha=profile.source_sha)
     if timing["workflow_run"].get("run_attempt", 1) != 1:
-        raise IncidentBaselineError("r2a9_artifact_attempt_invalid")
+        raise IncidentBaselineError(f"{profile.name}_artifact_attempt_invalid")
 
 
 def _revalidate_recovered_artifacts(api: GitHubBackupProofApi, *, profile: FrozenIncidentProfile) -> None:
@@ -2540,8 +2655,8 @@ def _revalidate_recovered_artifacts(api: GitHubBackupProofApi, *, profile: Froze
     for prefix in ("platform-actual-deployment", "platform-actual-deployment-reconciliation"):
         _assert_artifact_name_absent(api, run_id=profile.deploy_run_id,
                                      name=f"{prefix}-{profile.deploy_run_id}-{profile.deploy_attempt}")
-    if profile is R2A9_PROFILE:
-        _validate_r2a9_deploy_artifacts(api)
+    if profile in _RECOVERED_TIMING:
+        _validate_deploy_artifact_inventory(api, profile=profile)
 
 
 def _validate_recovered_consumer_runs(
@@ -2604,6 +2719,14 @@ def load_r2a9_predecessor(
 ) -> dict[str, str] | None:
     return _load_predecessor(active, consumer, env=env, mode=mode,
                              host_tools_sha=host_tools_sha, profile=R2A9_PROFILE)
+
+
+def load_r893_predecessor(
+    active: Mapping[str, Any], consumer: Mapping[str, str], *,
+    env: Mapping[str, str], mode: str, host_tools_sha: str,
+) -> dict[str, str] | None:
+    return _load_predecessor(active, consumer, env=env, mode=mode,
+                             host_tools_sha=host_tools_sha, profile=R893_PROFILE)
 
 
 def _load_predecessor(
@@ -2678,6 +2801,7 @@ def _parser() -> argparse.ArgumentParser:
         "create-rc7-proof", "verify-rc7-proof-artifact",
         "create-ra8b-proof", "verify-ra8b-proof-artifact",
         "create-r2a9-proof", "verify-r2a9-proof-artifact",
+        "create-r893-proof", "verify-r893-proof-artifact",
         "create-r4ed-proof", "verify-r4ed-proof-artifact",
     ):
         child = sub.add_parser(name)
@@ -2697,7 +2821,7 @@ def _parser() -> argparse.ArgumentParser:
     verify_f39.add_argument("--artifact-id", required=True, type=int)
     verify_f39.add_argument("--artifact-digest", required=True)
     verify_f39.add_argument("--output-proof", required=True, type=Path)
-    for profile_name in ("e61", "r4ed", "rc7", "ra8b", "r2a9"):
+    for profile_name in ("e61", "r4ed", "rc7", "ra8b", "r2a9", "r893"):
         create_profile = sub.choices[f"create-{profile_name}-proof"]
         create_profile.add_argument("--incident-source-sha", required=True)
         create_profile.add_argument("--host-proof-path", required=True, type=Path)
@@ -2741,7 +2865,7 @@ def main(argv: list[str] | None = None) -> int:
     profile = _profile_for_command(args.command)
     try:
         consumer = validate_consumer_binding(args, env)
-        if (profile is not None and profile.name in {"e61", "r4ed", "rc7", "ra8b", "r2a9"}
+        if (profile is not None and profile.name in {"e61", "r4ed", "rc7", "ra8b", "r2a9", "r893"}
                 and args.incident_source_sha != profile.source_sha):
             raise IncidentBaselineError("incident_source_binding_invalid")
         expected_host_tools_sha = (
@@ -2751,7 +2875,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.host_tools_sha != expected_host_tools_sha):
             raise IncidentBaselineError("host_tools_generation_invalid")
         if args.command in {"create-proof", "create-f39-proof", "create-e61-proof", "create-r4ed-proof",
-                            "create-rc7-proof", "create-ra8b-proof", "create-r2a9-proof"}:
+                            "create-rc7-proof", "create-ra8b-proof", "create-r2a9-proof", "create-r893-proof"}:
             host, host_raw = _read_closed_json(args.host_proof_path, max_bytes=16_384)
             if host_raw != _canonical(host):
                 prefix = f"{profile.name}_" if profile is not None else ""

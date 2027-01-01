@@ -3936,7 +3936,13 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         ):
             self.assertIn(path, sealer_source_guard)
         self.assertIn("exec /usr/bin/env -u BASH_ENV -u ENV /usr/bin/bash --noprofile --norc -euo pipefail", baseline_artifact)
-        self.assertIn("platform_candidate_baseline_materializer.sh", baseline_artifact)
+        self.assertIn("materializer=platform/tools/platform_candidate_baseline_materializer.sh", baseline_artifact)
+        materializer_guard = baseline_artifact.split('for relative in "$materializer"', 1)[1].split("done", 1)[0]
+        self.assertIn('[[ -f "$helper" && ! -L "$helper" ]]', materializer_guard)
+        self.assertIn('rev-parse "$TARGET_SHA:$relative"', materializer_guard)
+        self.assertIn('hash-object -- "$helper"', materializer_guard)
+        self.assertIn('[[ "$actual_blob" = "$expected_blob" ]]', materializer_guard)
+        self.assertIn('pipefail "$trusted_source/$materializer"', baseline_artifact)
         self.assertNotIn("<<'PY'", baseline_artifact)
         python_commands = [
             line for line in materializer_shell.splitlines()
@@ -4159,7 +4165,6 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
         ra8b_host = _named_step_block(host_capability, "Verify exact active a8b baseline on the live host")
         ra8b_create = _named_step_block(host_capability, "Create exact a8b predecessor baseline proof")
-        ra8b_publish = _named_step_block(host_capability, "Publish exact a8b predecessor baseline proof")
         ra8b_verify = _named_step_block(sealer, "Authenticate exact a8b predecessor baseline proof")
         for step in (ra8b_host, ra8b_verify):
             self.assertIn("inputs.mode == 'deploy'", step)
@@ -4176,45 +4181,31 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             self.assertIn("--consumer-security-run-id", step)
             self.assertIn("--consumer-autodeploy-run-id", step)
         self.assertIn("create-ra8b-proof", ra8b_create)
-        self.assertIn("steps.verify_ra8b_active_baseline_on_host.outcome == 'success'", ra8b_create)
-        self.assertIn("steps.create_ra8b_baseline_proof.outcome == 'success'", ra8b_publish)
         self.assertIn("verify-ra8b-proof-artifact", ra8b_verify)
-        self.assertIn("steps.verify_ra8b_baseline_proof.outputs.authenticated", baseline_artifact)
-        self.assertIn("steps.verify_ra8b_baseline_proof.outputs.proof_sha256", baseline_artifact)
-        self.assertIn("load_ra8b_predecessor", materializer_source)
-        self.assertIn("ra8b_first_parent_invalid", materializer_source)
-        self.assertIn("a8b predecessor baseline artifact differs from its authenticated proof", materializer_shell)
-        self.assertIn("a8b predecessor baseline archive differs from its authenticated proof", materializer_shell)
-        self.assertIn("retention-days: 1", ra8b_publish)
         self.assertIn("18100544651", materializer_shell)
         self.assertIn("RA8B_HOST_DIGESTS", materializer_shell)
-        self.assertIn("needs.host-capability-preflight.outputs.ra8b_baseline_proof_artifact_digest", ra8b_verify)
-        self.assertIn("needs.host-capability-preflight.outputs.ra8b_baseline_proof_artifact_id", ra8b_verify)
-        self.assertNotIn("RA8B_BASELINE_PROOF", production)
 
-        # Each fixed profile retains its own named steps and upload. The
-        # shared scripts select only exact pairs before running any command.
-        r2a9 = incident_baseline.R2A9_PROFILE
-        host, create, publish = (_named_step_block(host_capability, step) for step in r2a9.proof_steps)
-        verify = _named_step_block(sealer, "Authenticate exact 2a9 predecessor baseline proof")
-        for step in (host, verify):
-            self.assertIn("inputs.mode == 'deploy'", step)
-            self.assertIn("github.actor == 'github-actions[bot]'", step)
-            self.assertIn(r2a9.source_sha, step)
-            self.assertIn(r2a9.release_slug, step)
-        for anchor, original, alias in (
-            ("recovered_host", ra8b_host, host), ("recovered_create", ra8b_create, create),
-            ("recovered_seal", ra8b_verify, verify),
+        # The host, create and sealer scripts select only exact pairs.
+        # c7 and 4ed still require their own host verifier generations.
+        shared_host = (incident_baseline.RA8B_PROFILE, incident_baseline.R2A9_PROFILE,
+                       incident_baseline.R893_PROFILE)
+        shared_proof = (*shared_host, incident_baseline.RC7_PROFILE, incident_baseline.R4ED_PROFILE)
+        for anchor, original, profiles in (
+            ("recovered_host", ra8b_host, shared_host),
+            ("recovered_create", ra8b_create, shared_proof),
+            ("recovered_seal", ra8b_verify, shared_proof),
         ):
             self.assertIn(f"run: &{anchor} |", original)
-            self.assertIn(f"run: *{anchor}", alias)
             if anchor != "recovered_seal":
                 self.assertIn(f"env: &{anchor}_env", original)
-                self.assertIn(f"env: *{anchor}_env", alias)
             selector = original.split('case "$ACTIVE_PAIR" in', 1)[1].split("esac", 1)[0]
-            self.assertEqual(selector.count(";;"), 3)
+            self.assertEqual(selector.count(";;"), len(profiles) + 1)
             self.assertIn("*) exit 1 ;;", selector)
-            for profile in (incident_baseline.RA8B_PROFILE, r2a9):
+            self.assertCountEqual(
+                [branch.strip().split(")", 1)[0] for branch in selector.split(";;") if branch.strip()],
+                [f"{profile.source_sha}:{profile.release_slug}" for profile in profiles] + ["*"],
+            )
+            for profile in profiles:
                 branch = selector.split(f"{profile.source_sha}:{profile.release_slug})", 1)[1].split(";;", 1)[0]
                 self.assertIn(f"profile={profile.name}", branch)
                 if anchor == "recovered_host":
@@ -4223,94 +4214,85 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                     self.assertIn(f"--expected-run-id {profile.deploy_run_id} --expected-run-attempt 1", branch)
                 else:
                     self.assertIn(f"--incident-source-sha {profile.source_sha}", branch)
-                    self.assertIn(f"{profile.name}-proof", branch)
                     self.assertIn('platform_incident_deploy_baseline.py" "$@"', original)
-        self.assertIn("steps.verify_r2a9_active_baseline_on_host.outcome == 'success'", create)
-        self.assertIn("steps.create_r2a9_baseline_proof.outcome == 'success'", publish)
-        self.assertIn(r2a9.proof_artifact_prefix, publish)
-        self.assertIn(r2a9.proof_member, publish)
-        self.assertIn("retention-days: 1", publish)
-        for field in ("artifact_id", "artifact_digest"):
-            self.assertIn(f"needs.host-capability-preflight.outputs.r2a9_baseline_proof_{field}", verify)
-        for field in ("authenticated", "proof_sha256"):
-            self.assertIn(f"steps.verify_r2a9_baseline_proof.outputs.{field}", baseline_artifact)
-        self.assertNotIn("R2A9_BASELINE_PROOF", production)
-        for label in ("ra8b", "r2a9", "rc7", "r4ed"):
+                    if anchor == "recovered_create":
+                        self.assertIn(f"set -- create-{profile.name}-proof ", branch)
+                    else:
+                        self.assertIn(f"set -- verify-{profile.name}-proof-artifact ", branch)
+                        self.assertIn(f"id=${profile.name.upper()}_BASELINE_PROOF_ARTIFACT_ID", branch)
+                        self.assertIn(f"digest=${profile.name.upper()}_BASELINE_PROOF_ARTIFACT_DIGEST", branch)
+
+        for profile in shared_proof:
+            label = profile.name
+            title = label.removeprefix("r")
+            host, create, publish = (_named_step_block(host_capability, step) for step in profile.proof_steps)
+            verify = _named_step_block(sealer, f"Authenticate exact {title} predecessor baseline proof")
+            for step in (host, verify):
+                self.assertIn("inputs.mode == 'deploy'", step)
+                self.assertIn("github.actor == 'github-actions[bot]'", step)
+                self.assertIn(profile.source_sha, step)
+                self.assertIn(profile.release_slug, step)
+            self.assertNotIn("GH_TOKEN", host)
+            self.assertNotIn("PROD_SSH_KEY", create)
+            self.assertNotIn("PROD_SSH_KEY", verify)
+            if profile is not incident_baseline.RA8B_PROFILE:
+                if profile in shared_host:
+                    self.assertIn("env: *recovered_host_env", host)
+                    self.assertIn("run: *recovered_host", host)
+                self.assertIn("env: *recovered_create_env", create)
+                self.assertIn("run: *recovered_create", create)
+                self.assertIn("run: *recovered_seal", verify)
+            self.assertIn("ACTIVE_PAIR: ${{ needs.host-capability-preflight.outputs.baseline_source_sha }}:"
+                          "${{ needs.host-capability-preflight.outputs.baseline_release_slug }}", verify)
+            self.assertIn(f"steps.verify_{label}_active_baseline_on_host.outcome == 'success'", create)
+            self.assertIn(f"steps.create_{label}_baseline_proof.outcome == 'success'", publish)
+            self.assertIn(profile.proof_artifact_prefix + "${{ github.run_id }}-${{ github.run_attempt }}", publish)
+            self.assertIn(profile.proof_member, publish)
+            self.assertIn("retention-days: 1", publish)
+            self.assertIn("if-no-files-found: error", publish)
+            for field in ("artifact_id", "artifact_digest"):
+                self.assertIn(f"needs.host-capability-preflight.outputs.{label}_baseline_proof_{field}", verify)
+            for field in ("authenticated", "proof_sha256"):
+                self.assertIn(f"steps.verify_{label}_baseline_proof.outputs.{field}", baseline_artifact)
+            self.assertNotIn(f"{label.upper()}_BASELINE_PROOF", production)
             self.assertIn(
                 f'export {label.upper()}_BASELINE_PROOF_PATH="$RUNNER_TEMP/platform-incident-active-baseline-{label}/'
                 f'sealed-{label}-baseline-input.json"', materializer_shell,
             )
-        self.assertIn("load_r2a9_predecessor", materializer_source)
-        self.assertIn("r2a9_first_parent_invalid", materializer_source)
-        self.assertIn('"$r2a9_release_artifact_id" == 18231683674', materializer_shell)
-        self.assertIn('artifact_id="$r2a9_release_artifact_id"', materializer_shell)
-        missing = materializer_shell.split('if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/', 1)[1]
-        refusal = missing.split('if [[ "$baseline_r2a9" == true ]]; then', 1)[1].split("fi\n", 1)[0]
-        self.assertIn("exit 1", refusal)
-        self.assertNotIn("fallback", refusal)
-        self.assertLess(materializer_shell.index('if r2a9_text == "true":'),
-                        materializer_shell.index('if value.get("expired") is True:'))
-        self.assertIn("pin = R2A9_PROFILE.release_artifact", materializer_shell)
-        self.assertIn("2a9 predecessor baseline artifact differs from its authenticated proof", materializer_shell)
-        self.assertIn('archive_sha != R2A9_HOST_DIGESTS["archive_sha256"]', materializer_shell)
-        self.assertIn('release_json_sha != R2A9_HOST_DIGESTS["release_json_sha256"]', materializer_shell)
+            self.assertIn(f"load_{label}_predecessor", materializer_source)
+            self.assertIn(f"{label}_first_parent_invalid", materializer_source)
+            self.assertIn(f"{title} predecessor baseline artifact differs from its authenticated proof", materializer_shell)
+            self.assertIn(f"{title} predecessor baseline archive differs from its authenticated proof", materializer_shell)
 
-        rc7_host = _named_step_block(host_capability, "Verify exact active c7 baseline on the live host")
-        rc7_create = _named_step_block(host_capability, "Create exact c7 predecessor baseline proof")
-        rc7_publish = _named_step_block(host_capability, "Publish exact c7 predecessor baseline proof")
-        rc7_verify = _named_step_block(sealer, "Authenticate exact c7 predecessor baseline proof")
-        for step in (rc7_host, rc7_verify):
-            self.assertIn("inputs.mode == 'deploy'", step)
-            self.assertIn("github.actor == 'github-actions[bot]'", step)
-            self.assertIn("c7ecad385add59c2fcad73e4f60d3a9904c072d7", step)
-            self.assertIn("gha-52040346712-1-c7ecad385add", step)
-        self.assertIn("verify-active-release-from-receipts", rc7_host)
-        self.assertIn("--expected-run-id 52040346712 --expected-run-attempt 1", rc7_host)
-        self.assertIn("4114b9641dc9dc285d496c1b00e916a42cb1805e", rc7_host)
-        self.assertNotIn("GH_TOKEN", rc7_host)
-        for step in (rc7_create, rc7_verify):
-            self.assertNotIn("PROD_SSH_KEY", step)
-            self.assertIn("--incident-source-sha c7ecad385add59c2fcad73e4f60d3a9904c072d7", step)
-            self.assertIn("--consumer-security-run-id", step)
-            self.assertIn("--consumer-autodeploy-run-id", step)
-        self.assertIn("create-rc7-proof", rc7_create)
-        self.assertIn("steps.verify_rc7_active_baseline_on_host.outcome == 'success'", rc7_create)
-        self.assertIn("steps.create_rc7_baseline_proof.outcome == 'success'", rc7_publish)
-        self.assertIn("verify-rc7-proof-artifact", rc7_verify)
-        self.assertIn("steps.verify_rc7_baseline_proof.outputs.authenticated", baseline_artifact)
-        self.assertIn("steps.verify_rc7_baseline_proof.outputs.proof_sha256", baseline_artifact)
-        self.assertIn("load_rc7_predecessor", materializer_source)
-        self.assertIn("rc7_first_parent_invalid", materializer_source)
-        self.assertIn("c7 predecessor baseline artifact differs from its authenticated proof", materializer_shell)
-        self.assertIn("c7 predecessor baseline archive differs from its authenticated proof", materializer_shell)
-        r4ed_host = _named_step_block(host_capability, "Verify exact active 4ed baseline on the live host")
-        r4ed_create = _named_step_block(host_capability, "Create exact 4ed predecessor baseline proof")
-        r4ed_publish = _named_step_block(host_capability, "Publish exact 4ed predecessor baseline proof")
-        r4ed_verify = _named_step_block(sealer, "Authenticate exact 4ed predecessor baseline proof")
-        for step in (r4ed_host, r4ed_verify):
-            self.assertIn("inputs.mode == 'deploy'", step)
-            self.assertIn("github.actor == 'github-actions[bot]'", step)
-            self.assertIn("4ed8305f2ac9cbb49a105ba18439971bf7450a9c", step)
-            self.assertIn("gha-50900925906-1-4ed8305f2ac9", step)
-        self.assertIn("verify-active-release-from-receipts", r4ed_host)
-        self.assertIn("--expected-run-id 50900925906 --expected-run-attempt 1", r4ed_host)
-        self.assertIn("b8d95133aa44eb9764ffe5cfd792ac25a47e5d9b", r4ed_host)
-        self.assertNotIn("GH_TOKEN", r4ed_host)
-        for step in (r4ed_create, r4ed_verify):
-            self.assertNotIn("PROD_SSH_KEY", step)
-            self.assertIn("--incident-source-sha 4ed8305f2ac9cbb49a105ba18439971bf7450a9c", step)
-            self.assertIn("--consumer-security-run-id", step)
-            self.assertIn("--consumer-autodeploy-run-id", step)
-        self.assertIn("create-r4ed-proof", r4ed_create)
-        self.assertIn("steps.verify_r4ed_active_baseline_on_host.outcome == 'success'", r4ed_create)
-        self.assertIn("steps.create_r4ed_baseline_proof.outcome == 'success'", r4ed_publish)
-        self.assertIn("verify-r4ed-proof-artifact", r4ed_verify)
-        self.assertIn("steps.verify_r4ed_baseline_proof.outputs.authenticated", baseline_artifact)
-        self.assertIn("steps.verify_r4ed_baseline_proof.outputs.proof_sha256", baseline_artifact)
-        self.assertIn("load_r4ed_predecessor", materializer_source)
-        self.assertIn("r4ed_first_parent_invalid", materializer_source)
-        self.assertIn("4ed predecessor baseline artifact differs from its authenticated proof", materializer_shell)
-        self.assertIn("4ed predecessor baseline archive differs from its authenticated proof", materializer_shell)
+        missing = materializer_shell.split('if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/', 1)[1]
+        for label, artifact_id in (("r2a9", 18231683674), ("r893", 18399521966)):
+            self.assertIn(f'"${label}_release_artifact_id" == {artifact_id}', materializer_shell)
+            self.assertIn(f'artifact_id="${label}_release_artifact_id"', materializer_shell)
+            refusal = missing.split(f'if [[ "$baseline_{label}" == true ]]; then', 1)[1].split("fi\n", 1)[0]
+            self.assertIn("exit 1", refusal)
+            self.assertNotIn("fallback", refusal)
+            guard = f'if {label}_text == "true":'
+            self.assertLess(materializer_shell.index(guard), materializer_shell.index('if value.get("expired") is True:'))
+            metadata = materializer_shell.split(guard, 1)[1].split("\nif ", 1)[0]
+            self.assertIn(f"pin = {label.upper()}_PROFILE.release_artifact", metadata)
+            self.assertIn('value.get("expired") is not False', metadata)
+            self.assertIn(f'archive_sha != {label.upper()}_HOST_DIGESTS["archive_sha256"]', materializer_shell)
+            self.assertIn(f'release_json_sha != {label.upper()}_HOST_DIGESTS["release_json_sha256"]', materializer_shell)
+
+        for title, source, deploy, verifier in (
+            ("c7", "c7ecad385add59c2fcad73e4f60d3a9904c072d7", "52040346712",
+             "4114b9641dc9dc285d496c1b00e916a42cb1805e"),
+            ("4ed", "4ed8305f2ac9cbb49a105ba18439971bf7450a9c", "50900925906",
+             "b8d95133aa44eb9764ffe5cfd792ac25a47e5d9b"),
+        ):
+            host = _named_step_block(host_capability, f"Verify exact active {title} baseline on the live host")
+            verify = _named_step_block(sealer, f"Authenticate exact {title} predecessor baseline proof")
+            for step in (host, verify):
+                self.assertIn(source, step)
+                self.assertIn(f"gha-{deploy}-1-{source[:12]}", step)
+            self.assertIn("verify-active-release-from-receipts", host)
+            self.assertIn(f"--expected-run-id {deploy} --expected-run-attempt 1", host)
+            self.assertIn(verifier, host)
         self.assertIn("original active baseline deployment run is not an allowed producer", materializer_shell)
 
         e61_host_check = _named_step_block(
@@ -4334,6 +4316,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
             "Authenticate exact 1e61 predecessor baseline proof",
             "Authenticate exact a8b predecessor baseline proof",
             "Authenticate exact 2a9 predecessor baseline proof",
+            "Authenticate exact 893 predecessor baseline proof",
             "Authenticate exact c7 predecessor baseline proof",
             "Authenticate exact 4ed predecessor baseline proof",
             "Authenticate and materialize the original active baseline artifact",
@@ -4503,8 +4486,9 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         )
         self.assertNotIn("RA8B_BASELINE_PROOF", active_baseline_validator)
         self.assertNotIn("R2A9_BASELINE_PROOF", active_baseline_validator)
+        self.assertNotIn("R893_BASELINE_PROOF", active_baseline_validator)
         for cleanup in (host_cleanup, sealer_cleanup):
-            self.assertIn("for profile in ra8b r2a9 rc7 r4ed e61; do", cleanup)
+            self.assertIn("for profile in ra8b r2a9 r893 rc7 r4ed e61; do", cleanup)
             self.assertIn('proof_dir="$RUNNER_TEMP/platform-incident-active-baseline-$profile"', cleanup)
             self.assertIn("sealed-$profile-baseline-input.json", cleanup)
             self.assertIn('test -d "$proof_dir" && test ! -L "$proof_dir"', cleanup)
