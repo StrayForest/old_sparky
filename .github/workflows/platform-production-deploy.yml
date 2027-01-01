@@ -5456,6 +5456,8 @@ jobs:
         id: candidate_gate
         shell: bash
         env:
+          ARCHIVE_ORIGINS: ${{ steps.sealed_handoff.outputs.origins_json }}
+          EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}
           SECURITY_PROVENANCE_DIGEST: ${{ steps.authority.outputs.security_digest }}
           PLATFORM_CANDIDATE_ARTIFACT_ID: ${{ steps.sealed_handoff.outputs.candidate_outer_artifact_id }}
           PLATFORM_CANDIDATE_ARTIFACT_DIGEST: ${{ steps.sealed_handoff.outputs.candidate_outer_artifact_digest }}
@@ -5478,6 +5480,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
+          git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools platform/tests/fixtures/r893-public-content
           baseline_runtime_proof_args=()
           if [[ "$WORKFLOW_MODE" == "baseline-reconcile" ]]; then
             case "${BASELINE_RUNTIME_REQUIRED:-}" in
@@ -5832,6 +5835,7 @@ jobs:
         env:
           SECURITY_PROVENANCE_DIGEST: ${{ steps.authority.outputs.security_digest }}
           ARCHIVE_ORIGINS: ${{ steps.handoff.outputs.origins_json }}
+          EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}
           BASELINE_ARCHIVE: ${{ steps.handoff.outputs.baseline_archive_path }}
           CANDIDATE_ARCHIVE: ${{ steps.handoff.outputs.candidate_archive_path }}
           PLATFORM_CANDIDATE_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
@@ -5845,6 +5849,8 @@ jobs:
           PLATFORM_CANDIDATE_RUNTIME_PROOF: ${{ runner.temp }}/platform-baseline-candidate-acceptance/runtime-compatibility.json
         run: |
           set -euo pipefail
+          test "$(git -C target-source rev-parse HEAD)" = "$TARGET_SHA"
+          git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools platform/tests/fixtures/r893-public-content
           baseline_runtime_proof_args=()
           if [[ "$WORKFLOW_MODE" == "baseline-reconcile" ]]; then
             case "${BASELINE_RUNTIME_REQUIRED:-}" in

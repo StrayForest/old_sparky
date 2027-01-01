@@ -697,6 +697,18 @@ class CandidateWorkflowContractTests(unittest.TestCase):
             materialize_step = _named_step_block(block, materialize_name)
             self.assertIn(cache_binding, acceptance_step)
             self.assertIn("platform_candidate_acceptance.py", acceptance_step)
+            handoff = "sealed_handoff" if block == target else "handoff"
+            self.assertIn(f"id: {handoff}\n", materialize_step)
+            self.assertIn("ARCHIVE_ORIGINS: ${{ steps." + handoff + ".outputs.origins_json }}", acceptance_step)
+            for step in (materialize_step, acceptance_step):
+                self.assertIn("EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}", step)
+            self.assertNotIn("PLATFORM_CANDIDATE_R893_OWNER", block)
+            self.assertLess(
+                acceptance_step.index(
+                    'git -C target-source diff --quiet "$TARGET_SHA" -- platform/tools platform/tests/fixtures/r893-public-content'
+                ),
+                acceptance_step.index("target-source/platform/tools/platform_candidate_acceptance.py"),
+            )
             for install_name, timeout, phase, command in install_steps:
                 install_step = _named_step_block(block, install_name)
                 self.assertIn(f"timeout-minutes: {timeout}", install_step)

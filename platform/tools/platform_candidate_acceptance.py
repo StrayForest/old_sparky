@@ -30,12 +30,14 @@ from urllib.parse import urlsplit
 import http.client
 
 if __package__ == "tools":
+    from tools import platform_candidate_acceptance_handoff as handoff
     from tools import platform_candidate_baseline as candidate_baseline
     from tools.platform_validate_release_artifact import (
         LIVE_QA_SANDBOX_SHA256,
         LIVE_QA_SANDBOX_SIZE,
     )
 else:
+    import platform_candidate_acceptance_handoff as handoff
     import platform_candidate_baseline as candidate_baseline
     from platform_validate_release_artifact import (
         LIVE_QA_SANDBOX_SHA256,
@@ -47,6 +49,16 @@ SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 SLUG_RE = re.compile(r"^gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[a-f0-9]{12}$")
 ORIGIN = "https://candidate.local.test:8443"
+_R893_BASELINE = {
+    "source_sha": "893d65cb1f03e6910fecfe8bf4f4a5d5349da545",
+    "release_slug": "gha-53134487318-1-893d65cb1f03",
+    "artifact_sha256": "df778cd8e96f786a2a265b851dad4980160905cc277d10f28a239af9dcb5d3bb",
+    "release_json_sha256": "64b5afe00955332c00cea1da82b1820d1f13d2bc6d044a42cc9fa7c7140382df",
+    "outer_artifact_id": "18399521966",
+    "outer_artifact_digest": "sha256:3026e0b075ab937403a9aef291c8f21849e2793563aaabbc9bc37fcfba6b0a6f",
+    "run_id": "53134487318",
+    "run_attempt": "1",
+}
 _PUBLIC_JOURNEYS = (
     "candidate:artifact-identity",
     "candidate:anonymous-public-routes",
@@ -692,6 +704,42 @@ def _validate_candidate_acceptance_ci_identity(args: argparse.Namespace) -> None
             stage_code="runner_identity",
             reason_code="identity_mismatch",
         )
+
+
+def _r893_fixture_authorized(args: argparse.Namespace) -> bool:
+    """Only the verified automatic successor may consume the retained public responses."""
+    target = os.environ.get("TARGET_SHA", "")
+    raw = os.environ.get("ARCHIVE_ORIGINS", "")
+    if (
+        args.role not in {"target", "baseline"}
+        or args.workflow_mode != "deploy" or os.environ.get("WORKFLOW_MODE") != "deploy"
+        or os.environ.get("GITHUB_REF") != "refs/heads/dev"
+        or os.environ.get("GITHUB_ACTOR") != "github-actions[bot]"
+        or not SHA_RE.fullmatch(target) or os.environ.get("GITHUB_SHA") != target
+        or target == _R893_BASELINE["source_sha"] or args.github_run_id == _R893_BASELINE["run_id"]
+        or not raw or len(raw) >= handoff.MAX_ORIGIN_DESCRIPTOR_BYTES
+    ):
+        return False
+    try:
+        _validate_candidate_acceptance_ci_identity(args)
+        # The Jobs API authenticated the canonical origins including their final newline.
+        origins = handoff._validate_origins(
+            (raw + "\n").encode("ascii"), os.environ.get("EXPECTED_ARCHIVE_ORIGINS_SHA256", ""), target,
+        )
+    except (CandidateError, handoff.HandoffError, UnicodeEncodeError):
+        return False
+    candidate = origins["candidate"]
+    served = candidate if args.role == "target" else origins["baseline"]
+    return (
+        origins["baseline"] == _R893_BASELINE
+        and candidate["run_id"] == args.github_run_id
+        and candidate["run_attempt"] == args.github_run_attempt
+        and served["source_sha"] == args.expected_source_sha
+        and served["release_slug"] == args.release_slug
+        and served["artifact_sha256"] == args.archive_sha256
+        and served["outer_artifact_id"] == args.outer_artifact_id
+        and served["outer_artifact_digest"] == args.outer_artifact_digest
+    )
 
 
 def _sha(path: Path) -> str:
@@ -2989,9 +3037,14 @@ def run_acceptance(
         _wait_http(f"{ORIGIN}/_candidate/identity", timeout=15, env=child_env)
 
         current_stage = "public_fixture"
+        fetch_env = dict(fixture_env)
+        if _r893_fixture_authorized(args):
+            fetch_env["PLATFORM_CANDIDATE_R893_OWNER"] = (
+                f"{_R893_BASELINE['run_id']}.{_R893_BASELINE['run_attempt']}.{_R893_BASELINE['source_sha']}"
+            )
         _run([sys.executable, str(fixture), "fetch-public", "--output-dir", str(fixture_dir),
               "--manifest", str(manifest_path), "--expected-source-sha", args.expected_source_sha,
-              "--run-id", run_id], cwd=candidate, env=fixture_env, timeout=120,
+              "--run-id", run_id], cwd=candidate, env=fetch_env, timeout=120,
              stage_code="public_fixture", reason_code="fixture_setup_failed")
         fixture_setup_started = True
         _run([str(venv / "bin" / "python"), str(fixture), "prepare", "--marker", run_id,

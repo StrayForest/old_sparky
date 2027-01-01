@@ -546,6 +546,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
         self,
         *,
         target: bool = False,
+        authorize_r893: bool = False,
         fail_at: str | None = None,
         fail_second_gateway: bool = False,
         fail_outer_cleanup: bool = False,
@@ -579,7 +580,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 archive_sha256=candidate_sha256 if target else baseline_sha256,
                 release_slug=candidate_slug if target else baseline_slug,
                 expected_source_sha=candidate_source if target else baseline_source,
-                workflow_mode="baseline-reconcile",
+                workflow_mode="deploy" if authorize_r893 else "baseline-reconcile",
                 outer_artifact_id="101",
                 outer_artifact_digest="sha256:" + "a" * 64,
                 github_run_id="123456",
@@ -848,6 +849,8 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                     acceptance._CANDIDATE_REDIS_POST_MIGRATION_SERVICE_ID_ENV: "b" * 64,
                     "PLAYWRIGHT_BROWSERS_PATH": str(browser_cache),
                 }))
+                if authorize_r893:
+                    stack.enter_context(mock.patch.object(acceptance, "_r893_fixture_authorized", return_value=True))
                 patch_values = (
                     (acceptance, "_validate_candidate_acceptance_ci_identity", mock.Mock()),
                     (acceptance, "_classify_baseline_candidate_archives", mock.Mock(
@@ -924,6 +927,78 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 records["proof_path"] = proof_path
             return records
 
+    def _assert_r893_fixture_authorization(self, role: str) -> None:
+        baseline = {
+            "source_sha": "893d65cb1f03e6910fecfe8bf4f4a5d5349da545",
+            "release_slug": "gha-53134487318-1-893d65cb1f03",
+            "artifact_sha256": "df778cd8e96f786a2a265b851dad4980160905cc277d10f28a239af9dcb5d3bb",
+            "release_json_sha256": "64b5afe00955332c00cea1da82b1820d1f13d2bc6d044a42cc9fa7c7140382df",
+            "outer_artifact_id": "18399521966",
+            "outer_artifact_digest": "sha256:3026e0b075ab937403a9aef291c8f21849e2793563aaabbc9bc37fcfba6b0a6f",
+            "run_id": "53134487318", "run_attempt": "1",
+        }
+        candidate = {
+            "source_sha": "f" * 40, "release_slug": "gha-60000000000-1-ffffffffffff",
+            "artifact_sha256": "b" * 64, "release_json_sha256": "c" * 64,
+            "outer_artifact_id": "29000000000", "outer_artifact_digest": "sha256:" + "d" * 64,
+            "run_id": "60000000000", "run_attempt": "1",
+        }
+        origin = candidate if role == "target" else baseline
+        args = Namespace(
+            role=role, workflow_mode="deploy", github_run_id=candidate["run_id"], github_run_attempt="1",
+            release_slug=origin["release_slug"], archive_sha256=origin["artifact_sha256"],
+            expected_source_sha=origin["source_sha"], outer_artifact_id=origin["outer_artifact_id"],
+            outer_artifact_digest=origin["outer_artifact_digest"],
+        )
+
+        def origins_env(previous, current):
+            origins = {"schema_version": 1, "candidate": current, "baseline": previous}
+            text = json.dumps(origins, sort_keys=True, separators=(",", ":"))
+            return {
+                "ARCHIVE_ORIGINS": text,
+                "EXPECTED_ARCHIVE_ORIGINS_SHA256": hashlib.sha256((text + "\n").encode()).hexdigest(),
+            }
+
+        env = {
+            **origins_env(baseline, candidate), "WORKFLOW_MODE": "deploy",
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "StrayForest/old_sparky",
+            "GITHUB_WORKFLOW": "Platform production deploy", "GITHUB_JOB": f"{role}-candidate-acceptance",
+            "GITHUB_REF": "refs/heads/dev", "GITHUB_ACTOR": "github-actions[bot]",
+            "GITHUB_SHA": candidate["source_sha"], "TARGET_SHA": candidate["source_sha"],
+            "GITHUB_RUN_ID": candidate["run_id"], "GITHUB_RUN_ATTEMPT": "1",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(acceptance._r893_fixture_authorized(args))
+            for key, wrong in (
+                ("GITHUB_RUN_ID", "1"), ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_JOB", "deploy"),
+                ("GITHUB_REPOSITORY", "other/repo"), ("GITHUB_REF", "refs/heads/other"),
+                ("GITHUB_ACTOR", "other"), ("GITHUB_SHA", baseline["source_sha"]),
+                ("TARGET_SHA", baseline["source_sha"]), ("WORKFLOW_MODE", "recovery-deploy"),
+                ("ARCHIVE_ORIGINS", ""), ("EXPECTED_ARCHIVE_ORIGINS_SHA256", "9" * 64),
+            ):
+                with self.subTest(environment=key), mock.patch.dict(os.environ, {key: wrong}):
+                    self.assertFalse(acceptance._r893_fixture_authorized(args))
+            for key, wrong in (
+                ("workflow_mode", "baseline-reconcile"), ("release_slug", "gha-100-1-aaaaaaaaaaaa"),
+                ("expected_source_sha", "a" * 40), ("archive_sha256", "0" * 64),
+                ("outer_artifact_id", "1"), ("outer_artifact_digest", "sha256:" + "8" * 64),
+            ):
+                with self.subTest(argument=key), mock.patch.object(args, key, wrong):
+                    self.assertFalse(acceptance._r893_fixture_authorized(args))
+            # Recompute the sealer digest so each altered identity must fail independently.
+            for key, wrong in (
+                ("source_sha", baseline["source_sha"][:12] + "1" * 28),
+                ("artifact_sha256", "5" * 64), ("release_json_sha256", "8" * 64),
+                ("outer_artifact_id", "9"), ("outer_artifact_digest", "sha256:" + "3" * 64),
+                ("run_id", "53134487319"), ("run_attempt", "2"), ("extra", "ignored"),
+            ):
+                changed = origins_env({**baseline, key: wrong}, candidate)
+                with self.subTest(baseline=key), mock.patch.dict(os.environ, changed):
+                    self.assertFalse(acceptance._r893_fixture_authorized(args))
+            other = dict(candidate, run_attempt="2", release_slug="gha-60000000000-2-ffffffffffff")
+            with mock.patch.dict(os.environ, origins_env(baseline, other)):
+                self.assertFalse(acceptance._r893_fixture_authorized(args))
+
     def test_double_acceptance_reuses_bound_e_inputs_and_never_replays_e_migration(self) -> None:
         api = "http://127.0.0.1:8010/api/v1/health/ready"
         home = "http://127.0.0.1:3000/"
@@ -935,8 +1010,23 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             target = self._run_acceptance_mock(target=True)
             self.assertIsNone(target["error"])
             self.assertEqual(target["events"][:len(probes)], probes)
+        owner_key = "PLATFORM_CANDIDATE_R893_OWNER"
+        for role in ("target", "baseline"):
+            with self.subTest(maintenance_role=role):
+                self._assert_r893_fixture_authorization(role)
+                authorized = self._run_acceptance_mock(target=role == "target", authorize_r893=True)
+                self.assertIsNone(authorized["error"])
+                for argv, _, env in authorized["commands"]:
+                    if "fetch-public" in argv:
+                        self.assertEqual(env[owner_key], "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545")
+                    else:
+                        self.assertNotIn(owner_key, env)
+                for env in authorized["browser_envs"] + authorized["worker_envs"]:
+                    self.assertNotIn(owner_key, env)
+        self.assertTrue(all(owner_key not in env for _, _, env in target["commands"]))
         for fail_at, stage, reason, events in (
             (api, "candidate_services", "service_readiness_failed", [(api, 90), "web", "api"]),
+            ("fetch-public", "public_fixture", "fixture_setup_failed", [*ready[:-1], "worker", "web", "api"]),
             ("prepare", "public_fixture", "fixture_setup_failed", [*ready, *cleanup]),
             (home, "candidate_services", "service_readiness_failed", [*ready, (home, 90), *cleanup]),
         ):

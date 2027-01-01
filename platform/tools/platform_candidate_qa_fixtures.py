@@ -51,6 +51,17 @@ RECEIPT_SCHEMA = 1
 MAX_PRIVATE_FILE_BYTES = 64 * 1024
 PATCH_INDEX_URL = "https://old-sparky.com/api/v1/content/patch-index"
 PATCH_DETAIL_URL = "https://old-sparky.com/api/v1/content/patches/{patch_id}"
+_R893_OWNER = "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545"
+_R893_EXPIRES_AT = datetime(2027, 1, 2, 11, 51, 48, tzinfo=UTC)
+_R893_FIXTURE_ROOT = PLATFORM_ROOT / "tests" / "fixtures" / "r893-public-content"
+_R893_DETAILS = {
+    "1852363463753014": 4662, "1852363463743392": 21354,
+    "1851729137116116": 4306, "1850460852999375": 2097,
+}
+_R893_MANIFESTS = {
+    "893d65cb1f03e6910fecfe8bf4f4a5d5349da545": "e8f7fd867e9208f5f80fe723a7830c5656eb97bc93b43bb33a8743bec2ea945d",
+    "6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f": "e94be50bc353924e9a8ffb09b7fab641302c84daab8421c6803d4f43bd42a334",
+}
 IMAGE_PROBE_URLS = (
     "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/soul_jar_marker_psd.png",
     "https://assets-bucket.deadlock-api.com/assets-api-res/icons/minimap/minimap_icon_koth.png",
@@ -549,6 +560,42 @@ def _public_request_deadline(stage_code: str) -> Iterator[None]:
             signal.signal(signal.SIGALRM, previous_handler)
 
 
+class _R893Maintenance(FixtureError):
+    """The live index returned the exact retained deployment's maintenance response."""
+
+
+def _is_r893_maintenance(error: urllib.error.HTTPError) -> bool:
+    body = b'{"status":"maintenance"}'
+    headers = error.headers
+    if (
+        error.code != 503 or error.geturl() != PATCH_INDEX_URL
+        or os.environ.get("PLATFORM_CANDIDATE_R893_OWNER") != _R893_OWNER
+        or datetime.now(UTC) >= _R893_EXPIRES_AT
+        or headers.get_all("X-Old-Sparky-Maintenance") != [_R893_OWNER]
+        or headers.get_all("Retry-After") != ["60"]
+        or headers.get_all("Content-Length") not in (None, [str(len(body))])
+    ):
+        return False
+    transfer = [value.strip().lower() for value in headers.get_all("Transfer-Encoding", [])]
+    encoding = [value.strip().lower() for value in headers.get_all("Content-Encoding", [])]
+    if (
+        transfer not in ([], ["chunked"]) or (transfer and "Content-Length" in headers)
+        or encoding not in ([], ["identity"])
+    ):
+        return False
+    mime = headers.get_all("Content-Type", [])
+    controls = headers.get_all("Cache-Control", [])
+    if len(mime) != 1 or len(controls) != 1:
+        return False
+    directives = [token.strip().lower() for token in controls[0].split(",")]
+    return (
+        re.fullmatch(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?', mime[0].strip().lower()) is not None
+        and "no-store" in directives and len(directives) == len(set(directives))
+        and set(directives) <= {"no-store", "no-transform", "no-cache", "max-age=0", "must-revalidate", "private"}
+        and error.read(len(body) + 1) == body
+    )
+
+
 def _fetch_public_bytes(
     url: str,
     *,
@@ -583,7 +630,13 @@ def _fetch_public_bytes(
     deadline = time.monotonic() + PUBLIC_REQUEST_TIMEOUT_SECONDS
     try:
         with _public_request_deadline(stage_code):
-            response = opener.open(request, timeout=PUBLIC_REQUEST_TIMEOUT_SECONDS)
+            try:
+                response = opener.open(request, timeout=PUBLIC_REQUEST_TIMEOUT_SECONDS)
+            except urllib.error.HTTPError as error:
+                with error:
+                    if stage_code == "index" and url == PATCH_INDEX_URL and _is_r893_maintenance(error):
+                        raise _R893Maintenance("recognized maintenance response", stage_code="index") from None
+                raise
             with response:
                 if response.status != 200 or response.geturl() != url:
                     raise FixtureError(
@@ -861,6 +914,42 @@ async def _cleanup_candidate_redis(manifest: dict[str, object], fixture_dir: Pat
         await client.aclose()
 
 
+def _read_r893_snapshot() -> dict[str, bytes]:
+    # Read only the reviewed checkout beside this helper, never the served archive.
+    root = _R893_FIXTURE_ROOT
+    details = root / "patch-details"
+    if (
+        root.resolve(strict=True) != root or details.is_symlink()
+        or {p.name for p in root.iterdir()} != {"patch-index.json", "patch-details"}
+        or {p.name for p in details.iterdir()} != {f"{patch_id}.json" for patch_id in _R893_DETAILS}
+    ):
+        raise FixtureError("retained public fixture inventory differs")
+    sizes = {"patch-index.json": 269, **{f"patch-details/{k}.json": v for k, v in _R893_DETAILS.items()}}
+    snapshot = {}
+    for relative, size in sizes.items():
+        fd = os.open(root / relative, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                raise FixtureError("retained public fixture file differs")
+            body = stream.read(size + 1)
+            if len(body) != size:
+                raise FixtureError("retained public fixture size differs")
+            snapshot[relative] = body
+    return snapshot
+
+
+def _verify_r893_manifests(payload: dict[str, object]) -> None:
+    # Only the role's source and run marker differ from the original captures.
+    # Both original receipts must authenticate all five JSON bodies and both live PNGs.
+    for source, expected in _R893_MANIFESTS.items():
+        original = dict(payload, expected_source_sha=source, run_id="53134487318-1")
+        if hashlib.sha256(_encode_private_json(original)).hexdigest() != expected:
+            raise FixtureError("retained public fixture differs from its acceptance receipt")
+    if datetime.now(UTC) >= _R893_EXPIRES_AT:
+        raise FixtureError("retained public fixture evidence expired")
+
+
 def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str, run_id: str) -> None:
     with _public_fetch_stage("setup", "other"):
         if not SHA_RE.fullmatch(expected_source_sha) or not MARKER_RE.fullmatch(run_id):
@@ -876,14 +965,19 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
         if manifest_path.parent.resolve() != output_dir.resolve():
             raise FixtureError("public manifest must be inside the private fixture directory")
 
+    snapshot = None
     total_bytes = 0
     with _public_fetch_stage("index", "structure"):
-        index_bytes, _ = _fetch_public_bytes(
-            PATCH_INDEX_URL,
-            stage_code="index",
-            max_bytes=MAX_PATCH_INDEX_BYTES,
-            expected_content_type="application/json",
-        )
+        try:
+            index_bytes, _ = _fetch_public_bytes(
+                PATCH_INDEX_URL,
+                stage_code="index",
+                max_bytes=MAX_PATCH_INDEX_BYTES,
+                expected_content_type="application/json",
+            )
+        except _R893Maintenance:
+            snapshot = _read_r893_snapshot()
+            index_bytes = snapshot["patch-index.json"]
         total_bytes += len(index_bytes)
         try:
             index = json.loads(index_bytes.decode("utf-8"), object_pairs_hook=_strict_json_object)
@@ -898,6 +992,8 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
             patch_ids.append(entry["id"])
         if len(set(patch_ids)) != 4:
             raise FixtureError("public patch index contains duplicate current IDs")
+        if snapshot is not None and patch_ids != list(_R893_DETAILS):
+            raise FixtureError("retained public patch order differs")
         index_path = output_dir / "patch-index.json"
         _write_public_fixture(index_path, index_bytes, stage_code="index")
 
@@ -907,12 +1003,16 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
         detail_dir.mkdir(mode=0o700)
     for patch_id in patch_ids:
         with _public_fetch_stage("detail", "structure"):
-            detail_bytes, _ = _fetch_public_bytes(
-                PATCH_DETAIL_URL.format(patch_id=patch_id),
-                stage_code="detail",
-                max_bytes=MAX_PATCH_DETAIL_BYTES,
-                expected_content_type="application/json",
-            )
+            relative = f"patch-details/{patch_id}.json"
+            if snapshot is not None:
+                detail_bytes = snapshot[relative]
+            else:
+                detail_bytes, _ = _fetch_public_bytes(
+                    PATCH_DETAIL_URL.format(patch_id=patch_id),
+                    stage_code="detail",
+                    max_bytes=MAX_PATCH_DETAIL_BYTES,
+                    expected_content_type="application/json",
+                )
             total_bytes += len(detail_bytes)
             if total_bytes > MAX_PUBLIC_FIXTURE_BYTES:
                 raise FixtureError("public content fixture exceeds aggregate bound", reason_code="size")
@@ -922,7 +1022,6 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
                 raise FixtureError("public patch detail JSON is invalid") from exc
             if not isinstance(detail, dict) or detail.get("id") != patch_id or not isinstance(detail.get("sections"), list):
                 raise FixtureError("public patch detail identity or shape is invalid")
-            relative = f"patch-details/{patch_id}.json"
             _write_public_fixture(output_dir / relative, detail_bytes, stage_code="detail")
             patch_details.append({"id": patch_id, "path": relative, "sha256": hashlib.sha256(detail_bytes).hexdigest()})
 
@@ -972,6 +1071,8 @@ def fetch_public(output_dir: Path, manifest_path: Path, expected_source_sha: str
             "image_probes": image_probes,
             "payload_tree_sha256": _identity_digest({"files": sorted(files, key=lambda item: item["path"])}),
         }
+        if snapshot is not None:
+            _verify_r893_manifests(payload)
         try:
             _write_private_json(manifest_path, payload)
         except Exception as exc:

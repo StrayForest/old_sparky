@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import ast
 from contextlib import chdir
+from datetime import UTC, datetime
+from email.message import Message
+import io
 import os
 import json
+import shutil
 import tempfile
 import unittest
 import hashlib
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
+from urllib.response import addinfourl
 
 from pydantic import EmailStr, TypeAdapter, ValidationError
 
@@ -541,6 +547,188 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
                 }):
                     fixtures.finalize_report(receipt_path, report_path, session, source_sha, marker)
                 self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["status"], "failed")
+
+
+class RetainedMaintenanceFixtureTests(unittest.TestCase):
+    root = fixtures.PLATFORM_ROOT / "tests/fixtures/r893-public-content"
+    ids = ("1852363463753014", "1852363463743392", "1851729137116116", "1850460852999375")
+    owner = "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545"
+    manifests = {
+        "893d65cb1f03e6910fecfe8bf4f4a5d5349da545": "e8f7fd867e9208f5f80fe723a7830c5656eb97bc93b43bb33a8743bec2ea945d",
+        "6fe4d7017c3ee019a6d7b07c6d968cf1f10f5f9f": "e94be50bc353924e9a8ffb09b7fab641302c84daab8421c6803d4f43bd42a334",
+    }
+    pngs = (b"\x89PNG\r\n\x1a\nfirst", b"\x89PNG\r\n\x1a\nsecond")
+
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"PLATFORM_CANDIDATE_R893_OWNER": self.owner}))
+        self.clock = self.enterContext(patch.object(fixtures, "datetime", wraps=datetime))
+        self.clock.now.return_value = datetime(2027, 1, 1, tzinfo=UTC)
+        self.opener = self.enterContext(patch.object(fixtures.urllib.request, "build_opener")).return_value
+        self.output = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def _manifest(self, images):
+        def digest(relative):
+            return hashlib.sha256((self.root / relative).read_bytes()).hexdigest()
+
+        files = {"patch-index.json": digest("patch-index.json")}
+        details = []
+        probes = []
+        for key in self.ids:
+            path = f"patch-details/{key}.json"
+            files[path] = digest(path)
+            details.append({"id": key, "path": path, "sha256": files[path]})
+        for i, (size, sha) in enumerate(images):
+            path = f"images/probe-{i + 1}.png"
+            files[path] = sha
+            probes.append({"url": fixtures.IMAGE_PROBE_URLS[i], "path": path, "sha256": sha,
+                           "byte_length": size, "content_type": "image/png"})
+        tree = {"files": [{"path": key, "sha256": files[key]} for key in sorted(files)]}
+        return {
+            "schema_version": 1, "kind": "platform-candidate-public-patch-fixture",
+            "expected_source_sha": "f" * 40, "run_id": "60000000000-1", "source_id": fixtures.PATCH_INDEX_URL,
+            "patch_index_sha256": files["patch-index.json"], "patch_details": details, "image_probes": probes,
+            "payload_tree_sha256": fixtures._identity_digest(tree),
+        }
+
+    def _old_manifests(self, payload):
+        return {
+            source: hashlib.sha256(fixtures._encode_private_json(
+                dict(payload, run_id="53134487318-1", expected_source_sha=source),
+            )).hexdigest()
+            for source in self.manifests
+        }
+
+    def test_checked_in_json_and_original_image_metadata_bind_both_receipts(self) -> None:
+        self.assertEqual(fixtures._R893_FIXTURE_ROOT, self.root)
+        files = [file for file in self.root.rglob("*") if file.is_file()]
+        self.assertEqual({str(file.relative_to(self.root)) for file in files}, {
+            "patch-index.json", *(f"patch-details/{key}.json" for key in self.ids),
+        })
+        self.assertEqual(sum(file.stat().st_size for file in files), 32_688)
+        index = json.loads((self.root / "patch-index.json").read_bytes())
+        self.assertEqual([patch["id"] for patch in index["patches"]], list(self.ids))
+        for key in self.ids:
+            detail = json.loads((self.root / f"patch-details/{key}.json").read_bytes())
+            self.assertEqual(detail["id"], key)
+            self.assertIsInstance(detail["sections"], list)
+        payload = self._manifest((
+            (6275, "068503fcf91440713c5d096d4d15b7e5f2a2e7f15012e3db5303baed987890c8"),
+            (8802, "d5dab78f8223a3dca133546659049ace1597aea4717147d4be56beba36667c7b"),
+        ))
+        self.assertEqual(self._old_manifests(payload), self.manifests)
+        self.assertEqual(fixtures._R893_MANIFESTS, self.manifests)
+        fixtures._verify_r893_manifests(payload)
+        for source in self.manifests:
+            altered = {**self.manifests, source: "0" * 64}
+            with self.subTest(source=source), patch.object(fixtures, "_R893_MANIFESTS", altered):
+                with self.assertRaises(fixtures.FixtureError):
+                    fixtures._verify_r893_manifests(payload)
+
+    def _maintenance(self, *, code=503, url=fixtures.PATCH_INDEX_URL, body=b'{"status":"maintenance"}',
+                     owner=None, extra=(), mime="application/json; charset=utf-8", cache="no-store, no-transform"):
+        headers = Message()
+        headers["X-Old-Sparky-Maintenance"] = self.owner if owner is None else owner
+        headers["Retry-After"] = "60"
+        headers["Content-Type"] = mime
+        headers["Cache-Control"] = cache
+        for name, value in extra:
+            headers[name] = value
+        return HTTPError(url, code, "private response", headers, io.BytesIO(body))
+
+    def _fetch(self, directory, source, error, images=None):
+        responses = [error]
+        for url, body in zip(fixtures.IMAGE_PROBE_URLS, images or self.pngs, strict=True):
+            headers = Message()
+            headers["Content-Type"] = "image/png"
+            responses.append(addinfourl(io.BytesIO(body), headers, url, 200))
+        self.opener.open.reset_mock()
+        self.opener.open.side_effect = responses
+        manifest_path = directory / "manifest.json"
+        fixtures.fetch_public(directory, manifest_path, source, "60000000000-1")
+        return fixtures.validate_public_manifest(manifest_path, directory)
+
+    def test_exact_maintenance_fetches_both_pngs_and_binds_the_current_role(self) -> None:
+        # Substitute only the image fingerprints to keep the test offline.
+        payload = self._manifest([(len(body), hashlib.sha256(body).hexdigest()) for body in self.pngs])
+        pins = self._old_manifests(payload)
+        with patch.object(fixtures, "_R893_MANIFESTS", pins):
+            for source in ("f" * 40, "893d65cb1f03e6910fecfe8bf4f4a5d5349da545"):
+                with self.subTest(source=source):
+                    response = self._maintenance() if source == "f" * 40 else self._maintenance(
+                        mime='Application/JSON; charset="UTF-8"', cache="No-Transform, No-Store",
+                        extra=[("Content-Length", "24")],
+                    )
+                    manifest, sha = self._fetch(self.output / source, source, response)
+                    self.assertEqual(manifest, dict(payload, expected_source_sha=source))
+                    self.assertNotIn(sha, pins.values())
+                    requests = [args[0] for args, _ in self.opener.open.call_args_list]
+                    self.assertEqual([request.full_url for request in requests],
+                                     [fixtures.PATCH_INDEX_URL, *fixtures.IMAGE_PROBE_URLS])
+                    self.assertTrue(all(request.get_method() == "GET" for request in requests))
+            for i, image in enumerate(self.pngs):
+                altered = list(self.pngs)
+                altered[i] = image + b"changed"
+                output = self.output / f"changed-{i}"
+                with self.subTest(image=i), self.assertRaises(fixtures.FixtureError):
+                    self._fetch(output, "f" * 40, self._maintenance(), altered)
+                self.assertFalse((output / "manifest.json").exists())
+            for variant in ("changed", "symlink", "missing", "extra", "hardlink"):
+                tree = shutil.copytree(self.root, self.output / f"tree-{variant}")
+                detail = tree / f"patch-details/{self.ids[1]}.json"
+                if variant == "changed":
+                    detail.write_bytes(detail.read_bytes().replace(b"Street", b"STREET", 1))
+                elif variant == "extra":
+                    (tree / "extra.json").write_bytes(b"{}")
+                elif variant == "hardlink":
+                    (self.output / "alias").hardlink_to(detail)
+                else:
+                    detail.unlink()
+                    if variant == "symlink":
+                        detail.symlink_to(self.root / "patch-details" / detail.name)
+                with self.subTest(variant=variant), patch.object(fixtures, "_R893_FIXTURE_ROOT", tree):
+                    with self.assertRaises(fixtures.FixtureError):
+                        self._fetch(self.output / variant, "f" * 40, self._maintenance())
+
+    def test_arbitrary_503_or_foreign_ownership_never_selects_the_snapshot(self) -> None:
+        for i, changes in enumerate((
+            {"code": 502}, {"url": fixtures.PATCH_INDEX_URL + "/other"},
+            {"owner": "other"}, {"body": b'{"status":"maintenance"}\n'},
+            {"mime": "application/json; charset=latin1"}, {"cache": "public, no-store"},
+            {"extra": [("Cache-Control", "no-store")]}, {"extra": [("Content-Type", "application/json")]},
+            {"extra": [("X-Old-Sparky-Maintenance", self.owner)]}, {"extra": [("Content-Encoding", "gzip")]},
+            {"extra": [("Retry-After", "60")]}, {"extra": [("Content-Length", "1")]},
+            {"extra": [("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")]},
+            {"extra": [("Content-Length", "24"), ("Transfer-Encoding", "chunked")]},
+        )):
+            with self.subTest(case=i), self.assertRaises(fixtures.FixtureError) as failed:
+                self._fetch(self.output / str(i), "f" * 40, self._maintenance(**changes))
+            self.assertEqual(failed.exception.stage_code, "index")
+            self.assertEqual(self.opener.open.call_count, 1)
+            self.assertNotIn("private response", fixtures._safe_failure_line("fetch-public", failed.exception))
+        for owner in ("", "foreign"):
+            with patch.dict(os.environ, {"PLATFORM_CANDIDATE_R893_OWNER": owner}):
+                with self.assertRaises(fixtures.FixtureError):
+                    self._fetch(self.output / f"env-{owner}", "f" * 40, self._maintenance())
+                self.assertEqual(self.opener.open.call_count, 1)
+        # A successful live index commits to live details even during authorized recovery.
+        index_headers = Message()
+        index_headers["Content-Type"] = "application/json"
+        detail_url = fixtures.PATCH_DETAIL_URL.format(patch_id=self.ids[0])
+        self.opener.open.reset_mock()
+        self.opener.open.side_effect = [
+            addinfourl(io.BytesIO((self.root / "patch-index.json").read_bytes()),
+                       index_headers, fixtures.PATCH_INDEX_URL, 200),
+            self._maintenance(url=detail_url),
+        ]
+        output = self.output / "partial"
+        with self.assertRaises(fixtures.FixtureError) as failed:
+            fixtures.fetch_public(output, output / "manifest.json", "f" * 40, "60000000000-1")
+        self.assertEqual((failed.exception.stage_code, failed.exception.reason_code), ("detail", "http_5xx"))
+        self.assertEqual(self.opener.open.call_count, 2)
+        self.clock.now.return_value = datetime(2027, 1, 2, 11, 51, 48, tzinfo=UTC)
+        with self.assertRaises(fixtures.FixtureError):
+            self._fetch(self.output / "expired", "f" * 40, self._maintenance())
+        self.assertEqual(self.opener.open.call_count, 1)
 
 
 class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):
