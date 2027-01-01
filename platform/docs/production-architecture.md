@@ -525,8 +525,9 @@ FastAPI exposes no `/api/v1/uploads/*` media-serving route and has no uploads `S
   gates custom tournament creation and code-status lookup (10–24 ASCII
   alphanumeric characters, uppercase canonical form) without lossy cleanup;
   malformed values return a generic `422` before persistence. Bracket reads
-  complete current authorization and rate-limit checks before conditional ETag
-  comparison, and the ETag covers only authorization-independent state.
+  complete current authorization and rate-limit checks before any `304`.
+  Shared bracket ETags cover structural state. Signed-in selected-team
+  ETags also hash the currently authorized roster representation.
 - Ready Check timing is carried by the authenticated/eligible tournament
   workspace response and is not an authorization grant. The browser timer is
   presentation-only; the vote transaction checks server time and all durable

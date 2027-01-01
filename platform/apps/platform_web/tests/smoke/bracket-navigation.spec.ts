@@ -497,6 +497,40 @@ test("authorized player card stays scoped and contains no account email", async 
   await expect(reserve).not.toContainText("concealed");
 });
 
+test("keyboard selection cancels another row's pending hover without aborting the focused profile", async ({ page }) => {
+  await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
+  await page.clock.install({ time: new Date("2026-07-20T12:00:00Z") });
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const requests: string[] = [];
+  await page.route("**/tournaments/night-veil-open-5/profiles/*", async (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").pop()!;
+    requests.push(id);
+    if (id === "u_shadow") await delayed;
+    await route.continue();
+  });
+  await page.goto("/tournaments/night-veil-open-5/bracket");
+  await page.getByRole("button", { name: "Состав команды Neon Revenants" }).click();
+  const roster = page.locator(".bracket-squad");
+  const focused = roster.getByRole("button", { name: /ShadowHawk/ });
+  await expect(focused).toBeVisible();
+  await page.clock.pauseAt(new Date("2026-07-20T12:01:00Z"));
+  try {
+    await focused.focus();
+    await expect.poll(() => requests).toEqual(["u_shadow"]);
+    await roster.getByRole("button", { name: /EchoBlade/ })
+      .dispatchEvent("pointermove", { pointerType: "mouse", movementX: 1 });
+    await page.keyboard.press("Enter");
+    await expect(focused).toHaveAttribute("aria-busy", "true");
+    await page.clock.runFor(250);
+  } finally {
+    release();
+  }
+  await expect(roster.locator(".profile-card-name a")).toHaveText("ShadowHawk");
+  await expect(focused).toHaveAttribute("aria-busy", "false");
+  expect(requests).toEqual(["u_shadow"]);
+});
+
 test("quick roster changes discard a delayed scoped profile without a loading flash", async ({ page }) => {
   await page.context().addCookies([{ name: "deadlock_platform_session", value: "smoke-session", url: "http://127.0.0.1:3100" }]);
   let release!: () => void;

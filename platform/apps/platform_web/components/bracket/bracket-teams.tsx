@@ -174,7 +174,12 @@ export function BracketTeams({ bracket, initialTeamId, slug, inviteCode, back, o
                       onPointerMove={(event) => hover(event, member.userId)}
                       onPointerLeave={cancelHover} onPointerCancel={cancelHover}
                       onPointerDown={() => prepare(member.userId)} onFocus={() => prepare(member.userId)}
-                      onClick={() => member.userId === userId ? card.close() : card.open(member.userId)}>
+                      onClick={() => {
+                        // Keyboard activation can arrive while the pointer is over a different row.
+                        cancelHover();
+                        if (member.userId === userId) card.close();
+                        else card.open(member.userId);
+                      }}>
                       {member.avatarUrl
                         ? <CspImage alt="" width={32} height={32} src={member.avatarUrl} /> : <UserRound size={32} />}
                       <span className="roster-name">{member.handle}{selected?.id === mine && member.userId === actorUserId && <em>{t("bracket.me")}</em>}</span>

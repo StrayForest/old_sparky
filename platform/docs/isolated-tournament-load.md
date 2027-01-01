@@ -126,14 +126,23 @@ simultaneous SQL execution.
 
 After all lock POSTs and their reads drain, `mixed_control_detail` repeats
 each validated `mixed_lock_detail` GET once with the same viewer, tournament,
-client, retry policy and roster checks. The control preserves start order
-and waits at least the original gap from the preceding actual launch.
-A late launch shifts later reads. Check launch lag and the sampler and GC
-overlaps alongside both windows. The control row counts its own physical
-requests outside the lifecycle HTTP totals. It can extend wall time and
-warm the next phase. Failed validation or exhausted retries stop the run.
+client, retry policy and full roster checks. Once this replay drains,
+`mixed_compact_detail` repeats the same reads using the site's detail query
+`?participants_limit=0&participants_offset=0&workspace_view=detail&teams_view=summary&include_current_user=false`.
+Both check the 500-participant total without participant rows or current user.
+Require the requested tournament's ready bracket at revision 1 with 64
+distinct teams in seed order, empty member arrays and no matches in the
+compact response. The full response still requires 448 members.
 
-For these two markers only, the disposable test API returns numeric timings
+Both replays preserve the original start order and wait at least the original
+gap from the preceding actual launch. A late launch shifts later reads.
+Check launch lag and sampler and GC overlaps across the three windows.
+Each replay counts physical requests outside the lifecycle HTTP totals and
+reports p95 decoded response body bytes for successful 200s. Compression
+can change bytes on the wire. Failed validation or exhausted retries stop
+the run. Replays extend wall time and may warm caches for later phases.
+
+For these three markers only, the disposable test API returns numeric timings
 on successful workspace GETs. Response headers bind timings to each read
 without recording a correlation ID. Compare the paired sample size with
 the number of validated reads. A retry or missing or invalid timing on
@@ -141,9 +150,10 @@ either side excludes that pair from the timing comparison. The validated
 intervals still include retries. Zero timed pairs provide no API comparison.
 API time ends at response start. The difference from HTTP time also covers
 queueing before middleware, body delivery and driver scheduling. SQL,
-connection hold and workspace stages overlap. The paired difference uses
-each mixed duration minus its control before taking percentiles. The
-control always runs second and can benefit from warmed caches.
+connection hold and workspace stages overlap. Compute paired differences
+before taking percentiles, first mixed minus full control, then full control
+minus compact. The compact replay runs last without lock traffic. These
+measurements cannot establish compact latency during lock contention.
 
 ### Profile coverage and resource windows
 

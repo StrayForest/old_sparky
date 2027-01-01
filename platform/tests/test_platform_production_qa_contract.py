@@ -1064,12 +1064,12 @@ class ProductionQaContractTests(unittest.TestCase):
                 await performance.RequestPerformanceMiddleware(app)(scope, None, send)
             return dict(send.await_args.args[0].get("headers", ())).get(b"x-platform-detail-us")
 
-        for marker in ("mixed_lock_detail", "mixed_control_detail"):
+        for marker in ("mixed_lock_detail", "mixed_control_detail", "mixed_compact_detail"):
             value = await header(marker=marker)
             self.assertRegex(value, rb"^[0-9]+,0,0,0,0,0,2000,0,0$")
+            self.assertIsNone(await header(environment="production", marker=marker))
         self.assertIsNotNone(await header(route="/{slug}/workspace"))
         self.assertIsNone(await header(route="/{slug}/profiles/{user_id}"))
-        self.assertIsNone(await header(environment="production"))
         self.assertIsNone(await header(enabled="0"))
         self.assertIsNone(await header(marker="post_assignment_detail_read"))
         self.assertIsNone(await header(method="POST"))
@@ -1206,14 +1206,16 @@ class ProductionQaContractTests(unittest.TestCase):
                 await asyncio.wait_for(released.wait(), timeout=1)
             return {"payload": {"status": "locked"}}
 
-        async def detail(item, *, expected_team_count):
-            self.assertEqual(expected_team_count, 64)
+        async def detail(item, *, expected_team_count=None, return_payload=False):
+            self.assertEqual(expected_team_count, None if return_payload else 64)
             checked.append(item["user"]["id"])
             released.set()
             await asyncio.sleep(0)
+            if return_payload:
+                return self._compact_workspace()
 
         locked, covered = await adapter.lifecycle_lock_wave(
-            [{"slug": "first"}, {"slug": "second"}], lock, None, detail,
+            [{"slug": "first", "id": "private"}, {"slug": "second"}], lock, None, detail,
             {"first": [{"id": 1}, {"id": 2}], "second": [{"id": 3}, {"id": 4}]},
         )
         self.assertEqual(len(locked), 2)
@@ -1222,7 +1224,7 @@ class ProductionQaContractTests(unittest.TestCase):
         self.assertIn("Lock POSTs 2, interval ms", adapter.diagnostics[-1])
         with patch.object(hosted_load, "emit"):
             await adapter.replay_details()
-        self.assertEqual(checked, [2, 2])
+        self.assertEqual(checked, [2, 2, 2])
         self.assertIn("timings 0/1", adapter.diagnostics[-1])
         await self._check_detail_replay(adapter)
 
@@ -1501,11 +1503,38 @@ class ProductionQaContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "plan metric"):
             hosted_load.activation_plan_summary([plan], inserted=0)
 
+    @staticmethod
+    def _compact_workspace():
+        return {
+            "tournament": {"id": "private"},
+            "bracket": {
+                "tournament_id": "private", "revision": 1, "status": "ready", "matches": [],
+                "teams": [{"id": str(i), "seed": i, "members": []} for i in range(1, 65)],
+            },
+        }
+
     async def _check_detail_replay(self, adapter):
         import httpx
 
+        for invalidate in (
+            lambda b: b.update(tournament_id="other"),
+            lambda b: b.update(revision=0),
+            lambda b: b.update(matches=[{}]),
+            lambda b: b["teams"].pop(),
+            lambda b: b["teams"][0].update(id="2"),
+            lambda b: b["teams"][0].update(seed=2),
+            lambda b: b["teams"][0].pop("members"),
+            lambda b: b["teams"][0]["members"].append({}),
+        ):
+            payload = self._compact_workspace()
+            invalidate(payload["bracket"])
+            with self.assertRaisesRegex(RuntimeError, "compact detail roster"):
+                hosted_load.validate_compact_detail(payload, "private", 64)
+
         release = asyncio.Event()
         calls, public = [], []
+        detail = "/tournaments/private/workspace?participants_limit=0&participants_offset=0&workspace_view=detail"
+        compact = self._compact_workspace()
         client = await adapter.new_client()
         adapter.session_tokens_by_user_id.update({"one": "private-one", "two": "private-two"})
 
@@ -1514,18 +1543,27 @@ class ProductionQaContractTests(unittest.TestCase):
                 await asyncio.wait_for(release.wait(), 1)
             return {"payload": {"status": "locked"}}
 
-        async def read(item, *, expected_team_count):
-            self.assertEqual(expected_team_count, 64)
-            await adapter.request_as(client, item["user"], "GET", "/tournaments/private/workspace", expected=200)
+        async def read(item, *, expected_team_count=None, return_payload=False):
+            self.assertEqual(expected_team_count, None if return_payload else 64)
+            payload = await adapter.request_as(
+                client, item["user"], "GET", detail + "&include_current_user=false", expected=200,
+            )
             if item["user"]["id"] == "two":
                 release.set()
+            if return_payload:
+                return payload
 
         async def send(_client, request, **kwargs):
             phase = request.headers["x-platform-qa-phase"]
+            summary = phase == "mixed_compact_detail"
+            path = "/api/v1" + detail + ("&teams_view=summary" if summary else "") + "&include_current_user=false"
+            self.assertEqual(request.url.raw_path, path.encode())
+            if summary:
+                self.assertEqual(request.headers["accept"], "application/json")
             calls.append((phase, request.headers["cookie"], hosted_load.time.monotonic()))
-            timing = "18000" if phase == "mixed_lock_detail" else "2500"
-            return httpx.Response(200, json={}, request=request, headers={
-                "x-platform-detail-us": f"{timing},0,0,0,0,0,0,0,3",
+            timing = {"mixed_lock_detail": 18000, "mixed_control_detail": 2500, "mixed_compact_detail": 1500}[phase]
+            return httpx.Response(200, json=compact if summary else {}, request=request, headers={
+                "x-platform-detail-us": f"{timing},100,600,400,0,0,0,0,3",
             })
 
         users = {"private": [{"id": name} for name in ("skip", "one", "two")], "peer": []}
@@ -1541,19 +1579,28 @@ class ProductionQaContractTests(unittest.TestCase):
         ):
             try:
                 await adapter.run_lifecycle_phase("assignment_lock", lambda: adapter.lifecycle_lock_wave(
-                    [{"slug": slug} for slug in users], lock, None, read, users,
+                    [{"slug": slug, "id": slug} for slug in users], lock, None, read, users,
                 ))
             finally:
                 await client.aclose()
-        self.assertEqual([call[0] for call in calls], ["mixed_lock_detail"] * 2 + ["mixed_control_detail"] * 2)
-        self.assertEqual([call[1] for call in calls[:2]], [call[1] for call in calls[2:]])
+        self.assertEqual([call[0] for call in calls], (
+            ["mixed_lock_detail"] * 2 + ["mixed_control_detail"] * 2 + ["mixed_compact_detail"] * 2
+        ))
+        self.assertEqual([call[1] for call in calls[:2]] * 3, [call[1] for call in calls])
         self.assertIs(adapter.http_metrics, measurements)
         self.assertEqual(len(measurements.samples), initial + 2)
-        self.assertIn("mixed_control_detail (outside totals)", public[-1])
-        summary = adapter.diagnostics[-1]
-        self.assertIn("timings 2/2", summary)
+        self.assertIn("mixed_control_detail (outside totals)", public[-2])
+        self.assertIn("mixed_compact_detail (outside totals)", public[-1])
+        summary = " ".join(adapter.diagnostics)
+        self.assertIn("Paired mixed minus control validated", summary)
         self.assertIn("/18.00/", summary)
-        self.assertIn("/2.50/", summary)
+        self.assertIn("body bytes p95 2 (n=2)", summary)
+        comparison = adapter.diagnostics[-1]
+        self.assertIn("Paired control minus compact validated", comparison)
+        self.assertIn("timings 2/2", comparison)
+        self.assertIn("/2.50/0.10/0.60/0.40/", comparison)
+        self.assertIn("/1.50/0.10/0.60/0.40/", comparison)
+        self.assertIn(f"body bytes p95 {len(httpx.Response(200, json=compact).content)} (n=2)", comparison)
         self.assertNotIn("private", summary + "".join(public))
 
     async def _check_hosted_http(self, adapter):

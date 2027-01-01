@@ -685,22 +685,37 @@ class DetailRead:
         return 1000 * (self.end - self.start)
 
 
-def detail_comparison(mixed, controls):
+def validate_compact_detail(payload, tournament_id, team_count):
+    bracket = payload.get("bracket") or {}
+    teams = bracket.get("teams") or []
+    if (
+        (payload.get("tournament") or {}).get("id") != tournament_id
+        or bracket.get("tournament_id") != tournament_id
+        or bracket.get("revision") != 1 or bracket.get("status") != "ready"
+        or bracket.get("matches") != [] or len(teams) != team_count
+        or any(not team.get("id") or team.get("seed") != seed or team.get("members") != []
+               for seed, team in enumerate(teams, start=1))
+        or len({team["id"] for team in teams}) != team_count
+    ):
+        raise RuntimeError("Unexpected compact detail roster")
+
+
+def detail_comparison(first, second, labels):
     from tools.platform_production_qa import percentile
 
-    paired = [(a, b) for a, b in zip(mixed, controls, strict=True) if a.api and b.api]
+    paired = [(a, b) for a, b in zip(first, second, strict=True) if a.api and b.api]
     parts = [
-        f"Single-attempt detail pairs with API timings {len(paired)}/{len(mixed)}.",
+        f"Single-attempt detail pairs with API timings {len(paired)}/{len(first)}.",
         "p95 ms for HTTP / API through headers / checkout / hold / SQL / auth / base / bracket / serialization "
         "/ SQL count / HTTP minus API / validation after HTTP.",
     ]
-    for label, reads in zip(("mixed", "control"), zip(*paired, strict=True), strict=False):
+    for label, reads in zip(labels, zip(*paired, strict=True), strict=False):
         values = [(r.http_ms, *r.api, r.http_ms - r.api[0], r.duration - r.http_ms) for r in reads]
         parts.append(f"{label} " + "/".join(
             f"{percentile(list(column), 95):.2f}" for column in zip(*values, strict=True)
         ) + ".")
     if paired:
-        parts.append("Paired mixed minus control validated ms " + latency_summary([
+        parts.append(f"Paired {labels[0]} minus {labels[1]} validated ms " + latency_summary([
             a.duration - b.duration for a, b in paired
         ]) + ".")
     return " ".join(parts)
@@ -1110,7 +1125,7 @@ class BracketStep:
 
 def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
     import httpx
-    from tools.platform_production_qa import HttpMetricsRecorder, ProductionQa
+    from tools.platform_production_qa import HttpMetricsRecorder, ProductionQa, byte_stats
 
     failures = TransportFailures()
     pending_scores = set()
@@ -1150,7 +1165,11 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             token = current_detail.set(read)
             try:
                 read.start = time.monotonic()
-                await operation(read.item, expected_team_count=shape.teams)
+                if self.current_phase == "mixed_compact_detail":
+                    payload = await operation(read.item, return_payload=True)
+                    validate_compact_detail(payload, read.item["tournament"]["id"], shape.teams)
+                else:
+                    await operation(read.item, expected_team_count=shape.teams)
                 read.end = time.monotonic()
             finally:
                 current_detail.reset(token)
@@ -1195,21 +1214,26 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
             return results, checked
 
         async def replay_details(self):
-            nonlocal replay_read, failures
+            nonlocal replay_read
             if replay_read is None:
                 return
             operation, replay_read = replay_read, None
+            try:
+                full = await self.replay_wave("mixed_control_detail", operation, mixed, ("mixed", "control"))
+                await self.replay_wave("mixed_compact_detail", operation, full, ("control", "compact"))
+            finally:
+                mixed.clear()
+
+        async def replay_wave(self, phase, operation, baseline, labels):
+            nonlocal failures
             original, self.http_metrics = self.http_metrics, HttpMetricsRecorder()
             failures = TransportFailures()
             controls = []
             started = time.monotonic()
             complete = False
             try:
-                # All lock POSTs and their real GETs have drained. Keep the
-                # same validation, transport and retries outside all counters.
-                with self.phase("mixed_control_detail"), cpu.window(
-                    "mixed_control_detail", self.diagnostics, reads=controls,
-                ):
+                # Both replays follow the original schedule after lock traffic drains.
+                with self.phase(phase), cpu.window(phase, self.diagnostics, reads=controls):
                     async with asyncio.TaskGroup() as group:
                         for index, read in enumerate(mixed):
                             if index:
@@ -1224,16 +1248,18 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                     1000 * ((b.start - controls[0].start) - (a.start - mixed[0].start))
                     for a, b in zip(mixed, controls, strict=True)
                 ]
+                sizes = byte_stats([s.response_bytes for s in self.http_metrics.samples if s.status_code == 200])
                 self.diagnostics.append(
-                    f"Matched post-lock control {len(controls)} validated, launch lag ms {latency_summary(delays)}. "
+                    f"{phase} {len(controls)} validated, launch lag ms {latency_summary(delays)}. "
+                    f"Decoded 200 body bytes p95 {sizes['p95_bytes']} (n={sizes['count']}). "
                     f"Validated-read interval ms {latency_summary([read.duration for read in controls])}. "
-                    + detail_comparison(mixed, controls)
+                    + detail_comparison(baseline, controls, labels)
                 )
+                return controls
             finally:
-                mixed.clear()
                 metrics, self.http_metrics = self.http_metrics, original
                 emit(phase_row(
-                    "mixed_control_detail (outside totals)", time.monotonic() - started,
+                    f"{phase} (outside totals)", time.monotonic() - started,
                     metrics.summary(), complete, transport=failures.summary(),
                 ))
 
@@ -1322,6 +1348,16 @@ def build_qa(shape: Shape, scratch: Path, server: ServerSamples):
                 kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "X-Platform-QA-Phase": step.marker}
             if method == "GET" and self.current_phase == "assignment_lock":
                 kwargs["extra_headers"] = {"X-Platform-QA-Phase": "mixed_lock_detail"}
+            if self.current_phase == "mixed_compact_detail":
+                # Mirror the site query while retaining the lifecycle's session and detail checks.
+                suffix = (
+                    "/workspace?participants_limit=0&participants_offset=0"
+                    "&workspace_view=detail&include_current_user=false"
+                )
+                if method != "GET" or not path.endswith(suffix):
+                    raise RuntimeError("Unexpected compact detail request")
+                path = path.replace("&include_current_user=false", "&teams_view=summary&include_current_user=false")
+                kwargs["extra_headers"] = {"Accept": "application/json"}
             if method != "POST" or not self.current_phase.startswith("match_report_round_"):
                 return await super().request_as(client, user, method, path, **kwargs)
             if self.score_client is None:

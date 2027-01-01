@@ -155,6 +155,9 @@
 .confirm p { font-size: 14px; margin: 0; }
 .player[aria-busy=true] { min-height: 370px; background: var(--ui-surface); }
 .about { margin-top: 30px; display: grid; grid-template-columns: 1.12fr 1fr; gap: 34px 28px; }
+.aboutTitle > button { flex-shrink: 1; min-width: 0; max-width: 100%; white-space: normal; }
+.aboutTitle > button > svg { flex: none; }
+.aboutTitle > button > span { min-width: 0; overflow-wrap: anywhere; }
 .about p { white-space: pre-line; margin-top: 20px; }
 .facts { display: grid; grid-template-columns: repeat(4, 1fr); align-items: center; gap: 12px; margin: 0; }
 .facts > div:has(svg) { position: relative; padding-left: 32px; }

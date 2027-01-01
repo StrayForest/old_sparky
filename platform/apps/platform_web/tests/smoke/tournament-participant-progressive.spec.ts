@@ -365,7 +365,9 @@ test("registered detail uses compact workspace state and ready vote avoids full 
   await expectNoHorizontalOverflow(page);
 });
 
-test("the organizer can copy an active code after start without adding it to links", async ({ page }) => {
+test("the organizer can copy an active code after start without adding it to links", async ({ page }, testInfo) => {
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 720 });
+  const longestCode = "W".repeat(24);
   await page.context().addCookies([
     { name: "deadlock_platform_session", value: "lean-detail-session", url: webBaseUrl },
     { name: "lean-detail-smoke", value: "1", url: webBaseUrl }
@@ -377,24 +379,44 @@ test("the organizer can copy an active code after start without adding it to lin
     await route.fulfill({ json: [
       { ...invite, code: revokedBearerCode, is_active: false, revoked_at: "2026-07-20T15:00:00Z" },
       { ...invite, code: expiredBearerCode, is_active: false, expires_at: "2026-07-20T15:00:00Z" },
-      { ...invite, code: privateBearerCode, is_active: requests < 4 }
+      { ...invite, code: longestCode, is_active: requests < 4 }
     ] });
   });
   const path = `/tournaments/${organizerTournamentSlug}`;
   const code = page.getByTestId("tournament-detail-invite-code");
   await page.goto(path);
   await expect(page.getByTestId("stage-0")).toHaveAttribute("aria-current", "step");
-  await expect(code).toContainText(privateBearerCode);
+  await expect(code).toHaveText(longestCode);
   await page.reload();
   await expect(page.getByTestId("stage-3")).toHaveAttribute("aria-current", "step");
-  await expect(code).toContainText(privateBearerCode);
+  await expect(code).toHaveText(longestCode);
+  await expectNoHorizontalOverflow(page);
+  expect(await code.evaluate((button) => {
+    const bounds = button.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(button.querySelector("span")!);
+    const lines = Array.from(text.getClientRects());
+    return bounds.left >= 0 && bounds.right <= innerWidth && lines.length > 0
+      && lines.every((line) => line.left >= bounds.left && line.right <= bounds.right
+        && line.top >= bounds.top && line.bottom <= bounds.bottom);
+  })).toBe(true);
+  await page.evaluate(() => {
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async (value: string) => { copied = value; },
+      readText: async () => copied
+    } });
+  });
+  await code.click();
+  await expect(code).toHaveAccessibleName("Инвайт-код скопирован");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(longestCode);
   await page.getByTestId("stage-0").click();
   await page.getByTestId("stage-3").click();
-  await expect(code).toContainText(privateBearerCode);
+  await expect(code).toHaveText(longestCode);
   await expect(page.getByRole("tab", { name: "Сетка" })).toHaveAttribute("href", path + "/bracket");
   expect(requests).toBe(2);
   await page.reload();
-  await expect(code).toContainText(privateBearerCode);
+  await expect(code).toHaveText(longestCode);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByText("Нет действующего кода приглашения.")).toBeVisible();
   await expect(code).toHaveCount(0);

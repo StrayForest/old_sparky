@@ -74,10 +74,12 @@ unrevoked row.
    limiter. No read path increments or consumes invite usage.
 
    Bracket GETs complete the current authentication, authorization, exact
-   invite and rate-limit checks before evaluating `If-None-Match`. Their ETag
-   is derived only from authorization-independent bracket state. A caller who
-   loses access therefore receives the current `401`/`403` response rather
-   than a `304`, with no private ETag or cache headers attached.
+   invite and rate-limit checks before evaluating `If-None-Match`. Shared
+   bracket and anonymous selection ETags derive only from authorization-
+   independent state. A signed-in selected-team GET also hashes the roster
+   permitted by current membership and roles before returning a `304`.
+   Bearer access alone never authorizes gameplay fields. Losing bracket
+   access yields the current `401`/`403` without private ETag or cache headers.
 
 6. `max_uses`, `use_count`, and `remaining_uses` remain response/model
    compatibility fields pending a reviewed removal migration. They are

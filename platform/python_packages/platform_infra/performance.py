@@ -863,7 +863,7 @@ class RequestPerformanceMiddleware:
                 if (
                     self._hosted_detail and getattr(settings, "platform_environment", "") == "test"
                     and metrics is not None and metrics.method == "GET" and status_code == 200
-                    and qa_phase in {"mixed_lock_detail", "mixed_control_detail"}
+                    and qa_phase in {"mixed_lock_detail", "mixed_control_detail", "mixed_compact_detail"}
                     and getattr(scope.get("route"), "path", "") in {
                         "/{slug}/workspace", "/api/v1/tournaments/{slug}/workspace",
                     }
