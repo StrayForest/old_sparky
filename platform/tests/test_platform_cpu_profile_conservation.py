@@ -361,6 +361,28 @@ class ApiCpuProfileConservationTests(unittest.TestCase):
         self.assertEqual(projected["profile_rows"][0]["observed_targets"], 2)
         self.assertEqual(projected["profile_rows"][1]["observed_targets"], 1)
 
+        workload = cpu_plan.HTML_CPU_PROFILE_20S_WORKLOAD
+        for rows, duration in (("usage_rows", "window_ms"), ("profile_rows", "elapsed_ms")):
+            row = summary[rows][0]
+            # Profile metrics must be nonnegative even when usage allows an early end.
+            for field, lower, upper in (
+                (duration, 19_750, 20_500),
+                ("start_lag_ms", 0, 250),
+                ("end_lag_ms", -250 if rows == "usage_rows" else 0, 250),
+            ):
+                for minimum, maximum, valid in (
+                    (lower, upper, True), (lower - 1, upper, False), (lower, upper + 1, False),
+                    (upper, lower, False), (None, upper, False), (False, upper, False),
+                ):
+                    bounds = {f"{field}_min": minimum, f"{field}_max": maximum}
+                    with self.subTest(rows=rows, bounds=bounds), patch.dict(row, bounds):
+                        result = cpu_pair._validate_usage_summary(summary, expected_workload=workload)
+                        self.assertEqual(result is not None, valid)
+                        if rows == "profile_rows":
+                            profile = {key: value for key, value in summary.items() if key.startswith("profile_")}
+                            projection = cpu_pair._validate_profile_projection(profile, expected_workload=workload)
+                            self.assertEqual(projection is not None, valid)
+
     def test_legacy_truncation_is_rejected_by_real_collector(self) -> None:
         old_messages = []
         for _ in range(2):

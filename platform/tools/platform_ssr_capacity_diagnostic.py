@@ -5242,50 +5242,8 @@ def _project_capacity_report(
                 reason="failure_evidence_rejected", observed=worker.get("failure_evidence"),
                 present="failure_evidence" in worker,
             )
-        if (set(worker) != expected_final_worker
-                or worker.get("status") not in {"complete", "incomplete", "failed"}
-                or type(worker.get("submitted")) is not int
-                or type(worker.get("completed")) is not int
-                or not 0 <= worker["completed"] <= worker["submitted"] <= 100_000
-                or type(worker.get("max_inflight")) is not int
-                or worker.get("max_inflight") != value.get("concurrency")
-                or type(worker.get("fixture_manifest_bytes")) is not int
-                or worker.get("fixture_manifest_bytes") != value.get("fixture_manifest_bytes")
-                or type(worker.get("response_bytes_total")) is not int
-                or not 0 <= worker["response_bytes_total"] <= 10**12
-                or not isinstance(worker.get("http_status_counts"), dict)
-                or not isinstance(worker.get("error_counts"), dict)
-                or ("request_window_evidence" in worker and not _phase_request_window_evidence_is_closed(
-                    worker.get("request_window_evidence"),
-                    start_ms=worker.get("on_window_start_ms"),
-                    end_ms=worker.get("on_window_end_ms"),
-                ))
-                or ("request_window_evidence" in worker
-                    and worker["submitted"]
-                    != worker["request_window_evidence"].get("started_in_window_count"))
-                or (value["workload"] in SSR_CORRELATION_WORKLOADS
-                    and "request_window_evidence" not in worker)
-                or not (
-                    (legacy_failure_evidence is True
-                     and worker.get("failure_evidence_status") == "unavailable"
-                     and worker.get("failure_evidence") is None
-                     and worker.get("actual_on_request_started_at_utc") is None
-                     and worker.get("actual_on_request_finished_at_utc") is None)
-                    or (legacy_failure_evidence is False
-                     and worker.get("failure_evidence_status") == "available"
-                     and _failure_evidence_is_closed(
-                    worker.get("failure_evidence"),
-                    completed=(worker.get("completed", 0)
-                               + (worker.get("off_probe", {}).get("completed", 0)
-                                  if isinstance(worker.get("off_probe"), dict) else 0)),
-                    phase_completed={
-                        "off_probe": (
-                            worker.get("off_probe", {}).get("completed", 0)
-                            if isinstance(worker.get("off_probe"), dict) else 0
-                        ),
-                        "on_worker": worker.get("completed", 0),
-                    },
-                    )))
+        if (not worker_fields_before_evidence_valid
+                or not worker_failure_evidence_valid
                 or any(
                     worker.get(key) is not None and not _utc_timestamp_is_closed(worker.get(key))
                     for key in ("actual_on_request_started_at_utc", "actual_on_request_finished_at_utc")

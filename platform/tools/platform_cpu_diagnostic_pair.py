@@ -262,6 +262,13 @@ PROFILE_CATEGORIES = frozenset({
 RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
+def _valid_timing_range(minimum: Any, maximum: Any, lower: int, upper: int) -> bool:
+    return (
+        isinstance(minimum, int) and isinstance(maximum, int)
+        and lower <= minimum <= maximum <= upper
+    )
+
+
 def _validate_profile_projection(
     value: Any, *, expected_workload: str = WORKLOAD,
 ) -> dict[str, Any] | None:
@@ -372,16 +379,12 @@ def _validate_profile_projection(
                 not isinstance(row["sample_count"], int) or row["sample_count"] <= 0
             ))
             or not row["categories"]
-            or not isinstance(row["start_lag_ms_min"], int)
-            or not isinstance(row["start_lag_ms_max"], int)
-            or not 0 <= row["start_lag_ms_min"] <= row["start_lag_ms_max"] <= 250
-            or not isinstance(row["elapsed_ms_min"], int)
-            or not isinstance(row["elapsed_ms_max"], int)
-            or not expected_window_ms - 250 <= row["elapsed_ms_min"]
-            <= row["elapsed_ms_max"] <= expected_window_ms + 500
-            or not isinstance(row["end_lag_ms_min"], int)
-            or not isinstance(row["end_lag_ms_max"], int)
-            or not -250 <= row["end_lag_ms_min"] <= row["end_lag_ms_max"] <= 250
+            or not _valid_timing_range(row["start_lag_ms_min"], row["start_lag_ms_max"], 0, 250)
+            or not _valid_timing_range(
+                row["elapsed_ms_min"], row["elapsed_ms_max"],
+                expected_window_ms - 250, expected_window_ms + 500,
+            )
+            or not _valid_timing_range(row["end_lag_ms_min"], row["end_lag_ms_max"], -250, 250)
             for row in clean_rows
         )
     ):
@@ -2033,6 +2036,7 @@ def _validate_usage_summary(
         if clean["cpu_ns"] is not None and clean["cpu_ns"] < 0:
             return None
         clean_rows.append(clean)
+    on_window_ms = USAGE_WINDOW_MS_BY_WORKLOAD[expected_workload]
     if value["usage_status"] == "complete" and (
         value["usage_reason"] != "none"
         or any(
@@ -2041,21 +2045,13 @@ def _validate_usage_summary(
             or row["duplicate_count"] != 0
             or row["cpu_ns"] is None
             or row["timing_complete"] is not True
-            or not isinstance(row["window_ms_min"], int)
-            or not isinstance(row["window_ms_max"], int)
-            or not (
-                (20_000 if row["phase"] == "off"
-                 else USAGE_WINDOW_MS_BY_WORKLOAD[expected_workload]) - 250
-                <= row["window_ms_min"] <= row["window_ms_max"]
-                <= (20_000 if row["phase"] == "off"
-                    else USAGE_WINDOW_MS_BY_WORKLOAD[expected_workload]) + 500
+            or not _valid_timing_range(
+                row["window_ms_min"], row["window_ms_max"],
+                (20_000 if row["phase"] == "off" else on_window_ms) - 250,
+                (20_000 if row["phase"] == "off" else on_window_ms) + 500,
             )
-            or not isinstance(row["start_lag_ms_min"], int)
-            or not isinstance(row["start_lag_ms_max"], int)
-            or not 0 <= row["start_lag_ms_min"] <= row["start_lag_ms_max"] <= 250
-            or not isinstance(row["end_lag_ms_min"], int)
-            or not isinstance(row["end_lag_ms_max"], int)
-            or not -250 <= row["end_lag_ms_min"] <= row["end_lag_ms_max"] <= 250
+            or not _valid_timing_range(row["start_lag_ms_min"], row["start_lag_ms_max"], 0, 250)
+            or not _valid_timing_range(row["end_lag_ms_min"], row["end_lag_ms_max"], -250, 250)
             for row in clean_rows
         )
     ):
@@ -2168,17 +2164,11 @@ def _validate_usage_summary(
                 not isinstance(row["sample_count"], int) or row["sample_count"] <= 0
             ))
             or not row["categories"]
-            or not isinstance(row["start_lag_ms_min"], int)
-            or not isinstance(row["start_lag_ms_max"], int)
-            or not 0 <= row["start_lag_ms_min"] <= row["start_lag_ms_max"] <= 250
-            or not isinstance(row["elapsed_ms_min"], int)
-            or not isinstance(row["elapsed_ms_max"], int)
-            or not USAGE_WINDOW_MS_BY_WORKLOAD[expected_workload] - 250
-            <= row["elapsed_ms_min"] <= row["elapsed_ms_max"]
-            <= USAGE_WINDOW_MS_BY_WORKLOAD[expected_workload] + 500
-            or not isinstance(row["end_lag_ms_min"], int)
-            or not isinstance(row["end_lag_ms_max"], int)
-            or not -250 <= row["end_lag_ms_min"] <= row["end_lag_ms_max"] <= 250
+            or not _valid_timing_range(row["start_lag_ms_min"], row["start_lag_ms_max"], 0, 250)
+            or not _valid_timing_range(
+                row["elapsed_ms_min"], row["elapsed_ms_max"], on_window_ms - 250, on_window_ms + 500,
+            )
+            or not _valid_timing_range(row["end_lag_ms_min"], row["end_lag_ms_max"], -250, 250)
             for row in clean_profiles
         )
     ):
