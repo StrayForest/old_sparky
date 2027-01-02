@@ -66,13 +66,11 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
         # fixture outside a root-only task scratch parent so that UID can traverse.
         self.temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
         self.root = Path(self.temp_dir.name)
+        self._tools_dir: Path | None = None
         self._release_lock = None
         try:
             self._release_lock = lock_support.create_test_lock("venv-rollback")
             self.release_lock_path = self._release_lock.path
-            self.tools_dir = self.root / "tools"
-            shutil.copytree(REPO_ROOT / "platform" / "tools", self.tools_dir)
-            self.install_test_lock_helper(self.tools_dir / "platform_release_lock.sh")
             self.app_dir = self.root / "platform-app"
             self.releases_dir = self.app_dir / "releases"
             self.shared_dir = self.app_dir / "shared"
@@ -126,6 +124,16 @@ class PlatformReleaseVenvRollbackTests(unittest.TestCase):
                 self._release_lock.cleanup()
             self.temp_dir.cleanup()
             raise
+
+    @property
+    def tools_dir(self) -> Path:
+        """Stage a private tools tree only for cases that use it."""
+        if self._tools_dir is None:
+            tools = self.root / "tools"
+            shutil.copytree(REPO_ROOT / "platform" / "tools", tools)
+            self.install_test_lock_helper(tools / "platform_release_lock.sh")
+            self._tools_dir = tools
+        return self._tools_dir
 
     def tearDown(self) -> None:
         try:
@@ -3035,9 +3043,10 @@ raise SystemExit("unsupported fake pip invocation: " + repr(arguments))
             script_text = script.read_text()
             tools_needle = 'TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"'
             if tools_needle in script_text:
-                tools_dir = self.tools_dir
                 if script not in (INSTALL_SCRIPT, ROLLBACK_SCRIPT) and script.parent != self.root:
                     tools_dir = script.parent.resolve()
+                else:
+                    tools_dir = self.tools_dir
                 script_text = script_text.replace(
                     tools_needle, f'TOOLS_DIR="{tools_dir}"', 1
                 )

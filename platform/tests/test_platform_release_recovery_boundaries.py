@@ -97,14 +97,12 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory(dir="/root")
         self.root = Path(self.temp_dir.name)
+        self._tools_dir: Path | None = None
         self._release_lock = None
         self._failure_diagnostics: list[dict[str, object]] = []
         try:
             self._release_lock = lock_support.create_test_lock("recovery")
             self.release_lock_path = self._release_lock.path
-            self.tools_dir = self.root / "tools"
-            shutil.copytree(REPO_ROOT / "platform/tools", self.tools_dir)
-            self.install_test_lock_helper(self.tools_dir / "platform_release_lock.sh")
             self.app_dir = self.root / "platform-app"
             self.releases = self.app_dir / "releases"
             self.shared = self.app_dir / "shared"
@@ -122,6 +120,16 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
             self.temp_dir.cleanup()
             raise
 
+    @property
+    def tools_dir(self) -> Path:
+        """Stage a private tools tree only for cases that use it."""
+        if self._tools_dir is None:
+            tools = self.root / "tools"
+            shutil.copytree(REPO_ROOT / "platform/tools", tools)
+            self.install_test_lock_helper(tools / "platform_release_lock.sh")
+            self._tools_dir = tools
+        return self._tools_dir
+
     def install_flat_test_host_tools(self) -> None:
         """Place the isolated deploy controller at the production flat-C path."""
 
@@ -129,7 +137,7 @@ class PlatformReleaseRecoveryBoundaryTests(unittest.TestCase):
         generation = self.shared / "host-tools" / ("c" * 40)
         generation.parent.mkdir(mode=0o755)
         shutil.copytree(source_tools, generation)
-        self.tools_dir = generation
+        self._tools_dir = generation
 
     def tearDown(self) -> None:
         try:
