@@ -15,6 +15,8 @@ import subprocess
 import textwrap
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+from urllib.response import addinfourl
 import uuid
 import zipfile
 import warnings
@@ -1089,7 +1091,7 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         class FakeActions(platform_live_qa_sequence.GitHubActions):
             def __init__(self, *, authorized_prior: bool, prior_claimed: bool,
                          prior_conclusion: str = "cancelled") -> None:
-                self.repository = "StrayForest/old_sparky"
+                super().__init__("https://api.invalid", platform_live_qa_sequence.REPO, "test")
                 self.authorized_prior = authorized_prior
                 self.prior_claimed = prior_claimed
                 self.prior_conclusion = prior_conclusion
@@ -1110,8 +1112,21 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
                 if path == "/actions/runs/90":
                     return current
                 if path.startswith("/actions/workflows/platform-postdeploy-live-qa.yml/runs?"):
-                    prior = {**current, "id": 89}
-                    return {"total_count": 2, "workflow_runs": [current, prior]}
+                    query = parse_qs(urlsplit(path).query)
+                    size, page = int(query["per_page"][0]), int(query["page"][0])
+                    # The 82 runs exceed 1 MiB together. The prior claim is on page two.
+                    rows = [
+                        {**current, "id": run_id, "display_title": "Other deployment",
+                         "head_commit": {"message": "x" * 13_000}}
+                        for run_id in range(170, 90, -1)
+                    ] + [current, {**current, "id": 89}]
+                    body = json.dumps({
+                        "total_count": len(rows),
+                        "workflow_runs": rows[(page - 1) * size:page * size],
+                    }).encode()
+                    response = addinfourl(io.BytesIO(body), {}, self.prefix + path, 200)
+                    with mock.patch.object(self.opener, "open", return_value=response):
+                        return super().request(_method, path)
                 if path == "/actions/runs/89":
                     return {
                         **current,
@@ -1141,7 +1156,13 @@ class AutomaticLiveQASequenceContractTests(unittest.TestCase):
         }
         prior_claimed = FakeActions(authorized_prior=True, prior_claimed=True)
         self.assertFalse(prior_claimed.verify_sequence_first_delivery(**args))
-        self.assertIn("/actions/runs/89", prior_claimed.calls)
+        listing = (
+            "/actions/workflows/platform-postdeploy-live-qa.yml/runs?"
+            "event=workflow_dispatch&branch=dev&per_page=50&page="
+        )
+        self.assertEqual(prior_claimed.calls, [
+            "/actions/runs/90", listing + "1", listing + "2", "/actions/runs/89",
+        ])
 
         unauthorized_prior = FakeActions(authorized_prior=False, prior_claimed=False)
         self.assertTrue(unauthorized_prior.verify_sequence_first_delivery(**args))

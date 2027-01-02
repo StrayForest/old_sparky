@@ -1124,10 +1124,12 @@ class GitHubActions:
             raise SequenceError("dedupe", "successor_identity_invalid")
         lower_id = current_run_id
         earlier: list[int] = []
+        # A full 100-run response can exceed the 1 MiB API limit.
+        page_size = 50
         page = 1
         while True:
             query = urllib.parse.urlencode(
-                {"event": "workflow_dispatch", "branch": "dev", "per_page": 100, "page": page}
+                {"event": "workflow_dispatch", "branch": "dev", "per_page": page_size, "page": page}
             )
             listing = self.request(
                 "GET", f"/actions/workflows/platform-postdeploy-live-qa.yml/runs?{query}"
@@ -1136,7 +1138,7 @@ class GitHubActions:
                 raise SequenceError("dedupe", "successor_listing_invalid")
             rows = listing.get("workflow_runs")
             total = listing.get("total_count")
-            if not isinstance(rows, list) or type(total) is not int or total < 0 or len(rows) > 100:
+            if not isinstance(rows, list) or type(total) is not int or total < 0 or len(rows) > page_size:
                 raise SequenceError("dedupe", "successor_listing_invalid")
             for row in rows:
                 if not isinstance(row, Mapping):
@@ -1156,10 +1158,10 @@ class GitHubActions:
                 lower_id = min(lower_id, candidate_id)
                 if candidate_id < current_run_id:
                     earlier.append(candidate_id)
-            if page * 100 >= total:
+            if page * page_size >= total:
                 break
             page += 1
-            if page > 100:
+            if page > 10_000 // page_size:
                 raise SequenceError("dedupe", "successor_listing_exceeded")
         if lower_id != current_run_id:
             for prior_id in sorted(set(earlier)):
