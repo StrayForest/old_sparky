@@ -3533,6 +3533,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
                 f'Dir::State::lists "{root}/lists";',
             )
         )
+        self.assertEqual(config, effective + '\nAcquire::Languages "none";\n')
         playwright_apt_scope.validate_effective_apt_config(effective, scope)
         with mock.patch.object(
             playwright_apt_scope.subprocess,

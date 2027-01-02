@@ -294,6 +294,7 @@ def render_apt_config(root: Path) -> bytes:
         f'Dir::Etc::sourcelist "{source_path}";\n'
         f'Dir::Etc::sourceparts "{sourceparts}";\n'
         f'Dir::State::lists "{lists}";\n'
+        'Acquire::Languages "none";\n'
     ).encode("ascii")
 
 
