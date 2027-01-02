@@ -704,6 +704,7 @@ class CandidateWorkflowContractTests(unittest.TestCase):
                 self.assertIn("EXPECTED_ARCHIVE_ORIGINS_SHA256: ${{ steps.authority.outputs.origins_sha256 }}", step)
             self.assertNotIn("PLATFORM_CANDIDATE_R893_OWNER", block)
             self.assertNotIn("PLATFORM_CANDIDATE_E5D3_OWNER", block)
+            self.assertNotIn("PLATFORM_CANDIDATE_75F9_OWNER", block)
             parent_lookup = (
                 'TARGET_FIRST_PARENT_SHA="$(git -C target-source --no-replace-objects '
                 'cat-file commit "$TARGET_SHA" | sed -n \'2s/^parent //p\')"'

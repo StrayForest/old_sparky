@@ -552,7 +552,7 @@ class CandidateQaFixtureInputContractTests(unittest.TestCase):
 class RetainedMaintenanceFixtureTests(unittest.TestCase):
     root = fixtures.PLATFORM_ROOT / "tests/fixtures/r893-public-content"
     ids = ("1852363463753014", "1852363463743392", "1851729137116116", "1850460852999375")
-    owner = "53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f"
+    owner = "53270184348.1.75f96f00966be913eb0dae949021d099e9050e87"
     manifests = {
         "e5d3ae282db8038e60f32f97741508d0f487337f": "9ec619e00ee2b93d6868e881c17c4889722b78c6f3403708583f5bb7f0043dbe",
         "99a91d75aad596ba71ad346c118638b4af2fdce6": "0f0779e2bd5f4a408684a57a1957f9f8803e27df3ca72fd1d6c54688e28584ee",
@@ -560,7 +560,7 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
     pngs = (b"\x89PNG\r\n\x1a\nfirst", b"\x89PNG\r\n\x1a\nsecond")
 
     def setUp(self) -> None:
-        self.enterContext(patch.dict(os.environ, {"PLATFORM_CANDIDATE_E5D3_OWNER": self.owner}))
+        self.enterContext(patch.dict(os.environ, {"PLATFORM_CANDIDATE_75F9_OWNER": self.owner}))
         self.clock = self.enterContext(patch.object(fixtures, "datetime", wraps=datetime))
         self.clock.now.return_value = datetime(2027, 1, 1, tzinfo=UTC)
         self.opener = self.enterContext(patch.object(fixtures.urllib.request, "build_opener")).return_value
@@ -652,7 +652,7 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
         payload = self._manifest([(len(body), hashlib.sha256(body).hexdigest()) for body in self.pngs])
         pins = self._old_manifests(payload)
         with patch.object(fixtures, "_RETAINED_MANIFESTS", pins):
-            for source in ("f" * 40, "99a91d75aad596ba71ad346c118638b4af2fdce6"):
+            for source in ("f" * 40, "75f96f00966be913eb0dae949021d099e9050e87"):
                 with self.subTest(source=source):
                     response = self._maintenance() if source == "f" * 40 else self._maintenance(
                         mime='Application/JSON; charset="UTF-8"', cache="No-Transform, No-Store",
@@ -692,6 +692,8 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
     def test_arbitrary_503_or_foreign_ownership_never_selects_the_snapshot(self) -> None:
         for i, changes in enumerate((
             {"code": 502}, {"url": fixtures.PATCH_INDEX_URL + "/other"},
+            {"owner": "53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f"},
+            {"owner": "53274755443.1.43a80b0511078639d18a9fa8aedf1fe5f2dffd0e"},
             {"owner": "53145137635.1.99a91d75aad596ba71ad346c118638b4af2fdce6"},
             {"owner": "53134487318.1.893d65cb1f03e6910fecfe8bf4f4a5d5349da545"},
             {"owner": self.owner.replace(".1.", ".2.")},
@@ -709,7 +711,7 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
             self.assertEqual(self.opener.open.call_count, 1)
             self.assertNotIn("private response", fixtures._safe_failure_line("fetch-public", failed.exception))
         for owner in ("", "foreign"):
-            with patch.dict(os.environ, {"PLATFORM_CANDIDATE_E5D3_OWNER": owner}):
+            with patch.dict(os.environ, {"PLATFORM_CANDIDATE_75F9_OWNER": owner}):
                 with self.assertRaises(fixtures.FixtureError):
                     self._fetch(self.output / f"env-{owner}", "f" * 40, self._maintenance())
                 self.assertEqual(self.opener.open.call_count, 1)
@@ -733,6 +735,11 @@ class RetainedMaintenanceFixtureTests(unittest.TestCase):
         with self.assertRaises(fixtures.FixtureError):
             self._fetch(self.output / "expired", "f" * 40, self._maintenance())
         self.assertEqual(self.opener.open.call_count, 1)
+        # A fetch begun before expiry must still fail if the PNGs arrive too late.
+        payload = self._manifest([(len(body), hashlib.sha256(body).hexdigest()) for body in self.pngs])
+        with patch.object(fixtures, "_RETAINED_MANIFESTS", self._old_manifests(payload)):
+            with self.assertRaisesRegex(fixtures.FixtureError, "evidence expired"):
+                fixtures._verify_retained_manifests(payload)
 
 
 class CandidateQaPublicContentContractTests(unittest.IsolatedAsyncioTestCase):

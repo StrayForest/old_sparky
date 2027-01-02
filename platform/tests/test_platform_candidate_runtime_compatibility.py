@@ -929,13 +929,14 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
 
     def _assert_retained_fixture_authorization(self, role: str) -> None:
         baseline = {
-            "source_sha": "99a91d75aad596ba71ad346c118638b4af2fdce6",
-            "release_slug": "gha-53145137635-1-99a91d75aad5",
-            "artifact_sha256": "c4acb2f112c9ebd35cae1a124bd2815b50ab6dd0b35dfaf13743aee62bf71aa8",
-            "release_json_sha256": "7840688e959d117b48cb9032467ac4be368087e02b7c81673b458e6456cdad0d",
-            "outer_artifact_id": "18403937745",
-            "outer_artifact_digest": "sha256:6ee76bd4062bb289ba37f01b389a9e73108175feb732e85596cb50dc2fd06e99",
-            "run_id": "53145137635", "run_attempt": "1",
+            "source_sha": "75f96f00966be913eb0dae949021d099e9050e87",
+            "release_slug": "gha-53270184348-1-75f96f00966b",
+            "artifact_sha256": "0404334be61590b4f77bcd2f145d150b42163fe66b803bd4b5039211fa4fd5d2",
+            "release_json_sha256": "66a0ddfcc7ec461a517be14440d79d18b5325483316d683f2b2b06730b03b2bc",
+            "outer_artifact_id": "18455270160",
+            "outer_artifact_digest": "sha256:2cba4592e4a85ede6fa26688a9a91688d68e0bb1a3ae1cd60191a00b99e75959",
+            "run_id": "53270184348",
+            "run_attempt": "1",
         }
         candidate = {
             "source_sha": "f" * 40, "release_slug": "gha-60000000000-1-ffffffffffff",
@@ -964,7 +965,7 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "StrayForest/old_sparky",
             "GITHUB_WORKFLOW": "Platform production deploy", "GITHUB_JOB": f"{role}-candidate-acceptance",
             "GITHUB_EVENT_NAME": "workflow_dispatch",
-            "TARGET_FIRST_PARENT_SHA": "e5d3ae282db8038e60f32f97741508d0f487337f",
+            "TARGET_FIRST_PARENT_SHA": "43a80b0511078639d18a9fa8aedf1fe5f2dffd0e",
             "GITHUB_REF": "refs/heads/dev", "GITHUB_ACTOR": "github-actions[bot]",
             "GITHUB_SHA": candidate["source_sha"], "TARGET_SHA": candidate["source_sha"],
             "GITHUB_RUN_ID": candidate["run_id"], "GITHUB_RUN_ATTEMPT": "1",
@@ -973,7 +974,9 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             self.assertTrue(acceptance._retained_fixture_authorized(args))
             for key, wrong in (
                 ("GITHUB_RUN_ID", "1"), ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_JOB", "deploy"),
+                ("GITHUB_JOB", "baseline-candidate-acceptance" if role == "target" else "target-candidate-acceptance"),
                 ("GITHUB_EVENT_NAME", "push"), ("TARGET_FIRST_PARENT_SHA", ""),
+                ("TARGET_FIRST_PARENT_SHA", "e5d3ae282db8038e60f32f97741508d0f487337f"),
                 ("TARGET_FIRST_PARENT_SHA", baseline["source_sha"]),
                 ("GITHUB_REPOSITORY", "other/repo"), ("GITHUB_REF", "refs/heads/other"),
                 ("GITHUB_ACTOR", "other"), ("GITHUB_SHA", baseline["source_sha"]),
@@ -999,6 +1002,12 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
                 changed = origins_env({**baseline, key: wrong}, candidate)
                 with self.subTest(baseline=key), mock.patch.dict(os.environ, changed):
                     self.assertFalse(acceptance._retained_fixture_authorized(args))
+            # A matching job and sealed archive still cannot reuse the failed deployment.
+            failed = dict(candidate, run_id="53274755443", release_slug="gha-53274755443-1-ffffffffffff")
+            with mock.patch.dict(os.environ, {**origins_env(baseline, failed), "GITHUB_RUN_ID": failed["run_id"]}), \
+                    mock.patch.object(args, "github_run_id", failed["run_id"]), \
+                    mock.patch.object(args, "release_slug", failed["release_slug"] if role == "target" else args.release_slug):
+                self.assertFalse(acceptance._retained_fixture_authorized(args))
             other = dict(candidate, run_attempt="2", release_slug="gha-60000000000-2-ffffffffffff")
             with mock.patch.dict(os.environ, origins_env(baseline, other)):
                 self.assertFalse(acceptance._retained_fixture_authorized(args))
@@ -1019,15 +1028,16 @@ class CandidateRuntimeCompatibilityDispatchTests(unittest.TestCase):
             target = self._run_acceptance_mock(target=True)
             self.assertIsNone(target["error"])
             self.assertEqual(target["events"][:len(probes)], probes)
-        owner_key = "PLATFORM_CANDIDATE_E5D3_OWNER"
+        owner_key = "PLATFORM_CANDIDATE_75F9_OWNER"
         for role in ("target", "baseline"):
             with self.subTest(maintenance_role=role):
                 self._assert_retained_fixture_authorization(role)
                 authorized = self._run_acceptance_mock(target=role == "target", authorize_retained=True)
                 self.assertIsNone(authorized["error"])
                 for argv, _, env in authorized["commands"]:
+                    self.assertNotIn("PLATFORM_CANDIDATE_E5D3_OWNER", env)
                     if "fetch-public" in argv:
-                        self.assertEqual(env[owner_key], "53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f")
+                        self.assertEqual(env[owner_key], "53270184348.1.75f96f00966be913eb0dae949021d099e9050e87")
                     else:
                         self.assertNotIn(owner_key, env)
                 for env in authorized["browser_envs"] + authorized["worker_envs"]:

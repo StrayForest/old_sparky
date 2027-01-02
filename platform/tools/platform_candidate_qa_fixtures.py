@@ -51,7 +51,7 @@ RECEIPT_SCHEMA = 1
 MAX_PRIVATE_FILE_BYTES = 64 * 1024
 PATCH_INDEX_URL = "https://old-sparky.com/api/v1/content/patch-index"
 PATCH_DETAIL_URL = "https://old-sparky.com/api/v1/content/patches/{patch_id}"
-_RETAINED_OWNER = "53174942996.1.e5d3ae282db8038e60f32f97741508d0f487337f"
+_RETAINED_OWNER = "53270184348.1.75f96f00966be913eb0dae949021d099e9050e87"
 _RETAINED_EXPIRES_AT = datetime(2027, 1, 2, 17, 41, 47, tzinfo=UTC)
 _R893_FIXTURE_ROOT = PLATFORM_ROOT / "tests" / "fixtures" / "r893-public-content"
 _R893_DETAILS = {
@@ -569,7 +569,7 @@ def _is_retained_maintenance(error: urllib.error.HTTPError) -> bool:
     headers = error.headers
     if (
         error.code != 503 or error.geturl() != PATCH_INDEX_URL
-        or os.environ.get("PLATFORM_CANDIDATE_E5D3_OWNER") != _RETAINED_OWNER
+        or os.environ.get("PLATFORM_CANDIDATE_75F9_OWNER") != _RETAINED_OWNER
         or datetime.now(UTC) >= _RETAINED_EXPIRES_AT
         or headers.get_all("X-Old-Sparky-Maintenance") != [_RETAINED_OWNER]
         or headers.get_all("Retry-After") != ["60"]
@@ -940,8 +940,8 @@ def _read_r893_snapshot() -> dict[str, bytes]:
 
 
 def _verify_retained_manifests(payload: dict[str, object]) -> None:
-    # Only the role's source and run marker differ from the original captures.
-    # Both original receipts must authenticate all five JSON bodies and both live PNGs.
+    # Authenticate all five JSON bodies and both live PNGs against the original
+    # captures, independently of the current maintenance owner and served role.
     for source, expected in _RETAINED_MANIFESTS.items():
         original = dict(payload, expected_source_sha=source, run_id="53174942996-1")
         if hashlib.sha256(_encode_private_json(original)).hexdigest() != expected:

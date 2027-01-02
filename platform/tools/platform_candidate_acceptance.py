@@ -49,18 +49,18 @@ SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 SLUG_RE = re.compile(r"^gha-[1-9][0-9]{0,31}-[1-9][0-9]{0,31}-[a-f0-9]{12}$")
 ORIGIN = "https://candidate.local.test:8443"
-# The transfer failed before installation. The covering deployment and the
-# installed, authenticated baseline therefore have distinct identities.
-_FAILED_TRANSFER_SOURCE = "e5d3ae282db8038e60f32f97741508d0f487337f"
-_FAILED_TRANSFER_RUN = "53174942996"
+# Candidate acceptance failed on the parent. Its predecessor remains installed
+# and owns maintenance. The older content receipts grant no deployment authority.
+_FAILED_ACCEPTANCE_SOURCE = "43a80b0511078639d18a9fa8aedf1fe5f2dffd0e"
+_FAILED_ACCEPTANCE_RUN = "53274755443"
 _RETAINED_BASELINE = {
-    "source_sha": "99a91d75aad596ba71ad346c118638b4af2fdce6",
-    "release_slug": "gha-53145137635-1-99a91d75aad5",
-    "artifact_sha256": "c4acb2f112c9ebd35cae1a124bd2815b50ab6dd0b35dfaf13743aee62bf71aa8",
-    "release_json_sha256": "7840688e959d117b48cb9032467ac4be368087e02b7c81673b458e6456cdad0d",
-    "outer_artifact_id": "18403937745",
-    "outer_artifact_digest": "sha256:6ee76bd4062bb289ba37f01b389a9e73108175feb732e85596cb50dc2fd06e99",
-    "run_id": "53145137635",
+    "source_sha": "75f96f00966be913eb0dae949021d099e9050e87",
+    "release_slug": "gha-53270184348-1-75f96f00966b",
+    "artifact_sha256": "0404334be61590b4f77bcd2f145d150b42163fe66b803bd4b5039211fa4fd5d2",
+    "release_json_sha256": "66a0ddfcc7ec461a517be14440d79d18b5325483316d683f2b2b06730b03b2bc",
+    "outer_artifact_id": "18455270160",
+    "outer_artifact_digest": "sha256:2cba4592e4a85ede6fa26688a9a91688d68e0bb1a3ae1cd60191a00b99e75959",
+    "run_id": "53270184348",
     "run_attempt": "1",
 }
 _PUBLIC_JOURNEYS = (
@@ -721,9 +721,9 @@ def _retained_fixture_authorized(args: argparse.Namespace) -> bool:
         or os.environ.get("GITHUB_REF") != "refs/heads/dev"
         or os.environ.get("GITHUB_ACTOR") != "github-actions[bot]"
         or not SHA_RE.fullmatch(target) or os.environ.get("GITHUB_SHA") != target
-        or os.environ.get("TARGET_FIRST_PARENT_SHA") != _FAILED_TRANSFER_SOURCE
-        or target in {_FAILED_TRANSFER_SOURCE, _RETAINED_BASELINE["source_sha"]}
-        or args.github_run_id in {_FAILED_TRANSFER_RUN, _RETAINED_BASELINE["run_id"]}
+        or os.environ.get("TARGET_FIRST_PARENT_SHA") != _FAILED_ACCEPTANCE_SOURCE
+        or target in {_FAILED_ACCEPTANCE_SOURCE, _RETAINED_BASELINE["source_sha"]}
+        or args.github_run_id in {_FAILED_ACCEPTANCE_RUN, _RETAINED_BASELINE["run_id"]}
         or args.github_run_attempt != "1"
         or not raw or len(raw) >= handoff.MAX_ORIGIN_DESCRIPTOR_BYTES
     ):
@@ -3047,7 +3047,9 @@ def run_acceptance(
         current_stage = "public_fixture"
         fetch_env = dict(fixture_env)
         if _retained_fixture_authorized(args):
-            fetch_env["PLATFORM_CANDIDATE_E5D3_OWNER"] = f"{_FAILED_TRANSFER_RUN}.1.{_FAILED_TRANSFER_SOURCE}"
+            fetch_env["PLATFORM_CANDIDATE_75F9_OWNER"] = (
+                f"{_RETAINED_BASELINE['run_id']}.{_RETAINED_BASELINE['run_attempt']}.{_RETAINED_BASELINE['source_sha']}"
+            )
         _run([sys.executable, str(fixture), "fetch-public", "--output-dir", str(fixture_dir),
               "--manifest", str(manifest_path), "--expected-source-sha", args.expected_source_sha,
               "--run-id", run_id], cwd=candidate, env=fetch_env, timeout=120,
