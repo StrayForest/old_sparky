@@ -2,7 +2,7 @@
 
 - Status: Active reference
 - Owner: Platform maintainers
-- Last reviewed: 2027-01-01
+- Last reviewed: 2027-01-02
 
 The executable registry at `platform/tools/platform_verify.py` is the single source of truth for verification ownership, commands, environment requirements and CI membership. Use `list --json` when tooling needs the machine-readable registry. The trusted local pre-push and pre-merge tools validate source/base identity, installed metadata and read-only production compatibility; they do not execute candidate code or run tests. For production-bound source, the exact-SHA `Platform security and build` workflow is the complete suite authority consumed by AUTO and deployment. Do not run a duplicate local full suite or repeat an already successful exact-SHA gate without changed inputs or a failed gate that requires repair. Focused local checks remain available for distinct diagnostics. See the [release pre-push procedure](development-guide.md#release-pre-push-publication) for its metadata and compatibility checks. This document owns architecture and placement rules, not tool arguments.
 The two expired-E fallback CLI modes are guarded in `verification-contract`;
@@ -500,7 +500,7 @@ The installer and generator sanitize ambient pip configuration through
 [`tools/platform_ci_pip_env.sh`](../tools/platform_ci_pip_env.sh), use only
 the canonical PyPI index, and never forward extra indexes, trusted hosts,
 find-links, certificate paths or proxy variables.
-The `security` gate runs `pip-audit` from the hash-locked CI environment against both `requirements-ci.lock.txt` and the separate release/runtime `requirements-platform.lock.txt`. This keeps the audit tool pinned while checking every locked deployment dependency; setup-python caches follow the CI lock, and local bootstrap stays separate from hash-locked CI.
+The `security` gate runs the pinned `pip-audit` with `--strict --require-hashes` against both `requirements-ci.lock.txt` and the release/runtime `requirements-platform.lock.txt`. Each audit must exit zero and report every locked name and version exactly once, including packages already installed. Empty locks, malformed reports, skipped packages and any vulnerability fail the gate. `test_platform_verification_contract` covers both invocations and report validation in `verification-contract`. The setup-python caches follow the CI lock, and local bootstrap stays separate from hash-locked CI.
 `backend-static`, `backend-integration`, `release-runtime` and `release-runtime-real` use `ubuntu-latest`; `backend-privileged` and `verification-contract` remain on
 `ubuntu-24.04`. Keep jobs current and adapt fixtures/tooling to their contract. The privileged builder validates
 setup-python 3.12 source/ABI, copies to private root-owned storage, then restores prefix mode 0700 after `cp -a`.

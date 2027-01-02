@@ -20,4 +20,4 @@ httpx==0.28.1
 idna==3.15
 boto3==1.43.51
 certifi==2026.10.19
-Pillow==13.0.0
+Pillow==13.1.0

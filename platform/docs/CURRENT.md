@@ -105,7 +105,6 @@ sustained rate guarantee.
 
 ## Owner references
 
-- Platform maintainers own the [time-limited Pillow exception and upgrade](application-security-audit.md#cve-2026-137940--pillow-upgrade-due-january-3-2027).
 - Current product and workflow contracts: [product reference](product-reference.md).
 - Release, recovery and retained-load procedures: [deployment runbook](deployment-runbook.md),
   [service recovery](service-recovery-runbook.md), and

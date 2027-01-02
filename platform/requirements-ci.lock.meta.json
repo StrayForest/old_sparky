@@ -12,7 +12,7 @@
     },
     {
       "path": "requirements-platform.txt",
-      "sha256": "3538dd122319da493d8ae3a5f5a2955ed857af3987ef8bfe809a92161568a18b"
+      "sha256": "57975b71a980c62fd0a031f6d6a180eddcb54d51f12bc4276a3849f586e8acec"
     },
     {
       "path": "requirements-quality.txt",
@@ -20,7 +20,7 @@
     }
   ],
   "lock_file": "requirements-ci.lock.txt",
-  "lock_sha256": "2f789b2d5a7b8d4e0b8a6b2cf82749abf4ecbf120b8d723cdc5bdf85d37476f2",
+  "lock_sha256": "aa06ef3c90dad6990e9533d87fefcab5cac6a0393f18c09c95a2c9b542163d7a",
   "schema": 1,
   "target": {
     "architecture": "x86_64",

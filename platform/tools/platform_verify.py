@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-import hashlib
 import json
 import math
 import os
@@ -24,7 +22,6 @@ import sys
 import tempfile
 import time
 from typing import Callable, Sequence
-from urllib.request import urlopen
 
 
 PLATFORM_ROOT = Path(__file__).resolve().parents[1]
@@ -1261,8 +1258,7 @@ def _run(
         if term_handler_installed:
             signal.signal(signal.SIGTERM, previous_term_handler)
     if dependency_audit is not None and returncode in (0, 1):
-        _check_dependency_audit(*dependency_audit, returncode, datetime.now(timezone.utc))
-        returncode = 0
+        _check_dependency_audit(*dependency_audit, returncode)
     if returncode:
         print(f"[GATE FAIL] {label} (exit {returncode})", file=sys.stderr)
         return returncode
@@ -1400,80 +1396,6 @@ def _verification_contract_commands(
     )
 
 
-# Temporary applicability decision, owned by docs/application-security-audit.md.
-_PILLOW_EXPIRY = datetime(2027, 1, 3, tzinfo=timezone.utc)
-_PILLOW_CVE = "CVE-2026-137940"
-_PILLOW_GHSA = "GHSA-rr9w-vmjp-9cg9"
-_PILLOW_WHEEL = (
-    "pillow==13.0.0 --hash=sha256:"
-    "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca"
-)
-_PILLOW_REVIEWED_SOURCES = {
-    "python_packages/platform_infra/media/source_store.py":
-        "617f32c7a2f012192882902642bb77e93c4128396e68bab1a5925b2a37f1f862",
-    "python_packages/platform_infra/media/image_processor.py":
-        "a4f281a4c79fceb99169d7ce16a11ca15dfb4c37114e53f62c47aa25d0e5ffae",
-    "tools/sync_draft_hero_assets.py":
-        "e3340c18d990685bb79fceb698ec13040d4425cc4461b30f7ee5b14d4a7a0b05",
-    "tools/platform_r2_smoke.py":
-        "3fa0f28fec44926c03aa042084fe39e5b9b58a6e0f4d99d46bcf23aa4d0118db",
-}
-
-
-def _check_pillow_deadline(now: datetime) -> None:
-    if now.tzinfo is None or now >= _PILLOW_EXPIRY:
-        raise VerificationError(f"{_PILLOW_CVE} exception expired at 2027-01-03T00:00:00Z")
-
-
-def _check_pillow_scope(root: Path, now: datetime) -> None:
-    _check_pillow_deadline(now)
-    try:
-        requirements = (root / "requirements-platform.txt").read_text(encoding="utf-8")
-        if re.findall(r"^pillow\b.*$", requirements, re.I | re.M) != ["Pillow==13.0.0"]:
-            raise VerificationError("Pillow pin changed, retire or reassess the exception")
-        for name, digest in _PILLOW_REVIEWED_SOURCES.items():
-            path = root / name
-            if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise VerificationError(f"Reviewed Pillow usage changed in {name}")
-        # Include deleted tracked files (the read must fail) and new, non-ignored sources.
-        inventory = subprocess.check_output(
-            [
-                "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-                "apps/*.py", "python_packages/*.py", "tools/*.py", "alembic/*.py", "deploy/*.py",
-            ],
-            cwd=root,
-        )
-        sources = set(inventory.decode("utf-8").split("\0")) - {""}
-        if not sources.issuperset(_PILLOW_REVIEWED_SOURCES):
-            raise VerificationError("Incomplete Pillow source inventory")
-        for name in sorted(sources.difference(_PILLOW_REVIEWED_SOURCES)):
-            path = root / name
-            if path == Path(__file__):
-                continue
-            source = path.read_bytes()
-            if name == "tools/platform_test_runner.py":
-                source = source.replace(b'importlib.util.find_spec("PIL")', b"")
-            if re.search(rb"\b(?:PIL|ImageMath|_imagingmath)\b", source):
-                raise VerificationError(f"New Pillow usage requires review in {name}")
-
-        # A feed may omit fix_versions. Verify availability independently of the finding.
-        with urlopen("https://pypi.org/pypi/pillow/json", timeout=15) as response:
-            metadata = json.load(response)
-        releases = metadata["releases"]
-        wheels = releases["13.0.0"]
-        if (
-            metadata["info"]["name"].lower() != "pillow"
-            or metadata["info"]["version"] != "13.0.0"
-            or not isinstance(wheels, list)
-            or not wheels
-            or not all(isinstance(item, dict) and item.get("filename") for item in wheels)
-            or "13.1.0" in releases
-        ):
-            raise VerificationError("Pillow release metadata changed, check for the 13.1.0 fix")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.CalledProcessError) as exc:
-        raise VerificationError("Cannot verify Pillow sources or PyPI release availability") from exc
-
-
 def _unique_audit_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -1481,8 +1403,7 @@ def _unique_audit_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _check_dependency_audit(lock: Path, report: Path, status: int, now: datetime) -> None:
-    _check_pillow_deadline(now)
+def _check_dependency_audit(lock: Path, report: Path, status: int) -> None:
     try:
         lines = lock.read_text(encoding="utf-8").splitlines()
         data = json.loads(report.read_bytes(), object_pairs_hook=_unique_audit_fields)
@@ -1497,8 +1418,8 @@ def _check_dependency_audit(lock: Path, report: Path, status: int, now: datetime
         if name in expected:
             raise VerificationError(f"{lock.name}: duplicate pin for {name}")
         expected[name] = pin[2]
-    if _PILLOW_WHEEL not in lines:
-        raise VerificationError(f"{lock.name}: expected the reviewed Pillow==13.0.0 wheel")
+    if not expected:
+        raise VerificationError(f"{lock.name}: empty dependency lock")
     if (
         not isinstance(data, dict)
         or set(data) != {"dependencies", "fixes"}
@@ -1506,7 +1427,7 @@ def _check_dependency_audit(lock: Path, report: Path, status: int, now: datetime
         or not isinstance(data["dependencies"], list)
     ):
         raise VerificationError(f"{lock.name}: invalid pip-audit report")
-    findings = []
+    findings = 0
     for dep in data["dependencies"]:
         if (
             not isinstance(dep, dict)
@@ -1519,21 +1440,12 @@ def _check_dependency_audit(lock: Path, report: Path, status: int, now: datetime
             raise VerificationError(f"{lock.name}: skipped, duplicate or unrecognized dependency")
         for vuln in dep["vulns"]:
             print(f"{lock.name}: {dep['name']}=={dep['version']} {json.dumps(vuln)}", flush=True)
-            findings.append((dep["name"], vuln))
+            findings += 1
     if expected:
         raise VerificationError(f"{lock.name}: pip-audit omitted {sorted(expected)}")
-    if status != int(bool(findings)):
-        raise VerificationError(f"{lock.name}: pip-audit exit code disagrees with findings")
-    if findings:
-        if findings not in (
-            [("pillow", {"id": _PILLOW_CVE, "aliases": [_PILLOW_GHSA], "fix_versions": []})],
-            [("pillow", {"id": _PILLOW_GHSA, "aliases": [_PILLOW_CVE], "fix_versions": []})],
-        ):
-            raise VerificationError(f"{lock.name}: unapproved vulnerability or fix available")
-        print(
-            f"WARNING: {lock.name} accepts only Pillow==13.0.0 {_PILLOW_CVE} ({_PILLOW_GHSA}) "
-            "under the reviewed image processing restrictions until 2027-01-03T00:00:00Z",
-            flush=True,
+    if status or findings:
+        raise VerificationError(
+            f"{lock.name}: pip-audit exited with {status} and reported {findings} vulnerabilities"
         )
 
 
@@ -1690,7 +1602,6 @@ def _dispatch_deterministic(gate_id: str, arguments: Sequence[str]) -> int:
             ],
         )
     if gate_id == "security":
-        _check_pillow_scope(PLATFORM_ROOT, datetime.now(timezone.utc))
         for label, requirement in (
             ("security/dependency-audit", ("-r", "requirements-ci.lock.txt")),
             ("security/dependency-audit-runtime", ("-r", "requirements-platform.lock.txt")),
